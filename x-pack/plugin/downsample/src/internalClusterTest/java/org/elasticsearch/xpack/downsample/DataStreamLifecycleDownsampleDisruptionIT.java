@@ -81,7 +81,7 @@ public class DataStreamLifecycleDownsampleDisruptionIT extends DownsamplingInteg
         final String sourceIndex = setupAndLoadDataStream(shards, between(0, 1), config);
         final String targetIndex = "downsample-5m-" + sourceIndex;
 
-        DownsampleDisruptionPlugin.parkAll(DownsampleDisruptionPlugin.downsamplingShardTask(sourceIndex));
+        DownsampleDisruptionPlugin.parkAll(DownsampleDisruptionPlugin.downsamplingShardTaskInto(sourceIndex, targetIndex));
         rollover();
         logger.info("-> Waiting for the data stream lifecycle to start the downsampling operation before starting the disruption.");
         awaitParked(shards);
@@ -90,7 +90,7 @@ public class DataStreamLifecycleDownsampleDisruptionIT extends DownsamplingInteg
         String referenceIndex = "reference-index";
         DownsampleDisruptionPlugin.stopParking();
         downsampleReference(sourceIndex, config, referenceIndex);
-        DownsampleDisruptionPlugin.parkAll(DownsampleDisruptionPlugin.downsamplingShardTask(sourceIndex));
+        DownsampleDisruptionPlugin.parkAll(DownsampleDisruptionPlugin.downsamplingShardTaskInto(sourceIndex, targetIndex));
 
         logger.info("-> restarting all nodes while the shard downsample tasks are running");
         internalCluster().rollingRestart(new InternalTestCluster.RestartCallback());
@@ -113,13 +113,13 @@ public class DataStreamLifecycleDownsampleDisruptionIT extends DownsamplingInteg
 
         final MasterFailoverPoint failoverPoint = randomFrom(MasterFailoverPoint.values());
         logger.info("-> failing over the master at [{}]", failoverPoint);
-        DownsampleDisruptionPlugin.parkAll(DownsampleDisruptionPlugin.downsamplingShardTask(sourceIndex));
+        DownsampleDisruptionPlugin.parkAll(DownsampleDisruptionPlugin.downsamplingShardTaskInto(sourceIndex, targetIndex));
         rollover();
         awaitParked(shards);
         // The reference has to be produced while the source index still exists, so the shard-level tasks are parked first
         DownsampleDisruptionPlugin.stopParking();
         downsampleReference(sourceIndex, config, referenceIndex);
-        DownsampleDisruptionPlugin.parkAll(DownsampleDisruptionPlugin.downsamplingShardTask(sourceIndex));
+        DownsampleDisruptionPlugin.parkAll(DownsampleDisruptionPlugin.downsamplingShardTaskInto(sourceIndex, targetIndex));
         if (failoverPoint == MasterFailoverPoint.REFRESH_TARGET || failoverPoint == MasterFailoverPoint.FLUSH_TARGET) {
             final String action = failoverPoint == MasterFailoverPoint.REFRESH_TARGET ? RefreshAction.NAME : FlushAction.NAME;
             DownsampleDisruptionPlugin.park(1, DownsampleDisruptionPlugin.actionOnIndex(action, targetIndex));
@@ -156,7 +156,7 @@ public class DataStreamLifecycleDownsampleDisruptionIT extends DownsamplingInteg
         final String secondRoundIndex = "downsample-10m-" + sourceIndex;
 
         // The second round downsamples the first round's index, so this parks only the second round
-        DownsampleDisruptionPlugin.parkAll(DownsampleDisruptionPlugin.downsamplingShardTask(firstRoundIndex));
+        DownsampleDisruptionPlugin.parkAll(DownsampleDisruptionPlugin.downsamplingShardTaskInto(firstRoundIndex, secondRoundIndex));
         rollover();
         logger.info("-> waiting for the first round to replace [{}] with [{}]", sourceIndex, firstRoundIndex);
         assertBusy(() -> {
@@ -189,7 +189,7 @@ public class DataStreamLifecycleDownsampleDisruptionIT extends DownsamplingInteg
         String referenceIndex = "reference-index";
         DownsampleDisruptionPlugin.stopParking();
         downsampleReference(firstRoundIndex, config, referenceIndex);
-        DownsampleDisruptionPlugin.parkAll(DownsampleDisruptionPlugin.downsamplingShardTask(firstRoundIndex));
+        DownsampleDisruptionPlugin.parkAll(DownsampleDisruptionPlugin.downsamplingShardTaskInto(firstRoundIndex, secondRoundIndex));
 
         final String victim = randomFrom(DownsampleDisruptionPlugin.parkedOnNodes());
         logger.info("-> restarting node [{}] running a shard downsample task of the second round", victim);

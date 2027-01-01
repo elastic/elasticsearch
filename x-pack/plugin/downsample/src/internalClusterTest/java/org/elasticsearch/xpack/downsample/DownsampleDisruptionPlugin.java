@@ -391,6 +391,19 @@ public class DownsampleDisruptionPlugin extends Plugin implements ActionPlugin {
     }
 
     /**
+     * Matches the shard-level work of the downsample persistent tasks that downsample a shard of {@code sourceIndex} into
+     * {@code downsampleIndex}. Unlike {@link #downsamplingShardTask(String)}, it ignores the other downsample operations of
+     * the same source index, such as the one producing a test's reference index: a shard task of such an operation can still
+     * run again after the operation completed, if its node leaves before the persistent task is removed.
+     */
+    public static BiPredicate<String, ActionRequest> downsamplingShardTaskInto(String sourceIndex, String downsampleIndex) {
+        return (action, request) -> DownsampleShardPersistentTaskExecutor.DelegatingAction.NAME.equals(action)
+            && request instanceof DownsampleShardPersistentTaskExecutor.DelegatingAction.Request downsamplingShardRequest
+            && downsamplingShardRequest.sourceIndex().getName().equals(sourceIndex)
+            && downsampleIndex.equals(downsamplingShardRequest.downsampleIndex());
+    }
+
+    /**
      * Matches the starting of the downsample persistent tasks.
      */
     public static BiPredicate<String, ActionRequest> persistentTaskStart() {

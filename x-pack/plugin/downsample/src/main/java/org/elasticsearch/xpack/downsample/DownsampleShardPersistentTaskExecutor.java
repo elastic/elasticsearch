@@ -366,6 +366,14 @@ public class DownsampleShardPersistentTaskExecutor extends PersistentTasksExecut
             public Collection<ShardId> shards() {
                 return Collections.singletonList(task.shardId());
             }
+
+            public String downsampleIndex() {
+                return params.downsampleIndex();
+            }
+
+            public Index sourceIndex() {
+                return task.shardId().getIndex();
+            }
         }
 
         public static class TA extends TransportAction<Request, ActionResponse.Empty> {

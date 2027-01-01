@@ -531,3 +531,8 @@ tests:
   tasks:
   - :x-pack:plugin:esql:qa:server:multi-clusters:v9.0.8#csvSpecTests#oldToNew
   issue: https://github.com/elastic/elasticsearch/issues/172011
+- class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterEsqlOldCoordinatorSpecStatsIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.0.8#csvSpecTestsOldCoordinator
+  method: test {csv-spec:stats.nestedExpressionMultipleParams}
+  issue: https://github.com/elastic/elasticsearch/issues/172013

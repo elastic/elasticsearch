@@ -14,10 +14,12 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.bulk.TransportShardBulkAction;
 import org.elasticsearch.action.fieldcaps.TransportFieldCapabilitiesAction;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.RefCountingListener;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.action.support.replication.ReplicationTask;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
@@ -101,15 +103,18 @@ public class ShutdownPrepareService {
     private static final TimeValue REINDEXING_CANCELLATION_TIMEOUT = TimeValue.timeValueSeconds(10);
 
     private static final Set<String> REINDEX_ACTIONS = Set.of(ReindexAction.NAME);
+    private static final String PRIMARY_BULK_ACTION = TransportShardBulkAction.ACTION_NAME + "[p]";
 
     /**
      * The actions of the server whose tasks graceful shutdown waits for, whatever the plugins declare. The node-level field caps task
      * runs on behalf of a coordinator on another node. The coordinator-level one also serves requests that arrive over transport, from
      * a remote cluster or from an internal caller, which the HTTP server's shutdown does not wait for.
+     * Primary bulk tasks are awaited only while their post-permit work is pending, see {@link #shouldSkipShardBulk}.
      */
     private static final Set<String> SERVER_AWAITED_ACTIONS = Set.of(
         TransportFieldCapabilitiesAction.NAME,
-        TransportFieldCapabilitiesAction.ACTION_NODE_NAME
+        TransportFieldCapabilitiesAction.ACTION_NODE_NAME,
+        PRIMARY_BULK_ACTION
     );
 
     private static final Logger logger = LogManager.getLogger(ShutdownPrepareService.class);
@@ -516,7 +521,7 @@ public class ShutdownPrepareService {
         while (true) {
             List<Task> tasksRemaining = new ArrayList<>();
             for (Task task : taskManager.getTasks().values()) {
-                if (actionNames.contains(task.getAction()) == false) {
+                if (actionNames.contains(task.getAction()) == false || shouldSkipShardBulk(task)) {
                     continue;
                 }
                 if (tasksTracked.contains(task.getId())) {
@@ -593,6 +598,12 @@ public class ShutdownPrepareService {
                 }
             }
         }
+    }
+
+    /// skips primary bulk tasks unless they have work pending after releasing their primary permit
+    private static boolean shouldSkipShardBulk(Task task) {
+        return PRIMARY_BULK_ACTION.equals(task.getAction())
+            && (task instanceof ReplicationTask replicationTask && replicationTask.isPostPrimaryPermitWorkPending()) == false;
     }
 
     private static Map<String, Long> countPerAction(List<Task> tasks) {

@@ -27,6 +27,7 @@ import static java.util.Objects.requireNonNull;
  */
 public class ReplicationTask extends CancellableTask {
     private volatile String phase = "starting";
+    private volatile boolean postPrimaryPermitWorkPending;
 
     public ReplicationTask(long id, String type, String action, String description, TaskId parentTaskId, Map<String, String> headers) {
         super(id, type, action, description, parentTaskId, headers);
@@ -44,6 +45,16 @@ public class ReplicationTask extends CancellableTask {
      */
     public String getPhase() {
         return phase;
+    }
+
+    /// marks that the task has work to finish (or not)
+    public void setPostPrimaryPermitWorkPending(boolean pending) {
+        this.postPrimaryPermitWorkPending = pending;
+    }
+
+    /// whether this task has work to finish after releasing its primary permit
+    public boolean isPostPrimaryPermitWorkPending() {
+        return postPrimaryPermitWorkPending;
     }
 
     @Override

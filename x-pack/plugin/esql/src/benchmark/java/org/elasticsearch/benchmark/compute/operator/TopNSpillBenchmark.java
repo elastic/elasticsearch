@@ -101,11 +101,17 @@ public class TopNSpillBenchmark {
 
     private final ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
     private BlockFactory nodeFactory;
+    private BigArrays bigArrays;
+    private BlockFactory driverFactory;
+    private LocalCircuitBreaker.SizeSettings sizes;
     private LocalCircuitBreaker localBreaker;
     private DriverContext driverContext;
     private MemorySpillStore store;
+    /** The scope of one invocation, see {@link #openScope}; its budget and own-state minimum are the trial's. */
     private QueryScope scope;
     private QueryScope.Lease lease;
+    private long budget;
+    private long minSpillBytes;
     /** Bytes the armed regime holds on the node's breaker to stand for the rest of a query half way to its budget. */
     private long ballastBytes;
     /** The own-state minimum of the armed regime: the self test also runs it without one. */
@@ -144,36 +150,20 @@ public class TopNSpillBenchmark {
                     String shape = "[" + regime + "] with [" + valueBytes + "] byte values in [" + order + "] order";
                     benchmark.setup();
                     try {
-                        List<Row> actual = new ArrayList<>();
-                        long rowsSpilled = benchmark.run(benchmark.driverContext, page -> {
-                            LongBlock keys = page.getBlock(0);
-                            BytesRefBlock values = page.getBlock(1);
-                            for (int p = 0; p < page.getPositionCount(); p++) {
-                                actual.add(new Row(keys.getLong(p), values.getBytesRef(p, new BytesRef()).utf8ToString()));
+                        // twice, as invocations follow each other: the second must be in the regime of the first
+                        for (int invocation = 0; invocation < 2; invocation++) {
+                            benchmark.openScope();
+                            try {
+                                selfTestInvocation(benchmark, mode, armedWithoutMinimum, valueBytes, shape, expected);
+                            } finally {
+                                benchmark.closeScope();
                             }
-                        }, NOTHING);
-                        if (actual.size() != benchmark.limit) {
-                            throw new AssertionError(
-                                "expected [" + benchmark.limit + "] rows but got [" + actual.size() + "] for " + shape
-                            );
+                            if (expected == null) {
+                                expected = benchmark.lastOutput;
+                            }
                         }
-                        if (expected == null) {
-                            expected = actual;
-                        } else if (expected.equals(actual) == false) {
-                            throw new AssertionError("the output differs from the resident one for " + shape);
-                        }
-                        // wide values go to the run in every order: at the least the rows the heap holds at the switch
-                        boolean spills = mode.equals("run") && valueBytes > 8;
-                        if (spills != rowsSpilled > 0) {
-                            throw new AssertionError("spilled [" + rowsSpilled + "] rows for " + shape);
-                        }
-                        // a run is armed by its writer, the first thing asked of the store: never far from the budget,
-                        // never over a heap under the minimum, never over narrow values
-                        boolean arms = spills || armedWithoutMinimum && valueBytes > 8;
-                        int operations = benchmark.store == null ? 0 : benchmark.store.operationsAccepted();
-                        if (arms != operations > 0) {
-                            throw new AssertionError("asked the store for [" + operations + "] operations for " + shape);
-                        }
+                    } catch (Exception e) {
+                        throw new AssertionError("failed for " + shape, e);
                     } finally {
                         try {
                             benchmark.tearDown();
@@ -183,6 +173,46 @@ public class TopNSpillBenchmark {
                     }
                 }
             }
+        }
+    }
+
+    /** The output of the last {@link #selfTestInvocation}. */
+    private List<Row> lastOutput;
+
+    private static void selfTestInvocation(
+        TopNSpillBenchmark benchmark,
+        String mode,
+        boolean armedWithoutMinimum,
+        int valueBytes,
+        String shape,
+        List<Row> expected
+    ) {
+        List<Row> actual = new ArrayList<>();
+        benchmark.lastOutput = actual;
+        long rowsSpilled = benchmark.run(benchmark.driverContext, page -> {
+            LongBlock keys = page.getBlock(0);
+            BytesRefBlock values = page.getBlock(1);
+            for (int p = 0; p < page.getPositionCount(); p++) {
+                actual.add(new Row(keys.getLong(p), values.getBytesRef(p, new BytesRef()).utf8ToString()));
+            }
+        }, NOTHING);
+        if (actual.size() != benchmark.limit) {
+            throw new AssertionError("expected [" + benchmark.limit + "] rows but got [" + actual.size() + "] for " + shape);
+        }
+        if (expected != null && expected.equals(actual) == false) {
+            throw new AssertionError("the output differs from the resident one for " + shape);
+        }
+        // wide values go to the run in every order: at the least the rows the heap holds at the switch
+        boolean spills = mode.equals("run") && valueBytes > 8;
+        if (spills != rowsSpilled > 0) {
+            throw new AssertionError("spilled [" + rowsSpilled + "] rows for " + shape);
+        }
+        // a run is armed by its writer, the first thing asked of the store: never far from the budget, never over a
+        // heap under the minimum, never over narrow values
+        boolean arms = spills || armedWithoutMinimum && valueBytes > 8;
+        int operations = benchmark.store == null ? 0 : benchmark.store.operationsAccepted();
+        if (arms != operations > 0) {
+            throw new AssertionError("asked the store for [" + operations + "] operations for " + shape);
         }
     }
 
@@ -218,17 +248,17 @@ public class TopNSpillBenchmark {
             clusterSettings
         );
         PageCacheRecycler recycler = new PageCacheRecycler(Settings.EMPTY);
-        BigArrays bigArrays = new BigArrays(recycler, breakerService, "request");
+        bigArrays = new BigArrays(recycler, breakerService, "request");
         CircuitBreaker breaker = breakerService.getBreaker("request");
         nodeFactory = BlockFactory.builder(bigArrays).breaker(breaker).build();
-        LocalCircuitBreaker.SizeSettings sizes = new LocalCircuitBreaker.SizeSettings(
+        sizes = new LocalCircuitBreaker.SizeSettings(
             BlockFactory.LOCAL_BREAKER_OVER_RESERVED_DEFAULT_SIZE.getBytes(),
             BlockFactory.LOCAL_BREAKER_OVER_RESERVED_DEFAULT_MAX_SIZE.getBytes()
         );
         // as the planner builds it: no operator of a Top-N driver reserves, so under a scope it allocates as the resident
         // one does and only carries the scope
         localBreaker = new LocalCircuitBreaker(breaker, sizes.overReservedBytes(), sizes.maxOverReservedBytes());
-        BlockFactory driverFactory = nodeFactory.newChildFactory(localBreaker);
+        driverFactory = nodeFactory.newChildFactory(localBreaker);
         DriverContext resident = new DriverContext(bigArrays, driverFactory, null);
         pages = generatePages(driverFactory, new SplittableRandom(SEED));
         if (mode.equals("resident")) {
@@ -238,8 +268,6 @@ public class TopNSpillBenchmark {
         store = new MemorySpillStore(MemorySpillStore.Completion.INLINE, null, Long.MAX_VALUE, "benchmark", new Random(SEED));
         // whole reads: the store's short reads are a test of the readers' framing, not a cost to measure
         store.setShortReads(false);
-        long budget;
-        long minSpillBytes;
         switch (mode) {
             case "scope" -> {
                 budget = Long.MAX_VALUE / 4;
@@ -256,9 +284,39 @@ public class TopNSpillBenchmark {
             }
             default -> throw new IllegalArgumentException("unknown mode [" + mode + "]");
         }
+    }
+
+    /**
+     * A scope of its own for every invocation, as every query has one. A scope counts the operators built in it, which
+     * share its own-state minimum between them, and never takes one out of the count: one scope over all the
+     * invocations would lower the minimum with each of them, and the armed regime would sooner or later prepare a run
+     * over a heap that the first operator of a query leaves alone. An invocation sorts a hundred thousand rows or
+     * more, so what the scope costs to build does not show.
+     */
+    @Setup(Level.Invocation)
+    public void openScope() {
+        if (store == null) {
+            return;
+        }
         scope = QueryScope.create("benchmark", nodeFactory, budget, minSpillBytes, store, EsExecutors.DIRECT_EXECUTOR_SERVICE, s -> {});
         lease = scope.tryAcquire();
         driverContext = new DriverContext(bigArrays, driverFactory, sizes, "benchmark", scope);
+    }
+
+    @TearDown(Level.Invocation)
+    public void closeScope() throws Exception {
+        if (scope == null) {
+            return;
+        }
+        if (mode.equals("armed") && rowsSpilled != 0) {
+            throw new IllegalStateException("the armed regime crossed its budget and spilled [" + rowsSpilled + "] rows");
+        }
+        PlainActionFuture<Void> closed = new PlainActionFuture<>();
+        scope.addCloseListener(closed);
+        lease.close();
+        closed.get(30, TimeUnit.SECONDS);
+        scope = null;
+        lease = null;
     }
 
     /**
@@ -291,21 +349,14 @@ public class TopNSpillBenchmark {
             nodeFactory.breaker().addWithoutBreaking(-ballastBytes);
             ballastBytes = 0;
         }
-        if (mode.equals("armed") && rowsSpilled != 0) {
-            throw new IllegalStateException("the armed regime crossed its budget and spilled [" + rowsSpilled + "] rows");
-        }
-        if (scope != null) {
+        if (store != null) {
             // the driver's local breaker holds its over-reservation until it closes, so the account is checked once it is
-            // closed
+            // closed; every invocation's scope is closed by now, and they all counted on the node's breaker
             localBreaker.close();
-            long used = scope.usedBytes();
+            long used = nodeFactory.breaker().getUsed();
             if (used != 0) {
-                throw new IllegalStateException("the query's account holds [" + used + "] bytes after the invocations: a leak");
+                throw new IllegalStateException("the queries' account holds [" + used + "] bytes after the invocations: a leak");
             }
-            PlainActionFuture<Void> closed = new PlainActionFuture<>();
-            scope.addCloseListener(closed);
-            lease.close();
-            closed.get(30, TimeUnit.SECONDS);
             PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
             store.shutdown(shutdown);
             shutdown.get(30, TimeUnit.SECONDS);

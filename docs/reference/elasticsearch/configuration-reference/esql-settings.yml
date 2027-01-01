@@ -344,7 +344,7 @@ groups:
       - setting: esql.spill.query_budget
         id: esql-spill-query-budget
         description: |
-          Sets the share of the request circuit breaker's limit, `indices.breaker.request.limit`, that one query may use on a node before its operators spill, as a percentage. With the default, two queries at their budget fit under the breaker together. The breaker remains the limit for all requests on the node, so more queries than that can still be stopped by it. An operator holding less than 16 MB of state never spills. This is a dynamic cluster setting.
+          Sets the share of the request circuit breaker's limit, `indices.breaker.request.limit`, that one query may use on a node before its operators spill, as a percentage. With the default, two queries at their budget fit under the breaker together. The breaker remains the limit for all requests on the node, so more queries than that can still be stopped by it. An operator holding less than 16 MB of state never spills, unless the budget is less than 32 MB for each operator of the query that can spill on the node: then an operator can spill once it holds its even share of half the budget. This is a dynamic cluster setting.
         type: dynamic
         default: 50%
         applies_to:

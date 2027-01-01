@@ -105,6 +105,7 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.Mockito.mock;
 
 public class DataStreamLifecycleServiceTests extends DataStreamLifecycleServiceTestCase {
@@ -1009,6 +1010,17 @@ public class DataStreamLifecycleServiceTests extends DataStreamLifecycleServiceT
             long forceMergeCompleteTimestamp = Long.parseLong(forceMergeCompleteTimestampString);
             assertThat(forceMergeCompleteTimestamp, lessThanOrEqualTo(threadPool.absoluteTimeInMillis()));
             // The listener's onResponse should not be called by execute():
+            assertThat(onResponseCount.get(), equalTo(0));
+        }
+        {
+            // The index was deleted after the force merge completed but before the task executed, the state should be left unchanged
+            ClusterState clusterState = createClusterState(
+                projectId,
+                randomValueOtherThan(targetIndex, () -> randomAlphaOfLength(20)),
+                null
+            );
+            ClusterState newClusterState = task.execute(clusterState);
+            assertThat(newClusterState, sameInstance(clusterState));
             assertThat(onResponseCount.get(), equalTo(0));
         }
     }

@@ -414,7 +414,12 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
     Armed armIfDue(long unsplitBytes, long unsplitKeys, long waitingBytes) {
         long resident = spill.residentBytes.get();
         long minimum = spill.scope.minSpillBytes();
-        spill.sizePages = resident < minimum || spill.askAgainAtBytes != 0;
+        boolean sizePages = resident < minimum || spill.askAgainAtBytes != 0;
+        if (sizePages != spill.sizePages) {
+            // written when it changes, twice in a run that is refused nothing: the workers read the field beside it with
+            // every page, and a store a page would take its line from them as often
+            spill.sizePages = sizePages;
+        }
         long own = resident + unsplitBytes + waitingBytes;
         boolean whole = own < minimum || spill.askAgainAtBytes != 0;
         if (whole) {

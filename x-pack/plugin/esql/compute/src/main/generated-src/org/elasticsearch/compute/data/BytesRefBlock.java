@@ -196,6 +196,12 @@ public sealed interface BytesRefBlock extends Block permits BytesRefArrayBlock, 
     }
 
     @Override
+    default void writeValuesTo(StreamOutput out) throws IOException {
+        out.writeByte(SERIALIZE_BLOCK_VALUES);
+        BytesRefBlock.writeValues(this, out);
+    }
+
+    @Override
     default void writeTo(StreamOutput out) throws IOException {
         BytesRefVector vector = asVector();
         final var version = out.getTransportVersion();

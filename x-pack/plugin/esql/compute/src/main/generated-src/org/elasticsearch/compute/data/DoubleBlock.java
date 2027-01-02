@@ -169,6 +169,12 @@ public sealed interface DoubleBlock extends Block permits DoubleArrayBlock, Doub
     }
 
     @Override
+    default void writeValuesTo(StreamOutput out) throws IOException {
+        out.writeByte(SERIALIZE_BLOCK_VALUES);
+        DoubleBlock.writeValues(this, out);
+    }
+
+    @Override
     default void writeTo(StreamOutput out) throws IOException {
         DoubleVector vector = asVector();
         final var version = out.getTransportVersion();

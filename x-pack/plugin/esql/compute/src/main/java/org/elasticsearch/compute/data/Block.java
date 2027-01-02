@@ -533,10 +533,31 @@ public interface Block extends Accountable, BlockLoader.Block, Writeable, RefCou
     void writeTo(StreamOutput out) throws IOException;
 
     /**
+     * Writes the data of the block as {@link #writeTo} does, but so that blocks with the same values write the same bytes, however
+     * they are stored: a vector, an array, a big array or a constant, which {@link #writeTo} tells apart. It is read back the same
+     * way. A block whose type has no such encoding writes as {@link #writeTo} does.
+     */
+    default void writeValuesTo(StreamOutput out) throws IOException {
+        writeTo(out);
+    }
+
+    /**
      * Writes the type of the block followed by the block data to a stream output.
      * This should be paired with {@link #readTypedBlock(BlockStreamInput)}
      */
     static void writeTypedBlock(Block block, StreamOutput out) throws IOException {
+        writeTypedBlock(block, out, false);
+    }
+
+    /**
+     * Writes the type of the block followed by its data as {@link #writeValuesTo} writes it.
+     * This should be paired with {@link #readTypedBlock(BlockStreamInput)}
+     */
+    static void writeTypedBlockValues(Block block, StreamOutput out) throws IOException {
+        writeTypedBlock(block, out, true);
+    }
+
+    private static void writeTypedBlock(Block block, StreamOutput out, boolean values) throws IOException {
         if (block instanceof DocBlock && out.getTransportVersion().supports(DocVector.ESQL_DOC_ORIGINS) == false) {
             // older nodes know the element type but can't read it
             throw new IllegalStateException("can't send documents to a node on [" + out.getTransportVersion() + "]");
@@ -545,7 +566,11 @@ public interface Block extends Accountable, BlockLoader.Block, Writeable, RefCou
             block = a.asCompositeBlock();
         }
         block.elementType().writeTo(out);
-        block.writeTo(out);
+        if (values) {
+            block.writeValuesTo(out);
+        } else {
+            block.writeTo(out);
+        }
     }
 
     /**

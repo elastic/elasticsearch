@@ -141,10 +141,26 @@ public final class Page implements Writeable, Releasable {
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
+        writeTo(out, false);
+    }
+
+    /**
+     * Writes this page as {@link #writeTo} does, with each block written by {@link Block#writeValuesTo}, so pages with the same
+     * values write the same bytes. It is read back by {@link #Page(StreamInput)}.
+     */
+    public void writeValuesTo(StreamOutput out) throws IOException {
+        writeTo(out, true);
+    }
+
+    private void writeTo(StreamOutput out, boolean values) throws IOException {
         out.writeVInt(positionCount);
         out.writeVInt(getBlockCount());
         for (Block block : blocks) {
-            Block.writeTypedBlock(block, out);
+            if (values) {
+                Block.writeTypedBlockValues(block, out);
+            } else {
+                Block.writeTypedBlock(block, out);
+            }
         }
         if (out.getTransportVersion().supports(BATCH_METADATA_VERSION)) {
             out.writeOptionalWriteable(batchMetadata);

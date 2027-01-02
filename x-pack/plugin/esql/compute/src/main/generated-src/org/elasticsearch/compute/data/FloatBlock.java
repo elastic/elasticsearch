@@ -169,6 +169,12 @@ public sealed interface FloatBlock extends Block permits FloatArrayBlock, FloatV
     }
 
     @Override
+    default void writeValuesTo(StreamOutput out) throws IOException {
+        out.writeByte(SERIALIZE_BLOCK_VALUES);
+        FloatBlock.writeValues(this, out);
+    }
+
+    @Override
     default void writeTo(StreamOutput out) throws IOException {
         FloatVector vector = asVector();
         final var version = out.getTransportVersion();

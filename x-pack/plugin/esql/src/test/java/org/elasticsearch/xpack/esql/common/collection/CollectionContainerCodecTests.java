@@ -14,6 +14,8 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.LongArrayBlock;
+import org.elasticsearch.compute.data.LongBigArrayBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.ComputeTestCase;
@@ -31,6 +33,7 @@ import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class CollectionContainerCodecTests extends ComputeTestCase {
     public void testRoundTripKeepsTypesValuesAndMultivalues() throws IOException {
@@ -55,6 +58,19 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
         }
     }
 
+    public void testCollectionsWithTheSameValuesGiveTheSameBytesHoweverTheirBlocksAreStored() {
+        BlockFactory factory = blockFactory();
+        BlockFactory bigArraysFactory = BlockFactory.builder(factory.bigArrays())
+            .breaker(factory.breaker())
+            .maxPrimitiveArraySize(ByteSizeValue.ofBytes(1))
+            .build();
+        try (CollectionContainer arrays = collection(factory); CollectionContainer bigArrays = collection(bigArraysFactory)) {
+            assertThat(arrays.page().getBlock(0), instanceOf(LongArrayBlock.class));
+            assertThat(bigArrays.page().getBlock(0), instanceOf(LongBigArrayBlock.class));
+            assertThat(encode(factory, bigArrays), equalTo(encode(factory, arrays)));
+        }
+    }
+
     private static final CollectionSchema SCHEMA = CollectionSchema.of(Child.of("qty", DataType.LONG), Child.of("sku", DataType.KEYWORD));
 
     private static final CollectionSchema GOLDEN_SCHEMA = CollectionSchema.of(
@@ -62,7 +78,9 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
         Child.of("t", DataType.KEYWORD)
     );
     private static final String GOLDEN_FORMAT = "01";
-    private static final String GOLDEN_PAGE = "02020201020200000000000000010000000000000002060102020200010202616200";
+    private static final String GOLDEN_PAGE = "02020200020001000000000000000100010000000000000002060002000101610001016200";
+    /** The golden page with each block written by {@link Block#writeTo}, as a vector, which every node reads too. */
+    private static final String GOLDEN_PAGE_BY_STORAGE = "02020201020200000000000000010000000000000002060102020200010202616200";
 
     public void testEncodingMatchesTheGoldenBytes() {
         BlockFactory factory = blockFactory();
@@ -75,8 +93,16 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
     }
 
     public void testGoldenBytesDecode() throws IOException {
+        assertGoldenBytesDecode(GOLDEN_PAGE);
+    }
+
+    public void testGoldenBytesWithBlocksWrittenByTheirStorageDecode() throws IOException {
+        assertGoldenBytesDecode(GOLDEN_PAGE_BY_STORAGE);
+    }
+
+    private void assertGoldenBytesDecode(String page) throws IOException {
         BlockFactory factory = blockFactory();
-        BytesRef golden = new BytesRef(HexFormat.of().parseHex(GOLDEN_FORMAT + GOLDEN_PAGE));
+        BytesRef golden = new BytesRef(HexFormat.of().parseHex(GOLDEN_FORMAT + page));
         try (CollectionContainer collection = CollectionContainerCodec.decode(factory, golden, GOLDEN_SCHEMA)) {
             assertThat(collection.schema(), equalTo(GOLDEN_SCHEMA));
             Page decoded = collection.page();

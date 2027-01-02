@@ -170,6 +170,12 @@ public sealed interface LongBlock extends Block permits LongArrayBlock, LongVect
     }
 
     @Override
+    default void writeValuesTo(StreamOutput out) throws IOException {
+        out.writeByte(SERIALIZE_BLOCK_VALUES);
+        LongBlock.writeValues(this, out);
+    }
+
+    @Override
     default void writeTo(StreamOutput out) throws IOException {
         LongVector vector = asVector();
         final var version = out.getTransportVersion();

@@ -10,6 +10,8 @@ package org.elasticsearch.compute.data;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.MockBigArrays;
@@ -31,7 +33,9 @@ import java.util.List;
 import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 
 public class BlockSerializationTests extends SerializationTestCase {
 
@@ -91,6 +95,57 @@ public class BlockSerializationTests extends SerializationTestCase {
             try (Block deserBlock = serializeDeserializeBlock(origBlock)) {
                 EqualsHashCodeTestUtils.checkEqualsAndHashCode(origBlock, unused -> deserBlock);
             }
+        }
+    }
+
+    public void testPagesWithTheSameValuesWriteTheSameValues() throws IOException {
+        BlockFactory bigArraysFactory = BlockFactory.builder(bigArrays)
+            .breaker(blockFactory.breaker())
+            .maxPrimitiveArraySize(ByteSizeValue.ofBytes(1))
+            .build();
+        long[] values = randomLongs(between(2, 100)).toArray();
+        try (
+            Page array = new Page(longsWithANull(blockFactory, values));
+            Page bigArray = new Page(longsWithANull(bigArraysFactory, values));
+            Page arrayVector = new Page(blockFactory.newLongArrayVector(new long[] { values[0] }, 1).asBlock());
+            Page constant = new Page(blockFactory.newConstantLongBlockWith(values[0], 1))
+        ) {
+            assertThat(array.getBlock(0), instanceOf(LongArrayBlock.class));
+            assertThat(bigArray.getBlock(0), instanceOf(LongBigArrayBlock.class));
+            assertThat(written(bigArray, false), not(equalTo(written(array, false))));
+            assertThat(written(bigArray, true), equalTo(written(array, true)));
+            assertThat(written(constant, false), not(equalTo(written(arrayVector, false))));
+            assertThat(written(constant, true), equalTo(written(arrayVector, true)));
+            for (Page page : List.of(array, bigArray, arrayVector, constant)) {
+                try (BytesStreamOutput out = new BytesStreamOutput()) {
+                    page.writeValuesTo(out);
+                    try (Page read = new Page(blockStreamInput(out))) {
+                        assertThat(read, equalTo(page));
+                    }
+                }
+            }
+        }
+    }
+
+    private static LongBlock longsWithANull(BlockFactory factory, long[] values) {
+        try (LongBlock.Builder builder = factory.newLongBlockBuilder(values.length + 1)) {
+            builder.appendLong(values[0]);
+            builder.appendNull();
+            for (int i = 1; i < values.length; i++) {
+                builder.appendLong(values[i]);
+            }
+            return builder.build();
+        }
+    }
+
+    private static BytesReference written(Page page, boolean values) throws IOException {
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            if (values) {
+                page.writeValuesTo(out);
+            } else {
+                page.writeTo(out);
+            }
+            return out.bytes();
         }
     }
 

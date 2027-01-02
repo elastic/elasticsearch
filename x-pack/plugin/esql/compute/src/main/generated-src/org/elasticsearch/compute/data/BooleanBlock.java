@@ -147,6 +147,12 @@ public sealed interface BooleanBlock extends Block permits BooleanArrayBlock, Bo
     }
 
     @Override
+    default void writeValuesTo(StreamOutput out) throws IOException {
+        out.writeByte(SERIALIZE_BLOCK_VALUES);
+        BooleanBlock.writeValues(this, out);
+    }
+
+    @Override
     default void writeTo(StreamOutput out) throws IOException {
         BooleanVector vector = asVector();
         final var version = out.getTransportVersion();

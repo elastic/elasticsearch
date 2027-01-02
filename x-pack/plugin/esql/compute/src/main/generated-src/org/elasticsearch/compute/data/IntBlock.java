@@ -171,6 +171,12 @@ public sealed interface IntBlock extends Block permits IntArrayBlock, IntVectorB
     }
 
     @Override
+    default void writeValuesTo(StreamOutput out) throws IOException {
+        out.writeByte(SERIALIZE_BLOCK_VALUES);
+        IntBlock.writeValues(this, out);
+    }
+
+    @Override
     default void writeTo(StreamOutput out) throws IOException {
         IntVector vector = asVector();
         final var version = out.getTransportVersion();

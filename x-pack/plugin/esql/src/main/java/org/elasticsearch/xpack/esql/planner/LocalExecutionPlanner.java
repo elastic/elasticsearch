@@ -146,7 +146,6 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
-import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
@@ -1356,18 +1355,18 @@ public class LocalExecutionPlanner {
 
     /**
      * {@code source} with each column of {@code output} that holds nested objects given as their json, see
-     * {@link NestedValueJsonOperator}. The schema of a column's values is that of the field the column carries.
+     * {@link NestedValueJsonOperator}, with the schema of its value, see {@link CollectionSchema#ofValue(Attribute)}.
      */
     private PhysicalOperation withNestedValuesAsJson(PhysicalOperation source, List<Attribute> output) {
         List<Integer> channels = new ArrayList<>();
         List<CollectionSchema> schemas = new ArrayList<>();
         for (Attribute attribute : output) {
-            NestedEsField field = valueField(attribute);
-            if (field != null) {
+            CollectionSchema schema = CollectionSchema.ofValue(attribute);
+            if (schema != null) {
                 int channel = source.layout.get(attribute.id()).channel();
                 if (channels.contains(channel) == false) {
                     channels.add(channel);
-                    schemas.add(CollectionSchema.ofValue(field));
+                    schemas.add(schema);
                 }
             }
         }
@@ -1379,17 +1378,6 @@ public class LocalExecutionPlanner {
             new NestedValueJsonOperator.Factory(channelArray, schemas, QuerySettings.TIME_ZONE.get(configuration.resolvedSettings())),
             source.layout
         );
-    }
-
-    /**
-     * The field of {@code attribute} where it holds nested objects, or {@code null} where it holds none.
-     */
-    @Nullable
-    private static NestedEsField valueField(Attribute attribute) {
-        if (attribute instanceof FieldAttribute field && field.field() instanceof NestedEsField nested) {
-            return nested;
-        }
-        return attribute instanceof IndexNestedAttribute copy ? copy.field() : null;
     }
 
     private static Function<Page, Page> alignPageToAttributes(List<Attribute> attrs, Layout layout) {

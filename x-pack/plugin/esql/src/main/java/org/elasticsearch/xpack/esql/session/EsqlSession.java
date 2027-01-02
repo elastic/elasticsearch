@@ -104,6 +104,7 @@ import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
 import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.common.Failures;
+import org.elasticsearch.xpack.esql.common.collection.CollectionSchema;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -1316,17 +1317,22 @@ public class EsqlSession {
         Map<NameId, Map<String, Object>> bucketMetadata = Map.of();
         if (columnMetadataEnabled) {
             bucketMetadata = BucketColumnMetadata.createColumnMetadata(optimizedPlan, foldContext);
-            bucketMetadata = Maps.merge(bucketMetadata, fieldColumnMetadata(optimizedPlan), (a, b) -> Maps.merge(a, b, (m1, m2) -> {
-                throw new IllegalStateException("Should not produce metadata with the same key");
-            }));
+            bucketMetadata = mergeColumnMetadata(bucketMetadata, fieldColumnMetadata(optimizedPlan));
         }
-        return Maps.merge(
+        Map<NameId, Map<String, Object>> withApproximation = mergeColumnMetadata(
             bucketMetadata,
-            ApproximationColumns.createColumnMetadata(optimizedPlan.output()),
-            (a, b) -> Maps.merge(a, b, (m1, m2) -> {
-                throw new IllegalStateException("Should not produce metadata with the same key");
-            })
+            ApproximationColumns.createColumnMetadata(optimizedPlan.output())
         );
+        return mergeColumnMetadata(withApproximation, CollectionSchema.columnMetadata(optimizedPlan.output()));
+    }
+
+    private static Map<NameId, Map<String, Object>> mergeColumnMetadata(
+        Map<NameId, Map<String, Object>> first,
+        Map<NameId, Map<String, Object>> second
+    ) {
+        return Maps.merge(first, second, (a, b) -> Maps.merge(a, b, (m1, m2) -> {
+            throw new IllegalStateException("Should not produce metadata with the same key");
+        }));
     }
 
     /**

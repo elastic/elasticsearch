@@ -92,6 +92,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.analytics.mapper.EncodedTDigest;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.ResponseValueUtils;
+import org.elasticsearch.xpack.esql.common.collection.CollectionSchema;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
@@ -123,7 +124,9 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.nullValue;
 
 public class ArrowResponseTests extends ESTestCase {
 
@@ -2236,6 +2239,42 @@ public class ArrowResponseTests extends ESTestCase {
             assertTrue(vector.isNull(3));
 
             assertFalse(reader.loadNextBatch());
+        }
+    }
+
+    public void testNestedColumnCarriesTheTreeOfItsChildren() throws IOException {
+        BytesRefBlock block;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(1)) {
+            block = builder.appendBytesRef(new BytesRef("[{\"qty\":1}]")).build();
+        }
+        List<Map<String, Object>> children = CollectionSchema.of(CollectionSchema.Child.of("qty", DataType.LONG)).tree();
+        ArrowResponse response = new ArrowResponse(
+            List.of(new ArrowResponse.Column(DataType.NESTED, "items", children)),
+            List.of(new Page(block))
+        );
+        try (
+            block;
+            ReleasableBytesReference bytes = serializeBlocksDirectly(response);
+            ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+            VectorSchemaRoot root = reader.getVectorSchemaRoot()
+        ) {
+            Map<String, String> metadata = root.getSchema().findField("items").getMetadata();
+            assertThat(metadata.get(BlockArrowFormatter.ESQL_TYPE_METADATA), equalTo("nested"));
+            assertThat(metadata.get(BlockArrowFormatter.ESQL_CHILDREN_METADATA), equalTo("[{\"name\":\"qty\",\"type\":\"long\"}]"));
+            assertTrue(reader.loadNextBatch());
+            VarCharVector vector = (VarCharVector) root.getVector("items");
+            assertThat(new String(vector.get(0), StandardCharsets.UTF_8), equalTo("[{\"qty\":1}]"));
+        }
+    }
+
+    public void testColumnWithoutChildrenHasNoTree() throws IOException {
+        ArrowResponse response = new ArrowResponse(List.of(new ArrowResponse.Column(DataType.NESTED, "items")), List.of());
+        try (
+            ReleasableBytesReference bytes = serializeBlocksDirectly(response);
+            ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+            VectorSchemaRoot root = reader.getVectorSchemaRoot()
+        ) {
+            assertThat(root.getSchema().findField("items").getMetadata().get(BlockArrowFormatter.ESQL_CHILDREN_METADATA), nullValue());
         }
     }
 

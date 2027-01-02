@@ -8,6 +8,10 @@
 package org.elasticsearch.xpack.esql.common.collection;
 
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.ChildTypes;
@@ -16,7 +20,9 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -31,6 +37,11 @@ import java.util.Set;
  * </p>
  */
 public record CollectionSchema(List<Child> children) implements ChildTypes {
+    /**
+     * The key of the {@code _meta} of a response column whose rows hold the collections of this schema, for the {@link #tree}.
+     */
+    public static final String CHILDREN_METADATA = "children";
+
     /**
      * @throws IllegalArgumentException if two children share a name
      */
@@ -62,6 +73,69 @@ public record CollectionSchema(List<Child> children) implements ChildTypes {
             }
         }
         return new CollectionSchema(children);
+    }
+
+    /**
+     * The schema of the value of {@code column}, as {@link #ofValue(NestedEsField)} gives it, or {@code null} where the column
+     * holds no value: a parent of nested objects holds one where its field carries the children it is read with.
+     */
+    @Nullable
+    public static CollectionSchema ofValue(Attribute column) {
+        if (column instanceof FieldAttribute field && field.field() instanceof NestedEsField nested) {
+            return ofValue(nested);
+        }
+        if (column instanceof IndexNestedAttribute nested) {
+            return ofValue(nested.field());
+        }
+        return null;
+    }
+
+    /**
+     * The {@code _meta} of each of {@code columns} that holds a value, by its id: the {@link #tree} of the schema of its value under
+     * {@link #CHILDREN_METADATA}, so a reader of the response knows the children of the objects it holds.
+     */
+    public static Map<NameId, Map<String, Object>> columnMetadata(List<Attribute> columns) {
+        Map<NameId, Map<String, Object>> metadata = new HashMap<>();
+        for (Attribute column : columns) {
+            CollectionSchema schema = ofValue(column);
+            if (schema != null) {
+                metadata.put(column.id(), Map.of(CHILDREN_METADATA, schema.tree()));
+            }
+        }
+        return metadata;
+    }
+
+    /**
+     * The {@link #tree} that the {@code _meta} of a response column carries, see {@link #columnMetadata}, or {@code null} where the
+     * column's values hold no collections.
+     */
+    @Nullable
+    public static List<Map<String, Object>> treeOf(@Nullable Map<String, Object> meta) {
+        if (meta == null || meta.get(CHILDREN_METADATA) instanceof List<?> == false) {
+            return null;
+        }
+        // columnMetadata puts the tree there, and the generic map serialization of _meta keeps its lists and maps
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> tree = (List<Map<String, Object>>) meta.get(CHILDREN_METADATA);
+        return tree;
+    }
+
+    /**
+     * Each child as its {@code name} and {@code type}, and a {@link DataType#NESTED} child with the {@code children} of its own
+     * schema, in the order of the children. A struct would be described the same way, with a type of its own.
+     */
+    public List<Map<String, Object>> tree() {
+        List<Map<String, Object>> tree = new ArrayList<>(children.size());
+        for (Child child : children) {
+            Map<String, Object> node = new LinkedHashMap<>();
+            node.put("name", child.name());
+            node.put("type", child.type().outputType());
+            if (child.schema() != null) {
+                node.put(CHILDREN_METADATA, child.schema().tree());
+            }
+            tree.add(node);
+        }
+        return tree;
     }
 
     /**

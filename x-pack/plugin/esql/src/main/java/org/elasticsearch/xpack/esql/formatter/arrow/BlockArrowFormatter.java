@@ -38,6 +38,9 @@ abstract class BlockArrowFormatter {
 
     static final String ESQL_TYPE_METADATA = "elastic:type";
 
+    /** The field metadata key of the children of the objects a column's values hold, as json, see {@link ArrowResponse.Column}. */
+    static final String ESQL_CHILDREN_METADATA = "elastic:children";
+
     private static final byte[] ZERO_BYTES = new byte[4096];
 
     /**

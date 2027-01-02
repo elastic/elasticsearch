@@ -2665,7 +2665,8 @@ setup:
       esql.query:
         body:
           query: 'FROM nested_expand | NESTED_EXPAND items | KEEP id, items | SORT id | LIMIT 1'
-  - match: { columns: [{name: id, type: keyword}, {name: items, type: nested}] }
+  - match: { columns.0: {name: id, type: keyword} }
+  - match: { columns.1: {name: items, type: nested, _meta: { children: [ { "name": "qty", "type": "long" }, { "name": "sku", "type": "keyword" } ] } } }
   - match: { values: [["1", [{"qty": 1, "sku": "a"}, {"qty": 2, "sku": "b"}]]] }
   - do:
       allowed_warnings_regex:
@@ -2673,7 +2674,7 @@ setup:
       esql.query:
         body:
           query: 'FROM nested_expand | WHERE NESTED_ANY(items.qty > 1) | KEEP items'
-  - match: { columns: [{name: items, type: nested}] }
+  - match: { columns: [{name: items, type: nested, _meta: { children: [ { "name": "qty", "type": "long" }, { "name": "sku", "type": "keyword" } ] } }] }
   - match: { values: [[[{"qty": 1, "sku": "a"}, {"qty": 2, "sku": "b"}]]] }
   - do:
       allowed_warnings_regex:
@@ -2682,7 +2683,7 @@ setup:
         body:
           query: 'FROM nested_expand | NESTED_EXPAND items | KEEP i* | SORT id, items.sku'
   - match: { columns.0.name: "id" }
-  - match: { columns.1: {name: items, type: nested} }
+  - match: { columns.1: {name: items, type: nested, _meta: { children: [ { "name": "qty", "type": "long" }, { "name": "sku", "type": "keyword" } ] } } }
   - match: { columns.2.name: "items.qty" }
   - match: { columns.3.name: "items.sku" }
 

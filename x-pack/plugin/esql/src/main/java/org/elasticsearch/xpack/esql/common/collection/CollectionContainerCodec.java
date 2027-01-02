@@ -43,6 +43,8 @@ import java.nio.ByteBuffer;
  *     <li>A leading format byte names the layout of the rest, so a reader rejects a layout it does not know instead of misreading
  *     it. That does not make a new layout safe to write: it needs a transport version of its own, and the layout before it has to
  *     be written until every node supports that version.</li>
+ *     <li>{@code DEDUP} and {@code LIMIT BY} compare and group the values of a column by their bytes, so every value of a column
+ *     must be written in one layout, and equal collections with the same schema must give equal bytes.</li>
  * </ul>
  */
 public final class CollectionContainerCodec {

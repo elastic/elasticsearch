@@ -69,10 +69,18 @@ public class WeightedAvgAggregationBuilder extends MultiValuesSourceAggregationB
         return this;
     }
 
+    MultiValuesSourceFieldConfig value() {
+        return getFieldConfig(VALUE_FIELD.getPreferredName());
+    }
+
     public WeightedAvgAggregationBuilder weight(MultiValuesSourceFieldConfig weightConfig) {
         weightConfig = Objects.requireNonNull(weightConfig, "Configuration for field [" + WEIGHT_FIELD + "] cannot be null");
         field(WEIGHT_FIELD.getPreferredName(), weightConfig);
         return this;
+    }
+
+    MultiValuesSourceFieldConfig weight() {
+        return getFieldConfig(WEIGHT_FIELD.getPreferredName());
     }
 
     /**

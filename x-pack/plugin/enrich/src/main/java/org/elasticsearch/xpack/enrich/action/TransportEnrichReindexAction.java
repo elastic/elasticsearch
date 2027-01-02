@@ -19,6 +19,7 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.reindex.ReindexRequest;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.reindex.ReindexPlugin;
@@ -58,7 +59,8 @@ public class TransportEnrichReindexAction extends TransportReindexAction {
         ResourceWatcherService watcherService,
         FeatureService featureService,
         TaskResultsService taskResultsService,
-        CircuitBreakerService circuitBreakerService
+        CircuitBreakerService circuitBreakerService,
+        SystemIndices systemIndices
     ) {
         super(
             EnrichReindexAction.NAME,
@@ -81,7 +83,8 @@ public class TransportEnrichReindexAction extends TransportReindexAction {
             new ReindexSettings(),
             featureService,
             taskResultsService,
-            circuitBreakerService
+            circuitBreakerService,
+            systemIndices
         );
         this.bulkClient = new OriginSettingClient(client, ENRICH_ORIGIN);
     }

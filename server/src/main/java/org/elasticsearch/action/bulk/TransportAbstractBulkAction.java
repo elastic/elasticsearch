@@ -330,7 +330,13 @@ public abstract class TransportAbstractBulkAction extends HandledTransportAction
                 if (indexRequest.isPipelineResolved() == false) {
                     var pipeline = resolvedPipelineCache.computeIfAbsent(
                         new PipelineCacheKey(actionRequest.index(), indexRequest.index()),
-                        (index) -> IngestService.resolvePipelines(actionRequest, indexRequest, project, pipelineResolutionTimeMillis)
+                        (index) -> IngestService.resolvePipelines(
+                            actionRequest,
+                            indexRequest,
+                            project,
+                            pipelineResolutionTimeMillis,
+                            systemIndices
+                        )
                     );
                     IngestService.setPipelineOnRequest(indexRequest, pipeline);
                 }

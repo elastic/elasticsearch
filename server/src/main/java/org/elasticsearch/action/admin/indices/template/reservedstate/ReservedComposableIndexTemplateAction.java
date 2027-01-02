@@ -167,12 +167,12 @@ public class ReservedComposableIndexTemplateAction
         // 3. delete composable index templates (this will fail on attached data streams, unless we added a higher priority one)
         if (composablesToDelete.isEmpty() == false) {
             var composableNames = composablesToDelete.stream().map(c -> composableIndexNameFromReservedName(c)).toArray(String[]::new);
-            project = MetadataIndexTemplateService.innerRemoveIndexTemplateV2(project, composableNames);
+            project = indexTemplateService.innerRemoveIndexTemplateV2(project, composableNames);
         }
 
         // 4. validate for v2 composable template overlaps
         for (var request : composables) {
-            MetadataIndexTemplateService.v2TemplateOverlaps(project.templatesV2(), request.name(), request.indexTemplate(), true);
+            indexTemplateService.validateV2TemplateOverlaps(project, request.name(), request.indexTemplate());
         }
 
         Set<String> componentEntities = components.stream().map(r -> reservedComponentName(r.name())).collect(Collectors.toSet());

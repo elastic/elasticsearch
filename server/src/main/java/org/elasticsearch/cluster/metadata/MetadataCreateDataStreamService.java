@@ -38,6 +38,7 @@ import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.MetadataFieldMapper;
 import org.elasticsearch.indices.SystemDataStreamDescriptor;
 import org.elasticsearch.indices.SystemIndexDescriptor;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.threadpool.ThreadPool;
 
@@ -289,9 +290,10 @@ public class MetadataCreateDataStreamService {
         }
 
         final boolean isSystem = systemDataStreamDescriptor != null;
-        final ComposableIndexTemplate template = isSystem
+        final boolean usesDescriptorTemplate = isSystem && systemDataStreamDescriptor.isAutomaticallyManaged();
+        final ComposableIndexTemplate template = usesDescriptorTemplate
             ? systemDataStreamDescriptor.getComposableIndexTemplate()
-            : lookupTemplateForDataStream(dataStreamName, currentProject);
+            : lookupTemplateForDataStream(dataStreamName, currentProject, metadataCreateIndexService.getSystemIndices());
         // The initial backing index and the initial failure store index will have the same initial generation.
         // This is not a problem as both have different prefixes (`.ds-` vs `.fs-`) and both will be using the same `generation` field
         // when rolling over in the future.
@@ -300,7 +302,7 @@ public class MetadataCreateDataStreamService {
             currentProject,
             systemDataStreamDescriptor,
             template,
-            isSystem
+            usesDescriptorTemplate
         );
 
         // If we need to create a failure store, do so first. Do not reroute during the creation since we will do
@@ -356,7 +358,12 @@ public class MetadataCreateDataStreamService {
         dsBackingIndices.add(writeIndex.getIndex());
         boolean hidden = isSystem || template.getDataStreamTemplate().isHidden();
         final IndexMode indexMode = newProject.retrieveIndexModeFromTemplate(template);
-        final DataStreamLifecycle lifecycle = resolveDataStreamLifecycle(currentProject, systemDataStreamDescriptor, template, isSystem);
+        final DataStreamLifecycle lifecycle = resolveDataStreamLifecycle(
+            currentProject,
+            systemDataStreamDescriptor,
+            template,
+            usesDescriptorTemplate
+        );
         List<Index> failureIndices = failureStoreIndex == null ? List.of() : List.of(failureStoreIndex.getIndex());
         DataStream newDataStream = new DataStream(
             dataStreamName,
@@ -473,7 +480,10 @@ public class MetadataCreateDataStreamService {
     ) throws Exception {
         final ProjectMetadata projectMetadata = currentState.metadata().getProject(projectId);
         assert dataStream.isSystem() == false : "Automatic backing index creation is not supported for system time series data streams.";
-        final ComposableIndexTemplate template = dataStream.getEffectiveIndexTemplate(projectMetadata);
+        final ComposableIndexTemplate template = dataStream.getEffectiveIndexTemplate(
+            projectMetadata,
+            metadataCreateIndexService.getSystemIndices()
+        );
         CreateIndexClusterStateUpdateRequest createIndexRequest = new CreateIndexClusterStateUpdateRequest(
             "initialize_past_backing_index",
             projectId,
@@ -551,8 +561,18 @@ public class MetadataCreateDataStreamService {
         return currentState;
     }
 
-    public static ComposableIndexTemplate lookupTemplateForDataStream(String dataStreamName, ProjectMetadata projectMetadata) {
-        final String v2Template = MetadataIndexTemplateService.findV2Template(projectMetadata, dataStreamName, false);
+    /**
+     * Returns the composable template of the project that the data stream uses, see
+     * {@link MetadataIndexTemplateService#findV2Template(ProjectMetadata, String, boolean, SystemIndices)}.
+     *
+     * @throws IllegalArgumentException if there is no such template or it has no data stream template
+     */
+    public static ComposableIndexTemplate lookupTemplateForDataStream(
+        String dataStreamName,
+        ProjectMetadata projectMetadata,
+        SystemIndices systemIndices
+    ) {
+        final String v2Template = MetadataIndexTemplateService.findV2Template(projectMetadata, dataStreamName, false, systemIndices);
         if (v2Template == null) {
             throw new IllegalArgumentException("no matching index template found for data stream [" + dataStreamName + "]");
         }
@@ -581,9 +601,9 @@ public class MetadataCreateDataStreamService {
         ProjectMetadata project,
         SystemDataStreamDescriptor systemDataStreamDescriptor,
         ComposableIndexTemplate template,
-        boolean isSystem
+        boolean usesDescriptorTemplate
     ) {
-        DataStreamOptions.Builder builder = isSystem
+        DataStreamOptions.Builder builder = usesDescriptorTemplate
             ? MetadataIndexTemplateService.resolveDataStreamOptions(template, systemDataStreamDescriptor.getComponentTemplates())
             : MetadataIndexTemplateService.resolveDataStreamOptions(template, project.componentTemplates());
         return builder == null ? null : builder.build();
@@ -593,9 +613,9 @@ public class MetadataCreateDataStreamService {
         ProjectMetadata project,
         SystemDataStreamDescriptor systemDataStreamDescriptor,
         ComposableIndexTemplate template,
-        boolean isSystem
+        boolean usesDescriptorTemplate
     ) {
-        DataStreamLifecycle.Builder builder = isSystem
+        DataStreamLifecycle.Builder builder = usesDescriptorTemplate
             ? MetadataIndexTemplateService.resolveLifecycle(template, systemDataStreamDescriptor.getComponentTemplates())
             : MetadataIndexTemplateService.resolveLifecycle(template, project.componentTemplates());
         return builder == null ? null : builder.build();

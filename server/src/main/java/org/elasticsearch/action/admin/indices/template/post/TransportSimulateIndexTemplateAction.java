@@ -156,7 +156,7 @@ public class TransportSimulateIndexTemplateAction extends TransportLocalProjectM
             projectWithTemplate = removeExistingAbstractions(state.metadata(), request.getIndexName());
         }
 
-        String matchingTemplate = findV2Template(projectWithTemplate, request.getIndexName(), false);
+        String matchingTemplate = findV2Template(projectWithTemplate, request.getIndexName(), false, systemIndices);
         if (matchingTemplate == null) {
             listener.onResponse(new SimulateIndexTemplateResponse(null, null));
             return;

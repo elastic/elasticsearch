@@ -1004,7 +1004,8 @@ public class SnapshotResiliencyTestHelper {
                             IpLocationService.NOOP,
                             FailureStoreMetrics.NOOP,
                             projectResolver,
-                            featureService
+                            featureService,
+                            EmptySystemIndices.INSTANCE
                         ),
                         client,
                         actionFilters,

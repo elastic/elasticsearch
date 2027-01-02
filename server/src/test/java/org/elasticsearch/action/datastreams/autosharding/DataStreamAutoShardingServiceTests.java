@@ -44,6 +44,8 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.IndexingStats;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.indices.SystemDataStreamDescriptor;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -80,10 +82,12 @@ public class DataStreamAutoShardingServiceTests extends ESTestCase {
 
     private static final int MIN_WRITE_THREADS = 2;
     private static final int MAX_WRITE_THREADS = 32;
+    private static final String UNMANAGED_SYSTEM_DATA_STREAM = ".test-unmanaged";
 
     private ClusterSettings clusterSettings;
     private ClusterService clusterService;
     private ThreadPool threadPool;
+    private SystemIndices systemIndices;
     private List<Decision> decisionsLogged;
     private DataStreamAutoShardingService service;
     private long now;
@@ -92,6 +96,7 @@ public class DataStreamAutoShardingServiceTests extends ESTestCase {
     @Before
     public void setupService() {
         threadPool = new TestThreadPool(getTestName());
+        systemIndices = unmanagedSystemDataStreamIndices();
         Set<Setting<?>> builtInClusterSettings = new HashSet<>(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
         builtInClusterSettings.add(
             Setting.boolSetting(
@@ -108,6 +113,7 @@ public class DataStreamAutoShardingServiceTests extends ESTestCase {
         service = new DataStreamAutoShardingService(
             Settings.builder().put(DataStreamAutoShardingService.DATA_STREAMS_AUTO_SHARDING_ENABLED, true).build(),
             clusterService,
+            systemIndices,
             () -> now,
             decisionsLogged::add
         );
@@ -145,6 +151,7 @@ public class DataStreamAutoShardingServiceTests extends ESTestCase {
             DataStreamAutoShardingService disabledAutoshardingService = new DataStreamAutoShardingService(
                 Settings.EMPTY,
                 clusterService,
+                systemIndices,
                 System::currentTimeMillis
             );
 
@@ -1728,6 +1735,55 @@ public class DataStreamAutoShardingServiceTests extends ESTestCase {
         assertThat(result.type(), is(NO_CHANGE_REQUIRED));
         assertThat(result.targetNumberOfShards(), is(3));
         assertThat(decisionsLogged.getLast().inputs().minNumberOfShards(), is(3));
+    }
+
+    /**
+     * An unmanaged system data stream ignores a broader template with a higher priority, so the {@code lookup} mode of that template
+     * doesn't switch auto-sharding off.
+     */
+    public void testCalculateIgnoresBroaderTemplateOfUnmanagedSystemDataStream() {
+        var projectId = randomProjectIdOrDefault();
+        ProjectMetadata.Builder builder = ProjectMetadata.builder(projectId);
+        DataStream dataStream = createDataStream(
+            builder,
+            UNMANAGED_SYSTEM_DATA_STREAM,
+            1,
+            now,
+            List.of(now - 3000, now - 2000, now - 1000),
+            getWriteLoad(1, 2.0, 2.0, 2.0),
+            null
+        ).copy().setSystem(true).setHidden(true).build();
+        builder.put(
+            "broader",
+            ComposableIndexTemplate.builder()
+                .indexPatterns(List.of(".test-*"))
+                .priority(10L)
+                .template(new Template(Settings.builder().put("index.mode", "lookup").build(), null, null))
+                .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+                .build()
+        );
+        ClusterState state = createClusterStateWithDataStream(builder);
+
+        AutoShardingResult result = service.calculate(
+            state.projectState(projectId),
+            dataStream,
+            createIndexStats(1, 9999.0, 9999.0, 9999.0)
+        );
+        assertThat(result.type(), is(INCREASE_SHARDS));
+    }
+
+    private static SystemIndices unmanagedSystemDataStreamIndices() {
+        SystemDataStreamDescriptor descriptor = new SystemDataStreamDescriptor(
+            UNMANAGED_SYSTEM_DATA_STREAM,
+            "unmanaged system data stream",
+            SystemDataStreamDescriptor.Type.EXTERNAL_UNMANAGED,
+            null,
+            Map.of(),
+            List.of("test"),
+            "test",
+            null
+        );
+        return new SystemIndices(List.of(new SystemIndices.Feature("test", "test feature", List.of(), List.of(descriptor))));
     }
 
     /**

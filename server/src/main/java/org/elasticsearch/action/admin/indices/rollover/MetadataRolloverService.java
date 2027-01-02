@@ -325,13 +325,15 @@ public class MetadataRolloverService {
         final SystemDataStreamDescriptor systemDataStreamDescriptor;
         if (dataStream.isSystem() == false) {
             systemDataStreamDescriptor = null;
-            templateV2 = dataStream.getEffectiveIndexTemplate(projectState.metadata());
+            templateV2 = dataStream.getEffectiveIndexTemplate(projectState.metadata(), systemIndices);
         } else {
             systemDataStreamDescriptor = systemIndices.findMatchingDataStreamDescriptor(dataStreamName);
             if (systemDataStreamDescriptor == null) {
                 throw new IllegalArgumentException("no system data stream descriptor found for data stream [" + dataStreamName + "]");
             }
-            templateV2 = systemDataStreamDescriptor.getComposableIndexTemplate();
+            templateV2 = systemDataStreamDescriptor.isAutomaticallyManaged()
+                ? systemDataStreamDescriptor.getComposableIndexTemplate()
+                : dataStream.getEffectiveIndexTemplate(projectState.metadata(), systemIndices);
         }
 
         final DataStream.DataStreamIndices dataStreamIndices = dataStream.getDataStreamIndices(isFailureStoreRollover);
@@ -575,7 +577,7 @@ public class MetadataRolloverService {
         final SystemDataStreamDescriptor descriptor,
         Instant now
     ) {
-        Settings settings = descriptor != null ? Settings.EMPTY : HIDDEN_INDEX_SETTINGS;
+        Settings settings = descriptor != null && descriptor.isAutomaticallyManaged() ? Settings.EMPTY : HIDDEN_INDEX_SETTINGS;
         return prepareCreateIndexRequest(projectId, targetIndexName, targetIndexName, "rollover_data_stream", createIndexRequest, settings)
             .dataStreamName(dataStreamName)
             .nameResolvedInstant(now.toEpochMilli())

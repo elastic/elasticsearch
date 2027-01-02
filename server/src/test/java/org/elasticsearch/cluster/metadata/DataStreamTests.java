@@ -31,6 +31,7 @@ import org.elasticsearch.index.IndexSettingProviders;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.DateFieldMapper;
+import org.elasticsearch.indices.EmptySystemIndices;
 import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 import org.elasticsearch.test.AbstractXContentSerializingTestCase;
@@ -3151,7 +3152,10 @@ public class DataStreamTests extends AbstractXContentSerializingTestCase<DataStr
         // No matching template, so we expect an IllegalArgumentException
         DataStream dataStream = createTestInstance();
         ProjectMetadata.Builder projectMetadataBuilder = ProjectMetadata.builder(randomProjectIdOrDefault());
-        assertThrows(IllegalArgumentException.class, () -> dataStream.getEffectiveIndexTemplate(projectMetadataBuilder.build()));
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> dataStream.getEffectiveIndexTemplate(projectMetadataBuilder.build(), EmptySystemIndices.INSTANCE)
+        );
     }
 
     public void testGetEffectiveIndexTemplateTemplateNoOverrides() throws IOException {
@@ -3177,7 +3181,10 @@ public class DataStreamTests extends AbstractXContentSerializingTestCase<DataStr
                     )
                 )
             );
-        assertThat(dataStream.getEffectiveIndexTemplate(projectMetadataBuilder.build()), equalTo(indexTemplate));
+        assertThat(
+            dataStream.getEffectiveIndexTemplate(projectMetadataBuilder.build(), EmptySystemIndices.INSTANCE),
+            equalTo(indexTemplate)
+        );
     }
 
     public void testGetEffectiveIndexTemplateDataStreamSettingsOnly() throws IOException {
@@ -3201,7 +3208,10 @@ public class DataStreamTests extends AbstractXContentSerializingTestCase<DataStr
             .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
             .template(expectedTemplateBuilder)
             .build();
-        assertThat(dataStream.getEffectiveIndexTemplate(projectMetadataBuilder.build()), equalTo(expectedEffectiveTemplate));
+        assertThat(
+            dataStream.getEffectiveIndexTemplate(projectMetadataBuilder.build(), EmptySystemIndices.INSTANCE),
+            equalTo(expectedEffectiveTemplate)
+        );
     }
 
     public void testGetEffectiveIndexTemplate() throws IOException {
@@ -3261,7 +3271,10 @@ public class DataStreamTests extends AbstractXContentSerializingTestCase<DataStr
             .template(expectedTemplateBuilder)
             .componentTemplates(componentTemplates)
             .build();
-        assertThat(dataStream.getEffectiveIndexTemplate(projectMetadataBuilder.build()), equalTo(expectedEffectiveTemplate));
+        assertThat(
+            dataStream.getEffectiveIndexTemplate(projectMetadataBuilder.build(), EmptySystemIndices.INSTANCE),
+            equalTo(expectedEffectiveTemplate)
+        );
     }
 
     public void testGetEffectiveMappingsNoMatchingTemplate() {
@@ -3270,7 +3283,12 @@ public class DataStreamTests extends AbstractXContentSerializingTestCase<DataStr
         ProjectMetadata.Builder projectMetadataBuilder = ProjectMetadata.builder(randomProjectIdOrDefault());
         assertThrows(
             IllegalArgumentException.class,
-            () -> dataStream.getEffectiveMappings(projectMetadataBuilder.build(), null, IndexSettingProviders.EMPTY)
+            () -> dataStream.getEffectiveMappings(
+                projectMetadataBuilder.build(),
+                EmptySystemIndices.INSTANCE,
+                null,
+                IndexSettingProviders.EMPTY
+            )
         );
     }
 
@@ -3295,7 +3313,10 @@ public class DataStreamTests extends AbstractXContentSerializingTestCase<DataStr
             .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
             .template(expectedTemplateBuilder)
             .build();
-        assertThat(dataStream.getEffectiveIndexTemplate(projectMetadataBuilder.build()), equalTo(expectedEffectiveTemplate));
+        assertThat(
+            dataStream.getEffectiveIndexTemplate(projectMetadataBuilder.build(), EmptySystemIndices.INSTANCE),
+            equalTo(expectedEffectiveTemplate)
+        );
     }
 
     private static CompressedXContent randomMappings() {

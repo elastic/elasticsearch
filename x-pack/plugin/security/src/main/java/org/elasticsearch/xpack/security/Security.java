@@ -808,9 +808,10 @@ public class Security extends Plugin
     /**
      * Data stream lifecycle only manages restricted system data streams matched by a hard-coded list of patterns on its internal user,
      * and it cannot see that list. A system data stream with a lifecycle that falls outside the list makes lifecycle rollover fail with a
-     * security exception at runtime, so this is checked at startup in tests via an assertion.
+     * security exception at runtime, so this is checked at startup in tests via an assertion. Unmanaged system data streams are always
+     * checked, because their lifecycle comes from a template that is only known at runtime.
      *
-     * @return the names of the system data streams that data stream lifecycle would manage but cannot be rolled over by its user
+     * @return the names of the system data streams that data stream lifecycle may manage but cannot be rolled over by its user
      */
     // pkg private for testing
     static List<String> systemDataStreamsNotManageableByDataStreamLifecycle(
@@ -826,7 +827,7 @@ public class Security extends Plugin
         return systemIndices.getFeatures()
             .stream()
             .flatMap(feature -> feature.getDataStreamDescriptors().stream())
-            .filter(Security::isManagedByDataStreamLifecycle)
+            .filter(descriptor -> descriptor.isAutomaticallyManaged() == false || isManagedByDataStreamLifecycle(descriptor))
             .map(SystemDataStreamDescriptor::getDataStreamName)
             .filter(
                 name -> canRollover.test(name, null, IndexComponentSelector.DATA) == false
@@ -1278,6 +1279,7 @@ public class Security extends Plugin
             expressionResolver,
             operatorPrivilegesService.get(),
             restrictedIndices,
+            coreSystemIndices,
             authorizationDenialMessages.get(),
             linkedProjectConfigService,
             projectResolver,

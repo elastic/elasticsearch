@@ -73,6 +73,7 @@ import org.elasticsearch.index.reindex.ResumeBulkByPaginatedSearchResponse;
 import org.elasticsearch.index.reindex.ResumeInfo;
 import org.elasticsearch.index.reindex.ResumeReindexAction;
 import org.elasticsearch.index.reindex.TaskRelocatedException;
+import org.elasticsearch.indices.EmptySystemIndices;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.mocksocket.MockHttpServer;
 import org.elasticsearch.script.ScriptService;
@@ -1262,7 +1263,8 @@ public class ReindexerTests extends ESTestCase {
                     mock(ReindexRelocationNodePicker.class),
                     featureService,
                     mock(TaskResultsService.class),
-                    noopCircuitBreakerService()
+                    noopCircuitBreakerService(),
+                    EmptySystemIndices.INSTANCE
                 );
 
                 // Simulate a worker request: PIT already set by leader, slice info from leader
@@ -1559,7 +1561,8 @@ public class ReindexerTests extends ESTestCase {
                 mock(ReindexRelocationNodePicker.class),
                 featureService,
                 mock(TaskResultsService.class),
-                noopCircuitBreakerService()
+                noopCircuitBreakerService(),
+                EmptySystemIndices.INSTANCE
             );
 
             final ReindexRequest request = new ReindexRequest();
@@ -1627,7 +1630,8 @@ public class ReindexerTests extends ESTestCase {
                     mock(ReindexRelocationNodePicker.class),
                     featureService,
                     mock(TaskResultsService.class),
-                    noopCircuitBreakerService()
+                    noopCircuitBreakerService(),
+                    EmptySystemIndices.INSTANCE
                 );
 
                 final ReindexRequest request = new ReindexRequest();
@@ -1704,7 +1708,8 @@ public class ReindexerTests extends ESTestCase {
                     mock(ReindexRelocationNodePicker.class),
                     featureService,
                     mock(TaskResultsService.class),
-                    noopCircuitBreakerService()
+                    noopCircuitBreakerService(),
+                    EmptySystemIndices.INSTANCE
                 );
 
                 final ReindexRequest request = new ReindexRequest();
@@ -1777,7 +1782,8 @@ public class ReindexerTests extends ESTestCase {
                     mock(ReindexRelocationNodePicker.class),
                     featureService,
                     mock(TaskResultsService.class),
-                    noopCircuitBreakerService()
+                    noopCircuitBreakerService(),
+                    EmptySystemIndices.INSTANCE
                 );
 
                 final var termQuery = QueryBuilders.termQuery("field", "value");
@@ -1849,7 +1855,8 @@ public class ReindexerTests extends ESTestCase {
                     mock(ReindexRelocationNodePicker.class),
                     featureService,
                     mock(TaskResultsService.class),
-                    noopCircuitBreakerService()
+                    noopCircuitBreakerService(),
+                    EmptySystemIndices.INSTANCE
                 );
 
                 final String projectRouting = "_alias:linked";
@@ -1923,7 +1930,8 @@ public class ReindexerTests extends ESTestCase {
                     mock(ReindexRelocationNodePicker.class),
                     featureService,
                     mock(TaskResultsService.class),
-                    noopCircuitBreakerService()
+                    noopCircuitBreakerService(),
+                    EmptySystemIndices.INSTANCE
                 );
 
                 // Simulate a worker request: PIT already set by leader, slice info from leader
@@ -2000,7 +2008,8 @@ public class ReindexerTests extends ESTestCase {
                     mock(ReindexRelocationNodePicker.class),
                     featureService,
                     mock(TaskResultsService.class),
-                    noopCircuitBreakerService()
+                    noopCircuitBreakerService(),
+                    EmptySystemIndices.INSTANCE
                 );
 
                 final ReindexRequest request = new ReindexRequest();
@@ -2073,7 +2082,8 @@ public class ReindexerTests extends ESTestCase {
                     mock(ReindexRelocationNodePicker.class),
                     featureService,
                     mock(TaskResultsService.class),
-                    noopCircuitBreakerService()
+                    noopCircuitBreakerService(),
+                    EmptySystemIndices.INSTANCE
                 );
 
                 final ReindexRequest request = new ReindexRequest();
@@ -2146,7 +2156,8 @@ public class ReindexerTests extends ESTestCase {
                     mock(ReindexRelocationNodePicker.class),
                     featureService,
                     mock(TaskResultsService.class),
-                    noopCircuitBreakerService()
+                    noopCircuitBreakerService(),
+                    EmptySystemIndices.INSTANCE
                 );
 
                 final ReindexRequest request = new ReindexRequest();
@@ -2250,7 +2261,8 @@ public class ReindexerTests extends ESTestCase {
                     mock(ReindexRelocationNodePicker.class),
                     featureService,
                     mock(TaskResultsService.class),
-                    noopCircuitBreakerService()
+                    noopCircuitBreakerService(),
+                    EmptySystemIndices.INSTANCE
                 );
                 reindexerRef.set(reindexer);
 
@@ -2433,7 +2445,8 @@ public class ReindexerTests extends ESTestCase {
                     mock(ReindexRelocationNodePicker.class),
                     featureService,
                     mock(TaskResultsService.class),
-                    noopCircuitBreakerService()
+                    noopCircuitBreakerService(),
+                    EmptySystemIndices.INSTANCE
                 );
 
                 final ReindexRequest request = new ReindexRequest();
@@ -2505,7 +2518,8 @@ public class ReindexerTests extends ESTestCase {
                     mock(ReindexRelocationNodePicker.class),
                     featureService,
                     mock(TaskResultsService.class),
-                    noopCircuitBreakerService()
+                    noopCircuitBreakerService(),
+                    EmptySystemIndices.INSTANCE
                 );
 
                 final ReindexRequest request = new ReindexRequest();
@@ -2577,7 +2591,8 @@ public class ReindexerTests extends ESTestCase {
                     mock(ReindexRelocationNodePicker.class),
                     featureService,
                     mock(TaskResultsService.class),
-                    noopCircuitBreakerService()
+                    noopCircuitBreakerService(),
+                    EmptySystemIndices.INSTANCE
                 );
 
                 final IndicesOptions indicesOptions = IndicesOptions.lenientExpandOpen();
@@ -2650,7 +2665,8 @@ public class ReindexerTests extends ESTestCase {
                     mock(ReindexRelocationNodePicker.class),
                     featureService,
                     mock(TaskResultsService.class),
-                    noopCircuitBreakerService()
+                    noopCircuitBreakerService(),
+                    EmptySystemIndices.INSTANCE
                 );
 
                 final ReindexRequest request = new ReindexRequest();
@@ -2771,7 +2787,8 @@ public class ReindexerTests extends ESTestCase {
                     mock(ReindexRelocationNodePicker.class),
                     featureService,
                     mock(TaskResultsService.class),
-                    noopCircuitBreakerService()
+                    noopCircuitBreakerService(),
+                    EmptySystemIndices.INSTANCE
                 );
 
                 ReindexRequest request = new ReindexRequest();
@@ -2880,7 +2897,8 @@ public class ReindexerTests extends ESTestCase {
             mock(ReindexRelocationNodePicker.class),
             mock(FeatureService.class),
             mock(TaskResultsService.class),
-            noopCircuitBreakerService()
+            noopCircuitBreakerService(),
+            EmptySystemIndices.INSTANCE
         );
         RestClient restClient = mock(RestClient.class);
         IOException ioException = new IOException("simulated close failure");
@@ -3281,7 +3299,8 @@ public class ReindexerTests extends ESTestCase {
                 mock(ReindexRelocationNodePicker.class),
                 featureService,
                 mock(TaskResultsService.class),
-                noopCircuitBreakerService()
+                noopCircuitBreakerService(),
+                EmptySystemIndices.INSTANCE
             );
 
             BulkByPaginatedSearchTask task = new BulkByPaginatedSearchTask(
@@ -3489,7 +3508,8 @@ public class ReindexerTests extends ESTestCase {
             // Will default REINDEX_PIT_SEARCH_FEATURE to false
             mock(FeatureService.class),
             taskResultsService,
-            noopCircuitBreakerService()
+            noopCircuitBreakerService(),
+            EmptySystemIndices.INSTANCE
         );
     }
 

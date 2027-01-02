@@ -49,6 +49,7 @@ import org.elasticsearch.index.IndexSettingProviders;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.indices.SystemDataStreamDescriptor;
 import org.elasticsearch.indices.SystemIndices;
+import org.elasticsearch.indices.SystemIndices.DataStreamTemplateSource;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
@@ -247,7 +248,7 @@ public class TransportGetDataStreamsAction extends TransportLocalProjectMetadata
             boolean indexTemplatePreferIlmValue = true;
             String ilmPolicyName = null;
             IndexMode indexMode = dataStream.getIndexMode();
-            if (dataStream.isSystem()) {
+            if (systemIndices.getTemplateSource(dataStream) == DataStreamTemplateSource.DESCRIPTOR) {
                 SystemDataStreamDescriptor dataStreamDescriptor = systemIndices.findMatchingDataStreamDescriptor(dataStream.getName());
                 indexTemplate = dataStreamDescriptor != null ? dataStreamDescriptor.getDataStreamName() : null;
                 if (dataStreamDescriptor != null) {
@@ -267,7 +268,7 @@ public class TransportGetDataStreamsAction extends TransportLocalProjectMetadata
                     indexTemplatePreferIlmValue = PREFER_ILM_SETTING.get(effectiveSettings);
                 }
             } else {
-                indexTemplate = MetadataIndexTemplateService.findV2Template(state.metadata(), dataStream.getName(), false);
+                indexTemplate = MetadataIndexTemplateService.findV2Template(state.metadata(), dataStream.getName(), false, systemIndices);
                 if (indexTemplate != null) {
                     /*
                      * Here we intentionally avoid the full MetadataDataStreamService::getEffectiveSettings and instead do a shortcut that
@@ -278,7 +279,8 @@ public class TransportGetDataStreamsAction extends TransportLocalProjectMetadata
                      */
                     ComposableIndexTemplate template = MetadataCreateDataStreamService.lookupTemplateForDataStream(
                         dataStream.getName(),
-                        state.metadata()
+                        state.metadata(),
+                        systemIndices
                     );
                     Settings templateSettings = MetadataIndexTemplateService.resolveSettings(
                         template,
@@ -293,7 +295,7 @@ public class TransportGetDataStreamsAction extends TransportLocalProjectMetadata
                                 indexSettingProviders,
                                 dataStream,
                                 settings,
-                                dataStream.getEffectiveIndexTemplate(state.metadata())
+                                dataStream.getEffectiveIndexTemplate(state.metadata(), systemIndices)
                             );
                         } catch (IOException e) {
                             throw new RuntimeException("Failed to determine settings for data stream: " + dataStream.getName(), e);

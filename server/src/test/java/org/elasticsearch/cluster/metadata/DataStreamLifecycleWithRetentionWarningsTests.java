@@ -147,7 +147,8 @@ public class DataStreamLifecycleWithRetentionWarningsTests extends ESTestCase {
             mock(ClusterService.class),
             mock(IndicesService.class),
             DataStreamLifecycleSettings.create(ClusterSettings.createBuiltInClusterSettings(settingsWithDefaultRetention)),
-            IndexSettingProviders.EMPTY
+            IndexSettingProviders.EMPTY,
+            EmptySystemIndices.INSTANCE
         );
 
         ProjectMetadata after = metadataDataStreamsService.updateDataLifecycle(

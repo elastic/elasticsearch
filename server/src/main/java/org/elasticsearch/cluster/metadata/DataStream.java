@@ -472,8 +472,9 @@ public final class DataStream implements SimpleDiffable<DataStream>, ToXContentO
         return backingIndices.rolloverOnWrite;
     }
 
-    public ComposableIndexTemplate getEffectiveIndexTemplate(ProjectMetadata projectMetadata) throws IOException {
-        return getMatchingIndexTemplate(projectMetadata).mergeSettings(settings).mergeMappings(mappings);
+    public ComposableIndexTemplate getEffectiveIndexTemplate(ProjectMetadata projectMetadata, SystemIndices systemIndices)
+        throws IOException {
+        return lookupTemplateForDataStream(name, projectMetadata, systemIndices).mergeSettings(settings).mergeMappings(mappings);
     }
 
     /**
@@ -481,6 +482,7 @@ public final class DataStream implements SimpleDiffable<DataStream>, ToXContentO
      * the mapping overrides on this data stream, the mapping from the matching composable template, and the mappings from all component
      * templates in the matching composable template.
      * @param projectMetadata
+     * @param systemIndices Used to find the template of a system data stream
      * @param indicesService  Used in the logic that merges all mappings together into one mapping
      * @param indexSettingProviders Used to resolve the index mode of the next write index, as on rollover
      * @return A JSON CompressedXContent representation of the effective mappings of this data stream
@@ -488,12 +490,13 @@ public final class DataStream implements SimpleDiffable<DataStream>, ToXContentO
      */
     public CompressedXContent getEffectiveMappings(
         ProjectMetadata projectMetadata,
+        SystemIndices systemIndices,
         IndicesService indicesService,
         IndexSettingProviders indexSettingProviders
     ) throws IOException {
         return getEffectiveMappings(
             projectMetadata,
-            getMatchingIndexTemplate(projectMetadata),
+            lookupTemplateForDataStream(name, projectMetadata, systemIndices),
             mappings,
             this,
             indicesService,
@@ -632,10 +635,6 @@ public final class DataStream implements SimpleDiffable<DataStream>, ToXContentO
             }
             return mergedMapping;
         });
-    }
-
-    private ComposableIndexTemplate getMatchingIndexTemplate(ProjectMetadata projectMetadata) {
-        return lookupTemplateForDataStream(name, projectMetadata);
     }
 
     /**

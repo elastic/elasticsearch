@@ -16,6 +16,7 @@ import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.index.reindex.BulkByPaginatedSearchResponse;
 import org.elasticsearch.index.reindex.ReindexRequest;
+import org.elasticsearch.indices.EmptySystemIndices;
 import org.elasticsearch.reindex.PaginatedHitSource.Hit;
 
 /**
@@ -133,7 +134,8 @@ public class ReindexMetadataTests extends AbstractAsyncBulkByPaginatedSearchActi
                 randomPositiveTimeValue(),
                 null,
                 new ReindexSettings(),
-                NoopCircuitBreaker.INSTANCE
+                NoopCircuitBreaker.INSTANCE,
+                EmptySystemIndices.INSTANCE
             );
         }
 

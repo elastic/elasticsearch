@@ -98,6 +98,7 @@ import org.elasticsearch.index.shard.IndexingStats;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.InvalidAliasNameException;
 import org.elasticsearch.indices.InvalidIndexNameException;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchHit;
@@ -2512,6 +2513,7 @@ public class DataStreamIT extends ESIntegTestCase {
             .getProject(ProjectId.DEFAULT);
         IndicesService indicesService = internalCluster().getInstance(IndicesService.class);
         IndexSettingProviders indexSettingProviders = internalCluster().getInstance(IndexSettingProviders.class);
+        SystemIndices systemIndices = internalCluster().getInstance(SystemIndices.class);
         CompressedXContent effectiveMappings = DataStream.getEffectiveMappings(
             projectMetadata,
             composableIndexTemplate,
@@ -2552,7 +2554,7 @@ public class DataStreamIT extends ESIntegTestCase {
             )
         ).actionGet();
         assertThat(
-            getDataStream(dataStreamName).getEffectiveMappings(projectMetadata, indicesService, indexSettingProviders),
+            getDataStream(dataStreamName).getEffectiveMappings(projectMetadata, systemIndices, indicesService, indexSettingProviders),
             equalTo(effectiveMappings)
         );
     }

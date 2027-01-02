@@ -14,6 +14,7 @@ import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.indices.system.SystemResourceDescriptor;
 
@@ -40,8 +41,9 @@ import java.util.stream.Stream;
  * the system data stream. If external, the system feature will allow use of the data stream API, assuming the correct permissions
  * and product origin flag.
  *
- * <p>One interesting implementation detail is that the SystemDataStreamDescriptor manages its own templates for the data stream, so
- * although they have names, they are never listed in the index template or component template APIs.
+ * <p>One interesting implementation detail is that a managed SystemDataStreamDescriptor manages its own templates for the data stream,
+ * so although they have names, they are never listed in the index template or component template APIs. For an unmanaged descriptor, the
+ * owning product installs a composable template whose only index pattern is the data stream name.
  *
  * <p>The descriptor also provides names for the thread pools that Elasticsearch should use to read, search, or modify the descriptor’s
  * indices.
@@ -63,11 +65,11 @@ public class SystemDataStreamDescriptor implements SystemResourceDescriptor {
      * @param description a brief description of what the data stream is used for. Must not be {@code null}
      * @param type the {@link Type} of the data stream which determines how the data stream can be accessed. Must not be {@code null}
      * @param composableIndexTemplate the {@link ComposableIndexTemplate} that contains the mappings and settings for the data stream.
-     *                                Must not be {@code null}
+     *                                Must not be {@code null} for managed types, and must be {@code null} for unmanaged types
      * @param componentTemplates a map that contains {@link ComponentTemplate} instances corresponding to those references in the
-     *                           {@link ComposableIndexTemplate}
+     *                           {@link ComposableIndexTemplate}. Must be empty for unmanaged types
      * @param allowedElasticProductOrigins a list of product origin values that are allowed to access this data stream if the
-     *                                     type is {@link Type#EXTERNAL}. Must not be {@code null}
+     *                                     type is {@link Type#isExternal() external}. Must not be {@code null}
      * @param origin specifies the origin to use when creating or updating the data stream
      * @param executorNames thread pools that should be used for operations on the system data stream
      */
@@ -90,13 +92,18 @@ public class SystemDataStreamDescriptor implements SystemResourceDescriptor {
         }
         this.description = Objects.requireNonNull(description, "description must be specified");
         this.type = Objects.requireNonNull(type, "type must be specified");
-        this.composableIndexTemplate = Objects.requireNonNull(composableIndexTemplate, "composableIndexTemplate must be provided");
+        if (type.isManaged()) {
+            Objects.requireNonNull(composableIndexTemplate, "composableIndexTemplate must be provided");
+        } else if (composableIndexTemplate != null || (componentTemplates != null && componentTemplates.isEmpty() == false)) {
+            throw new IllegalArgumentException("Unmanaged system data stream with templates is not a valid combination");
+        }
+        this.composableIndexTemplate = composableIndexTemplate;
         this.componentTemplates = componentTemplates == null ? Map.of() : Map.copyOf(componentTemplates);
         this.allowedElasticProductOrigins = Objects.requireNonNull(
             allowedElasticProductOrigins,
             "allowedElasticProductOrigins must not be null"
         );
-        if (type == Type.EXTERNAL && allowedElasticProductOrigins.isEmpty()) {
+        if (type.isExternal() && allowedElasticProductOrigins.isEmpty()) {
             throw new IllegalArgumentException("External system data stream without allowed products is not a valid combination");
         }
         this.executorNames = Objects.nonNull(executorNames) ? executorNames : ExecutorNames.DEFAULT_SYSTEM_DATA_STREAM_THREAD_POOLS;
@@ -139,7 +146,7 @@ public class SystemDataStreamDescriptor implements SystemResourceDescriptor {
         return description;
     }
 
-    public ComposableIndexTemplate getComposableIndexTemplate() {
+    public @Nullable ComposableIndexTemplate getComposableIndexTemplate() {
         return composableIndexTemplate;
     }
 
@@ -150,12 +157,12 @@ public class SystemDataStreamDescriptor implements SystemResourceDescriptor {
 
     @Override
     public boolean isAutomaticallyManaged() {
-        return true;
+        return type.isManaged();
     }
 
     @Override
     public boolean isExternal() {
-        return type == Type.EXTERNAL;
+        return type.isExternal();
     }
 
     public String getBackingIndexPattern() {
@@ -184,8 +191,30 @@ public class SystemDataStreamDescriptor implements SystemResourceDescriptor {
         return this.executorNames;
     }
 
+    /**
+     * Internal data streams are only accessed through the APIs of their feature, external ones also through the data stream APIs with an
+     * allowed product origin. Managed data streams use the templates of their descriptor, unmanaged ones use the composable template
+     * whose only index pattern is their name, which their owning product installs.
+     */
     public enum Type {
-        INTERNAL,
-        EXTERNAL
+        INTERNAL(false, true),
+        EXTERNAL(true, true),
+        EXTERNAL_UNMANAGED(true, false);
+
+        private final boolean external;
+        private final boolean managed;
+
+        Type(boolean external, boolean managed) {
+            this.external = external;
+            this.managed = managed;
+        }
+
+        public boolean isExternal() {
+            return external;
+        }
+
+        public boolean isManaged() {
+            return managed;
+        }
     }
 }

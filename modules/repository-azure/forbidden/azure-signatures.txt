@@ -1,0 +1,25 @@
+ # Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ # or more contributor license agreements. Licensed under the "Elastic License
+ # 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ # Public License v 1"; you may not use this file except in compliance with, at
+ # your election, the "Elastic License 2.0", the "GNU Affero General Public
+ # License v3.0 only", or the "Server Side Public License, v 1".
+
+@defaultMessage Upload through AzureBlobStore's checked methods, which verify the CRC-64 of what Azure stored
+com.azure.storage.blob.specialized.BlockBlobAsyncClient#upload(**)
+com.azure.storage.blob.specialized.BlockBlobAsyncClient#uploadWithResponse(**)
+com.azure.storage.blob.specialized.BlockBlobAsyncClient#stageBlock(**)
+com.azure.storage.blob.specialized.BlockBlobAsyncClient#stageBlockWithResponse(**)
+com.azure.storage.blob.specialized.BlockBlobClient#upload(**)
+com.azure.storage.blob.specialized.BlockBlobClient#uploadWithResponse(**)
+com.azure.storage.blob.specialized.BlockBlobClient#stageBlock(**)
+com.azure.storage.blob.specialized.BlockBlobClient#stageBlockWithResponse(**)
+com.azure.storage.blob.BlobAsyncClient#upload(**)
+com.azure.storage.blob.BlobAsyncClient#uploadWithResponse(**)
+com.azure.storage.blob.BlobClient#upload(**)
+com.azure.storage.blob.BlobClient#uploadWithResponse(**)
+com.azure.storage.blob.BlobAsyncClient#uploadFromFile(**)
+com.azure.storage.blob.BlobAsyncClient#uploadFromFileWithResponse(**)
+com.azure.storage.blob.BlobClient#uploadFromFile(**)
+com.azure.storage.blob.BlobClient#uploadFromFileWithResponse(**)
+com.azure.storage.blob.specialized.BlockBlobClient#getBlobOutputStream(**)

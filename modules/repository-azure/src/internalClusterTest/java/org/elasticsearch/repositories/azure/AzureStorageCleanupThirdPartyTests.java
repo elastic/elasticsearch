@@ -31,6 +31,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.blobstore.BlobContainer;
 import org.elasticsearch.common.blobstore.OperationPurpose;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.settings.MockSecureSettings;
@@ -51,8 +52,11 @@ import org.junit.ClassRule;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.nio.channels.Channels;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.util.ArrayList;
@@ -68,6 +72,7 @@ import static org.elasticsearch.common.io.Streams.limitStream;
 import static org.elasticsearch.repositories.blobstore.BlobStoreTestUtil.randomPurpose;
 import static org.hamcrest.Matchers.blankOrNullString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
@@ -250,6 +255,83 @@ public class AzureStorageCleanupThirdPartyTests extends AbstractThirdPartyReposi
             }
         }));
         future.get();
+    }
+
+    public void testEmptyAndSmallUploads() throws Exception {
+        // every upload method, with lengths that go as one Put Blob or as Put Block, including empty blobs, which Put Block cannot send
+        final BlobStoreRepository repo = getRepository();
+        final List<byte[]> written = new ArrayList<>();
+        final List<byte[]> readBack = new ArrayList<>();
+        final List<Exception> overwriteFailures = new ArrayList<>();
+        PlainActionFuture<Void> future = new PlainActionFuture<>();
+        repo.threadPool().generic().execute(ActionRunnable.run(future, () -> {
+            final BlobContainer blobContainer = repo.blobStore().blobContainer(repo.basePath().add("small_writes"));
+            try {
+                for (int length : new int[] { 0, 1, between(2, ByteSizeUnit.KB.toIntBytes(512)) }) {
+                    for (int method = 0; method < 5; method++) {
+                        final byte[] data = randomByteArrayOfLength(length);
+                        final String blobName = UUIDs.base64UUID();
+                        writeSmallBlob(blobContainer, method, blobName, data, false);
+                        try {
+                            writeSmallBlob(blobContainer, method, blobName, randomByteArrayOfLength(length + 1), true);
+                            overwriteFailures.add(null);
+                        } catch (Exception e) {
+                            overwriteFailures.add(e);
+                        }
+                        written.add(data);
+                        try (InputStream input = blobContainer.readBlob(randomPurpose(), blobName)) {
+                            readBack.add(input.readAllBytes());
+                        }
+                    }
+                }
+            } finally {
+                blobContainer.delete(randomPurpose());
+            }
+        }));
+        future.get();
+
+        for (int i = 0; i < written.size(); i++) {
+            assertArrayEquals(written.get(i), readBack.get(i));
+            final Exception overwriteFailure = overwriteFailures.get(i);
+            final int method = i % 5; // same method as in the loop above
+            if (method == 0 || method == 4) {
+                // writes of in-memory bytes report the conflict as the BlobStorageException itself, not wrapped
+                assertNotNull("overwrite of an existing blob must fail", overwriteFailure);
+            } else {
+                assertThat(overwriteFailure, instanceOf(FileAlreadyExistsException.class));
+            }
+        }
+    }
+
+    private static void writeSmallBlob(BlobContainer blobContainer, int method, String blobName, byte[] data, boolean failIfAlreadyExists)
+        throws IOException {
+        switch (method) {
+            case 0 -> blobContainer.writeBlob(randomPurpose(), blobName, new BytesArray(data), failIfAlreadyExists);
+            case 1 -> blobContainer.writeBlob(randomPurpose(), blobName, new ByteArrayInputStream(data), data.length, failIfAlreadyExists);
+            case 2 -> blobContainer.writeBlobAtomic(
+                randomPurpose(),
+                blobName,
+                data.length,
+                (offset, size) -> new ByteArrayInputStream(data, Math.toIntExact(offset), Math.toIntExact(size)),
+                failIfAlreadyExists,
+                Runnable::run
+            );
+            case 3 -> blobContainer.writeBlobAtomic(
+                randomPurpose(),
+                blobName,
+                new ByteArrayInputStream(data),
+                data.length,
+                failIfAlreadyExists
+            );
+            case 4 -> blobContainer.writeMetadataBlob(
+                randomPurpose(),
+                blobName,
+                failIfAlreadyExists,
+                randomBoolean(),
+                out -> out.write(data)
+            );
+            default -> throw new AssertionError("unexpected upload method " + method);
+        }
     }
 
     public void testReadFromPositionLargerThanBlobLength() {

@@ -65,9 +65,15 @@ public class MockAzureBlobStore {
         });
     }
 
-    public void putBlockList(String path, List<String> blockIds, @Nullable String leaseId, @Nullable String accessTier) {
+    public void putBlockList(
+        String path,
+        List<String> blockIds,
+        @Nullable String ifNoneMatch,
+        @Nullable String leaseId,
+        @Nullable String accessTier
+    ) {
         final AzureBlockBlob blob = getExistingBlob(path);
-        blob.putBlockList(blockIds, leaseId);
+        blob.putBlockList(blockIds, ifNoneMatch, leaseId);
         if (accessTier != null) {
             blob.setAccessTier(accessTier);
         }
@@ -233,8 +239,13 @@ public class MockAzureBlobStore {
             }
         }
 
-        public void putBlockList(List<String> blockIds, @Nullable String leaseId) throws BadRequestException {
+        public void putBlockList(List<String> blockIds, @Nullable String ifNoneMatchHeaderValue, @Nullable String leaseId)
+            throws BadRequestException {
             synchronized (writeLock) {
+                // blocks that are not committed yet do not make the blob exist
+                if (contents != null && matches(ifNoneMatchHeaderValue)) {
+                    throw blobAlreadyExists();
+                }
                 lease.checkLeaseForWrite(leaseId);
                 final List<String> unresolvedBlocks = blockIds.stream().filter(bId -> blocks.containsKey(bId) == false).toList();
                 if (unresolvedBlocks.isEmpty() == false) {
@@ -283,14 +294,20 @@ public class MockAzureBlobStore {
             @Nullable CopyInfo copyInfo
         ) {
             synchronized (writeLock) {
-                if (matches(ifNoneMatchHeaderValue)) {
-                    throw new PreconditionFailedException(
-                        "TargetConditionNotMet",
-                        "The target condition specified using HTTP conditional header(s) is not met."
-                    );
+                // blocks that are not committed yet do not make the blob exist
+                if (this.contents != null && matches(ifNoneMatchHeaderValue)) {
+                    throw blobAlreadyExists();
                 }
                 setContents(contents, leaseId, copyInfo);
             }
+        }
+
+        /**
+         * For a blob that already exists, Azure answers a Put Blob or Put Block List with {@code If-None-Match: *} with 409
+         * BlobAlreadyExists, not 412. {@code AzureStorageCleanupThirdPartyTests} sees this when it runs against a real account.
+         */
+        private static ConflictException blobAlreadyExists() {
+            return new ConflictException("BlobAlreadyExists", "The specified blob already exists.");
         }
 
         /**

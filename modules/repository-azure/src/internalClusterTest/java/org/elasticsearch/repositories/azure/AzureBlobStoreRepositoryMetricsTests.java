@@ -20,6 +20,7 @@ import org.elasticsearch.common.blobstore.BlobPath;
 import org.elasticsearch.common.blobstore.OperationPurpose;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.http.ResponseInjectingHttpHandler;
@@ -49,6 +50,7 @@ import java.util.stream.IntStream;
 
 import static org.elasticsearch.repositories.azure.AbstractAzureServerTestCase.randomBlobContent;
 import static org.elasticsearch.repositories.blobstore.BlobStoreTestUtil.randomPurpose;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -232,6 +234,48 @@ public class AzureBlobStoreRepositoryMetricsTests extends AzureBlobStoreReposito
         assertThat(recordedRequestTime, greaterThanOrEqualTo(totalDelayMillis.get()));
         // And <= the elapsed time for the request
         assertThat(recordedRequestTime, lessThanOrEqualTo(elapsedTimeMillis));
+    }
+
+    public void testUploadCrc64FailuresAreCountedInMetrics() {
+        final String repository = createRepository(randomRepositoryName());
+        final String dataNodeName = internalCluster().getNodeNameThat(DiscoveryNode::canContainData);
+        final BlobContainer blobContainer = getBlobContainer(dataNodeName, repository);
+        clearMetrics(dataNodeName);
+
+        // Azure answers the upload as if it stored the blob, but returns no CRC-64, or the CRC-64 of an empty body
+        final boolean missing = randomBoolean();
+        requestHandlers.offer((exchange, delegate) -> {
+            try (exchange) {
+                Streams.readFully(exchange.getRequestBody());
+                if (missing == false) {
+                    exchange.getResponseHeaders().add("x-ms-content-crc64", "AAAAAAAAAAA=");
+                }
+                exchange.sendResponseHeaders(RestStatus.CREATED.getStatus(), -1);
+            }
+        });
+        final OperationPurpose purpose = randomPurpose();
+        final IOException e = expectThrows(
+            IOException.class,
+            () -> blobContainer.writeBlob(purpose, randomIdentifier(), new BytesArray(randomByteArrayOfLength(between(1, 1024))), false)
+        );
+        assertThat(e.getMessage(), containsString("failed its CRC-64 check"));
+
+        final List<Measurement> measurements = getTelemetryPlugin(dataNodeName).getLongCounterMeasurement(
+            AzureRepositoriesMetrics.METRIC_UPLOAD_CRC64_FAILURES_TOTAL
+        );
+        assertThat(measurements, hasSize(1));
+        assertEquals(1L, measurements.get(0).getLong());
+        assertEquals(
+            Map.of(
+                AzureRepositoriesMetrics.CRC64_FAILURE_REASON,
+                missing ? "missing" : "mismatch",
+                AzureRepositoriesMetrics.REPOSITORY_NAME,
+                repository,
+                AzureRepositoriesMetrics.PURPOSE,
+                purpose.getKey()
+            ),
+            measurements.get(0).attributes()
+        );
     }
 
     public void testBatchDeleteFailure() throws IOException {

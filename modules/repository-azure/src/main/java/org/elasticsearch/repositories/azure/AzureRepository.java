@@ -27,7 +27,6 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.monitor.jvm.JvmInfo;
-import org.elasticsearch.repositories.RepositoriesMetrics;
 import org.elasticsearch.repositories.RepositoryException;
 import org.elasticsearch.repositories.SnapshotMetrics;
 import org.elasticsearch.repositories.blobstore.MeteredBlobStoreRepository;
@@ -212,7 +211,7 @@ public class AzureRepository extends MeteredBlobStoreRepository {
     private final ByteSizeValue chunkSize;
     private final AzureStorageService storageService;
     private final boolean readonly;
-    private final RepositoriesMetrics repositoriesMetrics;
+    private final AzureRepositoriesMetrics repositoriesMetrics;
     private final String dataAccessTier;
     private final String metadataAccessTier;
 
@@ -224,7 +223,7 @@ public class AzureRepository extends MeteredBlobStoreRepository {
         final ClusterService clusterService,
         final BigArrays bigArrays,
         final RecoverySettings recoverySettings,
-        final RepositoriesMetrics repositoriesMetrics,
+        final AzureRepositoriesMetrics repositoriesMetrics,
         final SnapshotMetrics snapshotMetrics
     ) {
         super(

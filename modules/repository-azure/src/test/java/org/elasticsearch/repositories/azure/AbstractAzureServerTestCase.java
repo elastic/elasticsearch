@@ -267,7 +267,7 @@ public abstract class AbstractAzureServerTestCase extends ESTestCase {
         return randomByteArrayOfLength(randomIntBetween(1, 1 << 20)); // rarely up to 1mb
     }
 
-    private static final Pattern RANGE_PATTERN = Pattern.compile("^bytes=([0-9]+)-(-1|[0-9]+)$");
+    private static final Pattern RANGE_PATTERN = Pattern.compile("^bytes=([0-9]+)-(-1|[0-9]*)$");
 
     public static HttpHeaderParser.Range getRanges(HttpExchange exchange) {
         final String rangeHeader = exchange.getRequestHeaders().getFirst("X-ms-range");
@@ -278,7 +278,8 @@ public abstract class AbstractAzureServerTestCase extends ESTestCase {
         final Matcher matcher = RANGE_PATTERN.matcher(rangeHeader);
         assertTrue(rangeHeader + " matches expected pattern", matcher.matches());
         final long rangeStart = Long.parseLong(matcher.group(1));
-        final long rangeEnd = "-1".equals(matcher.group(2)) ? MAX_RANGE_VAL : Long.parseLong(matcher.group(2));
+        final String end = matcher.group(2);
+        final long rangeEnd = end.isEmpty() || "-1".equals(end) ? MAX_RANGE_VAL : Long.parseLong(end);
         assertThat(rangeStart, lessThanOrEqualTo(rangeEnd));
         return new HttpHeaderParser.Range(rangeStart, rangeEnd);
     }

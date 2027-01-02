@@ -45,4 +45,10 @@ public @interface Example {
      * The explanation that will appear after the example.
      */
     String explanation() default "";
+
+    /**
+     * Whether Kibana's inline docs show this example, with its description, instead of the first one. They show a
+     * single example per function, so set this on at most one, and give it a description.
+     */
+    boolean kibanaInline() default false;
 }

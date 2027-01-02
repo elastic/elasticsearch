@@ -470,6 +470,14 @@ public class Bucket extends GroupingFunction.EvaluatableGroupingFunction
                 tag = "docsBucketLast24hr"
             ),
             @Example(
+                description = """
+                    In Kibana, you can use the `?_tstart` and `?_tend` parameters as the range. Kibana sets them to the start
+                    and end of the time picker, so the bucket size follows the selected time range:""",
+                file = "bucket",
+                tag = "docsBucketTimePicker",
+                kibanaInline = true
+            ),
+            @Example(
                 description = "Create monthly buckets for the year 1985, and calculate the average salary by hiring month",
                 file = "bucket",
                 tag = "bucket_in_agg"

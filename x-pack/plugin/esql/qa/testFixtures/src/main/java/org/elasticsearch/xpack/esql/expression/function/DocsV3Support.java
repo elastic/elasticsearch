@@ -2024,7 +2024,14 @@ public abstract class DocsV3Support {
         }
 
         if (info.examples().length > 0) {
+            List<Example> marked = Arrays.stream(info.examples()).filter(Example::kibanaInline).toList();
+            assert marked.size() <= 1 : "[" + name + "] marks more than one example as kibanaInline";
             Example example = info.examples()[0];
+            if (marked.isEmpty() == false) {
+                example = marked.getFirst();
+                assert example.description().isEmpty() == false : "the kibanaInline example of [" + name + "] needs a description";
+                builder.append("\n").append(removeAppliesToBlocks(replaceLinks(example.description().trim()))).append("\n");
+            }
             builder.append("\n```esql\n");
             builder.append(loadExample(example.file(), example.tag()));
             builder.append("\n```\n");

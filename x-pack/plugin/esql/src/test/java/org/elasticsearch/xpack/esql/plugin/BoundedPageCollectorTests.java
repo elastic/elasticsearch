@@ -84,10 +84,11 @@ public class BoundedPageCollectorTests extends ESTestCase {
     public void testCompactOnlyOnOverflow() {
         Page first = bytesPage(512);
         Page second = bytesPage(PageCacheRecycler.BYTE_PAGE_SIZE + 512);
+        BytesRefBlock multiPage = second.getBlock(0);
         long firstBytes = first.ramBytesUsedByBlocks();
         long secondBytes = second.ramBytesUsedByBlocks();
         long savings = PageCacheRecycler.BYTE_PAGE_SIZE - 512;
-        long limit = firstBytes + secondBytes - 2 * savings;
+        long limit = firstBytes + secondBytes - savings;
         var resultLimit = new SubPlanResultLimit(ByteSizeValue.ofBytes(limit), Source.EMPTY);
         var collector = new BoundedPageCollector(resultLimit);
         try {
@@ -98,7 +99,8 @@ public class BoundedPageCollectorTests extends ESTestCase {
             assertNotSame(first, collector.pages().get(0));
             assertNotSame(second, collector.pages().get(1));
             assertEquals(firstBytes - savings, collector.pages().get(0).ramBytesUsedByBlocks());
-            assertEquals(secondBytes - savings, collector.pages().get(1).ramBytesUsedByBlocks());
+            assertSame(multiPage, collector.pages().get(1).getBlock(0));
+            assertEquals(secondBytes, collector.pages().get(1).ramBytesUsedByBlocks());
             assertEquals(limit, collector.pages().stream().mapToLong(Page::ramBytesUsedByBlocks).sum());
 
             // The next overflow must include only the new page's savings.

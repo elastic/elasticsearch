@@ -39,28 +39,28 @@ public class BulkStatsTests extends AbstractWireSerializingTestCase<BulkStats> {
                 instance.getTotalTimeInMillis(),
                 instance.getTotalSizeInBytes(),
                 instance.getAvgTimeInMillis(),
-                instance.getAvgTimeInMillis()
+                instance.getAvgSizeInBytes()
             );
             case 1 -> new BulkStats(
                 instance.getTotalOperations(),
                 randomValueOtherThan(instance.getTotalTimeInMillis(), ESTestCase::randomNonNegativeLong),
                 instance.getTotalSizeInBytes(),
                 instance.getAvgTimeInMillis(),
-                instance.getAvgTimeInMillis()
+                instance.getAvgSizeInBytes()
             );
             case 2 -> new BulkStats(
                 instance.getTotalOperations(),
                 instance.getTotalTimeInMillis(),
                 randomValueOtherThan(instance.getTotalSizeInBytes(), ESTestCase::randomNonNegativeLong),
                 instance.getAvgTimeInMillis(),
-                instance.getAvgTimeInMillis()
+                instance.getAvgSizeInBytes()
             );
             case 3 -> new BulkStats(
                 instance.getTotalOperations(),
                 instance.getTotalTimeInMillis(),
                 instance.getTotalSizeInBytes(),
                 randomValueOtherThan(instance.getAvgTimeInMillis(), ESTestCase::randomNonNegativeLong),
-                instance.getAvgTimeInMillis()
+                instance.getAvgSizeInBytes()
             );
             case 4 -> new BulkStats(
                 instance.getTotalOperations(),

@@ -1,0 +1,21 @@
+area: Columnar
+breaking:
+  area: Index setting
+  details: "In columnar modes, you can't customize doc_values format.\
+    \ Any index that sets any of `index.use_time_series_doc_values_format`, \
+    \ `index.use_time_series_doc_values_format_large_block_size`, \
+    \ `index.use_time_series_doc_values_format_large_binary_block_size`, \
+    \ `index.time_series.es95_codec.enabled`, `index.time_series.es87tsdb_codec.enabled` \
+    \ is rejected when the index is created."
+  impact: "Columnar indices that already exist are not affected. New indices, however,\
+    \ can't be created with this setting. For example, if you switch\
+    \ a data stream to columnar and its index template still contains the setting,\
+    \ the next rollover fails with an index creation error. To use columnar modes,\
+    \ first remove the setting from the existing index templates that have\
+    \ it."
+  notable: false
+  title: "Reject doc values format settings on strict columnar indices"
+issues: [162527]
+pr: 169775
+summary: Reject doc values format settings on strict columnar indices
+type: breaking

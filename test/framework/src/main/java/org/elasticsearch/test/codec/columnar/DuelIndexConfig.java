@@ -68,13 +68,7 @@ public final class DuelIndexConfig {
      * an array, which the {@link #es819} baseline keeps, so it only takes part in a duel whose documents have none.
      */
     public static DuelIndexConfig columnarAtCurrentVersion(final String indexName, final IndexMode mode) {
-        return new DuelIndexConfig(
-            indexName,
-            "columnar/" + mode.getName(),
-            baseSettings(mode).put(IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.getKey(), true).build(),
-            "ColumNAR",
-            true
-        );
+        return new DuelIndexConfig(indexName, "columnar/" + mode.getName(), baseSettings(mode).build(), "ColumNAR", true);
     }
 
     /**

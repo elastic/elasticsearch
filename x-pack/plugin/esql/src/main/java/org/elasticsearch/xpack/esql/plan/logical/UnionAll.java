@@ -261,7 +261,12 @@ public class UnionAll extends MergePlan {
         MergePlan deepest = first;
         long leaves = 0;
         int depth = 0;
-        List<LogicalPlan> children = plan instanceof Join join ? List.of(join.left()) : plan.children();
+        List<LogicalPlan> children = switch (plan) {
+            case Join join -> List.of(join.left());
+            // Shared prefixes are bound alongside the consumer for tree visibility; count only the consumer's branches.
+            case WithSharedPrefix shared -> List.of(shared.consumer());
+            default -> plan.children();
+        };
         for (LogicalPlan child : children) {
             UnionStats childStats = unionStats(child, cache);
             if (first == null) {

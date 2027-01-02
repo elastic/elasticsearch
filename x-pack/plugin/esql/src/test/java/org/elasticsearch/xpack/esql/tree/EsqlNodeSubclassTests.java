@@ -84,6 +84,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Grok;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
+import org.elasticsearch.xpack.esql.plan.logical.WithSharedPrefix;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DecisionTestUtils;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
@@ -624,7 +625,7 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
             // ResolvingProject's ctor asserts at most one _unmapped_fields in the child output. randomResolvedExpression can draw
             // UnmappedFieldsAttribute for any Attribute arg, letting the random tree stack two — a shape the analyzer never builds.
             return randomEsRelation();
-        } else if (List.of(Fork.class, MergeExec.class, UnionAll.class, BranchPlan.class).contains(toBuildClass)
+        } else if (List.of(Fork.class, MergeExec.class, UnionAll.class, BranchPlan.class, WithSharedPrefix.class).contains(toBuildClass)
             && argType == LogicalPlan.class) {
                 // limit recursion of plans, in order to prevent stackoverflow errors
                 return randomEsRelation();

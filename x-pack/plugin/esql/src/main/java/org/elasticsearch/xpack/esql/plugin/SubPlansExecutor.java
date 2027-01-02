@@ -13,6 +13,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
+import org.elasticsearch.compute.operator.exchange.BroadcastExchangeSink;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.compute.operator.exchange.LocalExchange;
 import org.elasticsearch.core.Nullable;
@@ -40,6 +41,7 @@ import org.elasticsearch.xpack.esql.session.SubPlanResultLimit;
 import org.elasticsearch.xpack.esql.streaming.PageStreamPublisher;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -228,7 +230,7 @@ final class SubPlansExecutor {
         return false;
     }
 
-    private abstract sealed class ExecutionNode permits ExecutionLeaf, ExecutionMerge {
+    private abstract sealed class ExecutionNode permits ExecutionLeaf, ExecutionMerge, ExecutionSharedGroup {
         final ExecutionMerge parent;
         final String path;
         final String childSessionId;
@@ -266,6 +268,14 @@ final class SubPlansExecutor {
         final List<ExecutionNode> children = new ArrayList<>();
         int unstartedLeaves; // guarded by scheduling
         final ComputeListener computeListener;
+        /**
+         * For a merge of kind {@link MergeExec.Kind#SHARED}: the plan that its branch reads, which {@link ExecutionSharedGroup} runs
+         * for this merge and the others that read it. The merge has no leaf of its own, so the group completes the listener that stands
+         * for the leaf, and closes the sink that keeps this merge's exchange open until the plan is done.
+         */
+        SubPlan.Leaf sharedLeaf;
+        ActionListener<DriverCompletionInfo> sharedLeafListener;
+        Releasable sharedLeafBlocked;
 
         ExecutionMerge(
             ExecutionMerge parent,
@@ -290,14 +300,43 @@ final class SubPlansExecutor {
             List<SubPlan> children = merge.children();
             final MergeExec.Kind mergeKind = merge.kind();
             final int childCount = children.size();
+            if (mergeKind == MergeExec.Kind.SHARED) {
+                this.sharedLeaf = (SubPlan.Leaf) children.getFirst();
+                this.sharedLeafListener = computeListener.acquireCompute();
+                this.sharedLeafBlocked = exchange.exchangeSink(() -> {})::finish;
+                return;
+            }
+            Map<String, ExecutionSharedGroup> groups = new HashMap<>();
             for (int i = 0; i < childCount; i++) {
                 final String childPath = childPath(path, i);
                 final ActionListener<DriverCompletionInfo> childListener = computeListener.acquireCompute();
                 final int siblingIndex = i;
-                this.children.add(switch (children.get(i)) {
+                final ExecutionNode child = switch (children.get(i)) {
                     case SubPlan.Leaf leaf -> {
                         unstartedLeaves++;
                         yield new ExecutionLeaf(this, leaf, childPath, childListener, mergeKind, siblingIndex, childCount);
+                    }
+                    case SubPlan.Merge nested when nested.kind() == MergeExec.Kind.SHARED -> {
+                        // The branches that read one shared plan are started together with it, as one leaf: see ExecutionSharedGroup.
+                        var branch = new ExecutionMerge(
+                            this,
+                            nested,
+                            nested.plan(),
+                            computeService.profileDescription(childPath, "merge"),
+                            rootPlanTimeProfile != null ? new PlanTimeProfile() : null,
+                            childPath,
+                            childListener
+                        );
+                        ExecutionSharedGroup group = groups.get(branch.sharedLeaf.sharedId());
+                        if (group == null) {
+                            group = new ExecutionSharedGroup(this, childPath + ".shared", branch.sharedLeaf);
+                            groups.put(branch.sharedLeaf.sharedId(), group);
+                            unstartedLeaves++;
+                            group.branches.add(branch);
+                            yield group;
+                        }
+                        group.branches.add(branch);
+                        yield null;
                     }
                     case SubPlan.Merge nested -> {
                         var nestedExecution = new ExecutionMerge(
@@ -312,7 +351,10 @@ final class SubPlansExecutor {
                         unstartedLeaves += nestedExecution.unstartedLeaves;
                         yield nestedExecution;
                     }
-                });
+                };
+                if (child != null) {
+                    this.children.add(child);
+                }
             }
         }
 
@@ -414,6 +456,100 @@ final class SubPlansExecutor {
                     planTimeProfile,
                     listener
                 );
+            }
+        }
+    }
+
+    /**
+     * The {@code FORK} branches that read the same plan, and that plan. The plan runs once and every branch gets all of its rows, from
+     * a {@link BroadcastExchangeSink} that writes to the exchange of each branch.
+     * <p>
+     * The branches and the plan start together, and count as one leaf for {@code branch_parallel_degree}: the plan cannot finish
+     * until every branch has read its rows, so a branch that waited for a permit that the plan holds would never start.
+     */
+    private final class ExecutionSharedGroup extends ExecutionNode {
+        final SubPlan.Leaf plan;
+        final List<ExecutionMerge> branches = new ArrayList<>();
+
+        ExecutionSharedGroup(ExecutionMerge parent, String path, SubPlan.Leaf plan) {
+            super(parent, path);
+            this.plan = plan;
+        }
+
+        @Override
+        int tryExecuteLeaves(int permits) {
+            assert permits >= 1 : permits;
+            if (started) {
+                return 0;
+            }
+            started = true;
+            // Every branch is reading before the first page is written: a branch that does not read holds back the plan for all.
+            for (ExecutionMerge branch : branches) {
+                branch.tryExecuteLeaves(1);
+            }
+            startLeaf();
+            return 1;
+        }
+
+        private void after() {
+            executionPermits.incrementAndGet();
+            try {
+                Releasables.close(blocked);
+                for (ExecutionMerge branch : branches) {
+                    Releasables.close(branch.sharedLeafBlocked);
+                }
+            } finally {
+                executeNext();
+            }
+        }
+
+        private void startLeaf() {
+            // The first branch takes the work the plan did, so that it counts once. The others only learn that the plan is done.
+            final ActionListener<DriverCompletionInfo> done = new ActionListener<>() {
+                @Override
+                public void onResponse(DriverCompletionInfo info) {
+                    for (int i = 0; i < branches.size(); i++) {
+                        branches.get(i).sharedLeafListener.onResponse(i == 0 ? info : DriverCompletionInfo.EMPTY);
+                    }
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    for (ExecutionMerge branch : branches) {
+                        branch.sharedLeafListener.onFailure(e);
+                    }
+                }
+            };
+            final ActionListener<DriverCompletionInfo> resultListener = ActionListener.runAfter(done, this::after);
+            if (rootTask.isCancelled()) {
+                resultListener.onFailure(rootTask.getTaskCancelledException());
+                return;
+            }
+            if (outputFinished(parent)) {
+                resultListener.onResponse(DriverCompletionInfo.EMPTY);
+                return;
+            }
+            try {
+                computeService.executePlan(
+                    childSessionId,
+                    rootTask,
+                    flags,
+                    plan.plan(),
+                    configuration,
+                    foldContext,
+                    execInfo,
+                    path,
+                    resultListener.safeMap(Result::completionInfo),
+                    // asked once for each driver that writes the rows of the plan
+                    () -> new BroadcastExchangeSink(branches.stream().map(branch -> branch.exchange.exchangeSink(() -> {})).toList()),
+                    initialClusterStatuses,
+                    configuration.profile() ? new PlanTimeProfile() : null,
+                    warnIndexCoordinatorOnce,
+                    SiblingPlacement.SINGLE,
+                    null
+                );
+            } catch (Exception e) {
+                resultListener.onFailure(e);
             }
         }
     }

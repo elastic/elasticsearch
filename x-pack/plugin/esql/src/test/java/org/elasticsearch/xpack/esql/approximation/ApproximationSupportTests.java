@@ -96,11 +96,13 @@ import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.ParameterizedQuery;
 import org.elasticsearch.xpack.esql.plan.logical.Rename;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
+import org.elasticsearch.xpack.esql.plan.logical.SharedPrefixRef;
 import org.elasticsearch.xpack.esql.plan.logical.SparklineGenerateEmptyBuckets;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesCollapse;
 import org.elasticsearch.xpack.esql.plan.logical.TopNPreFilter;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.WithSharedPrefix;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.Fuse;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
@@ -174,6 +176,10 @@ public class ApproximationSupportTests extends ESTestCase {
 
         // DECISION is not supported;
         Decision.class,
+
+        // Approximation rewrites each branch independently, so EsqlSession disables FORK prefix sharing.
+        SharedPrefixRef.class,
+        WithSharedPrefix.class,
 
         // PromQL plans are not supported yet.
         // They require chained stats commands.

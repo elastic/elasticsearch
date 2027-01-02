@@ -163,11 +163,15 @@ public final class QuerySnapshots {
     }
 
     /**
-     * Whether {@code plan} is the {@code FORK} of a query. The branches of one that splits a time series aggregation don't count:
-     * each reads other series, so no document is read twice.
+     * Whether {@code plan} is a {@code FORK} whose branches read indices independently. A time-series split reads disjoint
+     * {@code _tsid} ranges, and a {@code FORK} whose branches only read shared prefixes executes each shared prefix once.
      */
     private static boolean readsItsIndicesInEveryBranch(LogicalPlan plan) {
-        return plan instanceof Fork fork && SplitTimeSeriesByTsid.isSplit(fork) == false;
+        if (plan instanceof Fork fork) {
+            return SplitTimeSeriesByTsid.isSplit(fork) == false
+                && fork.children().stream().anyMatch(branch -> branch.anyMatch(EsRelation.class::isInstance));
+        }
+        return false;
     }
 
     /**

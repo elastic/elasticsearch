@@ -175,6 +175,27 @@ public final class QueryPragmas implements Writeable {
     public static final Setting<Integer> BRANCH_PARALLEL_DEGREE = Setting.intSetting("branch_parallel_degree", 2, 1);
 
     /**
+     * Whether the branches of a {@code FORK} that start with the same plan share it, so that it runs once and not once for each
+     * branch. A shared plan runs as a query of its own, and every branch reads its rows from an exchange on the coordinator, so what
+     * is shared is moved there: that is worth it when the plan ends in an aggregation or a limit, and has few rows next to what it reads.
+     * <ul>
+     *   <li>{@code off}: every branch runs its own copy of the prefix;</li>
+     *   <li>{@code bounded}: share a prefix that contains a pipeline breaker. A prefix that only reads and filters an index is not
+     *       shared, because the branches would no longer push their own filters and aggregations down to the shards.</li>
+     * </ul>
+     */
+    public enum ForkSharePrefix {
+        OFF,
+        BOUNDED
+    }
+
+    public static final Setting<ForkSharePrefix> FORK_SHARE_PREFIX = Setting.enumSetting(
+        ForkSharePrefix.class,
+        "fork_share_prefix",
+        ForkSharePrefix.OFF
+    );
+
+    /**
      * Cap on how many leaf branches an independently executed query may use. The main query and each {@code IN} subquery are checked
      * separately because each runs through the compute service independently. Where {@link #BRANCH_PARALLEL_DEGREE} limits how many
      * run at once, this limits how many there are in total.
@@ -337,6 +358,7 @@ public final class QueryPragmas implements Writeable {
         EXTERNAL_PAGED_REDUCERS,
         IN_SUBQUERY_HASH_JOIN_THRESHOLD,
         BRANCH_PARALLEL_DEGREE,
+        FORK_SHARE_PREFIX,
         MAX_BRANCH_COUNT,
         MAX_COMMAND_COUNT,
         MAX_BRANCH_COUNT_PER_MERGE,
@@ -594,6 +616,10 @@ public final class QueryPragmas implements Writeable {
 
     public int branchParallelDegree() {
         return BRANCH_PARALLEL_DEGREE.get(settings);
+    }
+
+    public ForkSharePrefix forkSharePrefix() {
+        return FORK_SHARE_PREFIX.get(settings);
     }
 
     /**

@@ -1042,10 +1042,26 @@ public class EsqlSession {
                     SubscribableListener.<LogicalPlan>newForked(l -> preOptimizedPlan(plan, logicalPlanPreOptimizer, planTimeProfile, l))
                         .<LogicalPlan>andThen((l, p) -> {
                             assert planningCpu.isMeteringCurrentThread() : "logical optimizer reached on an unmetered thread";
-                            preMapper.preMapper(
-                                new Versioned<>(optimizedPlan(p, logicalPlanOptimizer, planTimeProfile), minimumVersion),
-                                planningCpu.meteredCpu(l)
-                            );
+                            // FORK branches that start with the same plan read it once: see SharedForkPrefix.
+                            // Approximation rewrites the plan between its runs and expects each branch to carry its own source.
+                            SharedForkPrefix.Shared shared = ApproximationSettings.isOn(
+                                QuerySettings.APPROXIMATION.get(finalConfiguration.resolvedSettings())
+                            )
+                                ? new SharedForkPrefix.Shared(p, Map.of())
+                                : SharedForkPrefix.share(p, finalConfiguration.pragmas().forkSharePrefix());
+                            LogicalPlan optimized = optimizedPlan(shared.plan(), logicalPlanOptimizer, planTimeProfile);
+                            if (shared.hasShared()) {
+                                LogicalPlan withPrefixes = SharedForkPrefix.canRun(optimized)
+                                    ? SharedForkPrefix.optimizePrefixes(
+                                        optimized,
+                                        shared.prefixes(),
+                                        prefix -> optimizeSharedPrefix(prefix, logicalPlanOptimizer, planTimeProfile)
+                                    )
+                                    : null;
+                                // Fall back to the unshared plan if optimization revealed a shape that cannot run shared.
+                                optimized = withPrefixes != null ? withPrefixes : optimizedPlan(p, logicalPlanOptimizer, planTimeProfile);
+                            }
+                            preMapper.preMapper(new Versioned<>(optimized, minimumVersion), planningCpu.meteredCpu(l));
                         })
                         .<LogicalPlan>andThen(
                             (l, p) -> LogicalPlanPostOptimizer.INSTANCE.postOptimize(
@@ -4280,6 +4296,19 @@ public class EsqlSession {
         checkIntoColumnsAddedByOptimization(logicalPlan, plan);
         LOGGER.debug("Optimized logicalPlan plan:\n{}", plan);
         PlanJsonLog.debug(PlanJsonLog.Stage.OPTIMIZED_LOGICAL, plan);
+        return plan;
+    }
+
+    private LogicalPlan optimizeSharedPrefix(
+        LogicalPlan prefix,
+        LogicalPlanOptimizer logicalPlanOptimizer,
+        PlanTimeProfile planTimeProfile
+    ) {
+        long start = planTimeProfile == null ? 0L : System.nanoTime();
+        var plan = logicalPlanOptimizer.optimize(prefix);
+        if (planTimeProfile != null) {
+            planTimeProfile.addLogicalOptimizationPlanTime(System.nanoTime() - start);
+        }
         return plan;
     }
 

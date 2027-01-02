@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.planner;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
@@ -141,8 +142,25 @@ public abstract sealed class SubPlan permits SubPlan.Leaf, SubPlan.Merge {
      * {@code MergeExec}, it is executed by {@code ComputeService} directly, not by {@code SubPlansExecutor}.
      */
     public static final class Leaf extends SubPlan {
+        @Nullable
+        private final String sharedId;
+
         public Leaf(PhysicalPlan plan) {
+            this(plan, null);
+        }
+
+        /**
+         * @param sharedId names the plan, if several branches read it: the leaf of each of those branches is the same plan, and runs
+         *                 once for all of them. {@code null} for a leaf that only one merge reads.
+         */
+        public Leaf(PhysicalPlan plan, @Nullable String sharedId) {
             super(plan);
+            this.sharedId = sharedId;
+        }
+
+        @Nullable
+        public String sharedId() {
+            return sharedId;
         }
     }
 

@@ -227,7 +227,19 @@ public class PlannerUtils {
         List<SubPlan> children = new ArrayList<>(merge.children().size());
         for (int i = 0; i < merge.children().size(); i++) {
             PhysicalPlan child = merge.children().get(i);
-            children.add(buildSubPlan(mergeChildSink(merge, i, child)));
+            SubPlan childPlan = buildSubPlan(mergeChildSink(merge, i, child));
+            if (merge.kind() == MergeExec.Kind.SHARED) {
+                if (merge.sharedId() == null || merge.children().size() != 1) {
+                    throw new EsqlIllegalArgumentException("a shared merge has one child, and names the plan it shares");
+                }
+                if (childPlan instanceof SubPlan.Leaf leaf) {
+                    // the leaf of every branch that reads the plan carries its id, so that they run as one
+                    childPlan = new SubPlan.Leaf(leaf.plan(), merge.sharedId());
+                } else {
+                    throw new EsqlIllegalArgumentException("a shared plan cannot contain a merge");
+                }
+            }
+            children.add(childPlan);
         }
         return new SubPlan.Merge(segmentPlan, List.copyOf(children), merge.kind());
     }

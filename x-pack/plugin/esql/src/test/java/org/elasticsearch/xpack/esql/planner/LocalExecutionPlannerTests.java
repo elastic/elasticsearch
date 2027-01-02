@@ -2369,6 +2369,13 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(nestedExpandPageSize(parentBefore), lessThan(childOnlyPageSize));
     }
 
+    public void testNestedExpandPageSizeCountsTheNestedObjectsOfTheParentItReturns() throws IOException {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        NestedExpandExec withKeyword = nestedExpandPlan("FROM ne | NESTED_EXPAND items | KEEP id, items.sku | LIMIT 10");
+        NestedExpandExec withParent = nestedExpandPlan("FROM ne | NESTED_EXPAND items | KEEP items, items.sku | LIMIT 10");
+        assertThat(nestedExpandPageSize(withParent), lessThan(nestedExpandPageSize(withKeyword)));
+    }
+
     public void testNestedExpandPageSizeFollowsThePageSizePragma() throws IOException {
         assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         NestedExpandExec expand = nestedExpandPlan("FROM ne | NESTED_EXPAND items | KEEP id, items.sku | LIMIT 10");

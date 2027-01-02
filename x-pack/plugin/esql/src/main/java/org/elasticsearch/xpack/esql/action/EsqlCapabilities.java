@@ -5300,7 +5300,7 @@ public class EsqlCapabilities {
         /**
          * The column of an index's nested parent holds the nested objects of its row in a query that discovers nested fields, one
          * with {@code NESTED_EXPAND} or {@code NESTED_ANY}: the result returns it, and its copies, as an array of the objects, typed
-         * {@code nested}. An expanded parent, and the nested parent of a merge or of a {@code LOOKUP JOIN} index, is still an
+         * {@code nested}, in each row of a {@code NESTED_EXPAND} too. The nested parent of a {@code LOOKUP JOIN} index is still an
          * unsupported column of nulls.
          */
         NESTED_COLLECTION_VALUE(NESTED_EXPAND.isEnabled()),

@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.MissingEsField;
 import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
@@ -47,6 +48,13 @@ public class FetchabilityTests extends ESTestCase {
         assertNotFetchable(
             field(new CompactMultiTypeEsField("f", DataType.DATE_NANOS, true, Map.of(), EsField.TimeSeriesFieldType.NONE, null))
         );
+    }
+
+    /** The fetch side loads values through the plain field loader, which cannot pack the nested objects of a row. */
+    public void testANestedParentThatHoldsItsValueIsNotFetchable() {
+        EsField parent = new EsField("items", DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
+        EsField qty = new EsField("items.qty", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+        assertNotFetchable(field(new NestedEsField(parent, Map.of("qty", qty), Set.of())));
     }
 
     public void testFieldsWithoutAMappingAreNotFetchable() {

@@ -196,6 +196,32 @@ public class NestedValueJsonOperatorTests extends OperatorTestCase {
         assertThat(limited.breaker().getUsed(), equalTo(0L));
     }
 
+    public void testAPageWhoseJsonTripsTheBreakerIsReleased() {
+        int length = Math.toIntExact(ByteSizeValue.ofMb(4).getBytes());
+        CollectionSchema schema = CollectionSchema.of(Child.of("sku", DataType.KEYWORD));
+        BlockFactory unlimited = blockFactory();
+        // Decoding the value fits in this limit, the decoded value and its json do not
+        BlockFactory limited = blockFactory(ByteSizeValue.ofBytes(length * 3L));
+        Block nulls = unlimited.newConstantNullBlock(1);
+        BytesRefBlock value;
+        try (
+            BytesRefBlock.Builder values = unlimited.newBytesRefBlockBuilder(1);
+            Page children = new Page(unlimited.newConstantBytesRefBlockWith(new BytesRef("a".repeat(length)), 1))
+        ) {
+            CollectionContainerCodec.append(values, new CollectionContainer(schema, children), unlimited);
+            value = values.build();
+        }
+        Operator operator = new NestedValueJsonOperator.Factory(new int[] { 0, 1 }, List.of(schema, schema), ZoneOffset.UTC).get(
+            new DriverContext(limited.bigArrays(), limited, null)
+        );
+        operator.addInput(new Page(nulls, value));
+        expectThrows(CircuitBreakingException.class, operator::getOutput);
+        operator.close();
+        assertTrue(nulls.isReleased());
+        assertTrue(value.isReleased());
+        assertThat(limited.breaker().getUsed(), equalTo(0L));
+    }
+
     public void testAColumnOfNullsStaysNull() {
         DriverContext context = driverContext();
         Page input = new Page(context.blockFactory().newConstantNullBlock(3));

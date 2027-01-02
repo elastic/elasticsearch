@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
@@ -25,6 +26,7 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedRoleField;
@@ -34,12 +36,15 @@ import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.MergedNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
@@ -111,7 +116,8 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             // An earlier pass may have resolved the copy already
             Attribute collection = field.child() instanceof UnresolvedAttribute source
                 ? collectionColumn(source.name(), childrenOutput, assigned)
-                : field.child() instanceof Attribute column && CollectionColumnBoundary.namesACollection(column) ? column
+                : field.child() instanceof Attribute column && CollectionColumnBoundary.namesACollection(column)
+                    ? MergedNestedReads.copied(fields, column)
                 : null;
             assigned.put(field.name(), collection);
         }
@@ -199,12 +205,17 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         Map<String, NameId> ids
     ) {
         IndexNestedAttribute collection = NestedRowChecks.collectionOfTheRows(input, column);
-        EsField mapped = collection == null ? null : collection.field().child(relative);
+        if (collection == null) {
+            MergedNestedReads.MergedColumn merged = column.dataType() == DataType.NESTED ? MergedNestedReads.of(input, column) : null;
+            return merged == null ? null : mergedChild(attribute, merged, relative, ids);
+        }
+        EsField mapped = collection.field().child(relative);
         if (mapped == null) {
             return null;
         }
-        if (NestedRowChecks.collectionOfALookupIndex(input, column)) {
-            throw lookupError(attribute, attribute.name());
+        LookupJoin lookup = NestedRowChecks.lookupOfTheCollection(input, column);
+        if (lookup != null) {
+            throw lookupError(attribute, attribute.name(), lookup);
         }
         EsField read = mapped.withWidenedSmallNumeric();
         if (read instanceof UnsupportedEsField || read instanceof InvalidMappedRoleField) {
@@ -215,6 +226,38 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         String parentName = mappedName.substring(0, mappedName.length() - read.getName().length() - 1);
         NameId id = ids.computeIfAbsent(mappedName, name -> new NameId());
         return new FieldAttribute(attribute.source(), parentName, null, mappedName, read, Nullability.TRUE, id, false);
+    }
+
+    /**
+     * The field {@code relative} below one nested object of the merged collection {@code merged}: the field of that path of every
+     * branch that has one, see {@link MergedNestedReads#merge}, named as the query names it. {@code null} if no branch has it.
+     */
+    @Nullable
+    private static Attribute mergedChild(
+        UnresolvedAttribute attribute,
+        MergedNestedReads.MergedColumn merged,
+        String relative,
+        Map<String, NameId> ids
+    ) {
+        List<Attribute> fields = new ArrayList<>();
+        for (LogicalPlan branch : merged.merge().children()) {
+            Attribute branchColumn = merged.in(branch);
+            Attribute field = branchColumn == null ? null : indexChild(attribute, branchColumn, relative, branch, new HashMap<>());
+            if (field != null) {
+                fields.add(field);
+            }
+        }
+        if (fields.isEmpty()) {
+            return null;
+        }
+        String name = attribute.name();
+        NameId id = ids.computeIfAbsent(name, n -> new NameId());
+        return MergedNestedReads.merge(merged.merge(), attribute, attribute.source(), name, fields, (agreed, type) -> {
+            // The branches convert the field, so a cast of the merged one is a function of its value, whichever branch comes first
+            boolean converts = agreed instanceof FieldAttribute field && field.field() instanceof UnionTypeEsField;
+            Attribute read = converts || agreed.dataType() != type ? MergedNestedReads.ofType(agreed, type) : agreed;
+            return read.withName(name).withId(id);
+        });
     }
 
     @Override
@@ -231,37 +274,207 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 return p;
             }
             LogicalPlan input = p.children().getFirst();
-            return p.transformExpressionsOnlyUp(NestedAny.class, any -> {
-                // An index's collection is found through its column, which a node without the nested type gives as unsupported.
-                // That type is newer than the predicate, so this also covers the nodes that cannot run it.
-                if (context.minimumVersion().supports(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE) == false
-                    && readsDataset(any, input) == false
-                    && CollectionColumnBoundary.mapsACollection(input)) {
-                    throw error(any, "NESTED_ANY requires all nodes to support the nested type");
+            if (p instanceof Eval eval) {
+                Map<String, Attribute> assigned = new HashMap<>();
+                List<Alias> fields = new ArrayList<>();
+                for (Alias field : eval.fields()) {
+                    fields.add((Alias) field.transformUp(NestedAny.class, any -> bindAny(any, input, assigned, context)));
+                    assigned.put(
+                        field.name(),
+                        field.child() instanceof Attribute copied && isCollection(copied) ? MergedNestedReads.copied(fields, copied) : null
+                    );
                 }
-                if (context.minimumVersion().supports(NestedPredicate.VERSION) == false) {
-                    throw error(any, "NESTED_ANY requires all nodes to support nested predicates");
-                }
-                if (context.minimumVersion().supports(NestedPredicate.FULL_TEXT) == false
-                    && any.body().anyMatch(FullTextFunction.class::isInstance)) {
-                    throw error(any, "NESTED_ANY requires all nodes to support full-text functions in its predicate");
-                }
-                if (NestedRowChecks.mergeBelow(input) != null
-                    && readsDataset(any, input) == false
-                    && CollectionColumnBoundary.mapsACollection(input)) {
-                    String merged = mergedCollection(any, input.output());
-                    if (merged != null) {
-                        throw error(any, NestedRowChecks.afterAMerge(merged));
+                return fields.equals(eval.fields()) ? eval : new Eval(eval.source(), eval.child(), fields);
+            }
+            return p.transformExpressionsOnlyUp(NestedAny.class, any -> bindAny(any, input, Map.of(), context));
+        });
+    }
+
+    /**
+     * Lowers {@code any}, of a plan over {@code input}.
+     *
+     * @param assigned the names earlier assignments of the same {@code EVAL} define, each with the collection column it copies, or
+     *                 {@code null} for any other value
+     */
+    private static Expression bindAny(NestedAny any, LogicalPlan input, Map<String, Attribute> assigned, AnalyzerContext context) {
+        // An index's collection is found through its column, which a node without the nested type gives as unsupported.
+        // That type is newer than the predicate, so this also covers the nodes that cannot run it.
+        if (context.minimumVersion().supports(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE) == false
+            && readsDataset(any, input) == false
+            && CollectionColumnBoundary.mapsACollection(input)) {
+            throw error(any, "NESTED_ANY requires all nodes to support the nested type");
+        }
+        if (context.minimumVersion().supports(NestedPredicate.VERSION) == false) {
+            throw error(any, "NESTED_ANY requires all nodes to support nested predicates");
+        }
+        if (context.minimumVersion().supports(NestedPredicate.FULL_TEXT) == false
+            && any.body().anyMatch(FullTextFunction.class::isInstance)) {
+            throw error(any, "NESTED_ANY requires all nodes to support full-text functions in its predicate");
+        }
+        if (any.resolved()
+            && NestedRowChecks.mergeBelow(input) != null
+            && readsDataset(any, input) == false
+            && CollectionColumnBoundary.mapsACollection(input)) {
+            Expression merged = bindMerged(any, input, assigned, context.configuration());
+            if (merged != null) {
+                return merged;
+            }
+        }
+        // An aggregate drops the collection column, so scope leaves its fields unresolved: report the aggregate, not those names.
+        LogicalPlan aggregate = NestedRowChecks.aggregateBelow(input);
+        if (aggregate != null) {
+            throw error(any, "NESTED_ANY reads each row's nested documents, so it cannot follow [" + aggregate.sourceText() + "]");
+        }
+        return any.resolved() ? bind(any, input, context.configuration()) : any;
+    }
+
+    /**
+     * Lowers a predicate over a collection column of a merge's rows, whose names {@link #scope} bound to the fields of every
+     * branch, see {@link MergedNestedPredicate}. Each branch binds the predicate as a predicate of its own rows, so that its errors are
+     * reported here, and the merged predicate keeps what it reads there. {@code null} if the collection the predicate reads is no
+     * column of a merge. A conversion of a field the indices map as different types is an error, see
+     * {@link MergedNestedReads#afterAMergeConflict}.
+     */
+    @Nullable
+    private static Expression bindMerged(
+        NestedAny nested,
+        LogicalPlan input,
+        Map<String, Attribute> assigned,
+        Configuration configuration
+    ) {
+        nested.body().forEachDown(FieldAttribute.class, field -> {
+            if (field.field() instanceof UnionTypeEsField && input.outputSet().contains(field) == false) {
+                throw error(nested, MergedNestedReads.afterAMergeConflict(field.sourceText()));
+            }
+        });
+        String name = mergedCollection(nested, input, assigned);
+        Attribute column = name == null ? null : columnOrCopy(name, input.output(), assigned);
+        MergedNestedReads.MergedColumn merged = column == null ? null : MergedNestedReads.of(input, column);
+        if (merged == null) {
+            return null;
+        }
+        String prefix = name + ".";
+        Map<NameId, String> paths = new LinkedHashMap<>();
+        Map<NameId, Attribute> reads = new LinkedHashMap<>();
+        nested.body().forEachDown(Attribute.class, attribute -> {
+            if (isMergedFieldRead(attribute, input, prefix)) {
+                paths.put(attribute.id(), attribute.name().substring(prefix.length()));
+                reads.put(attribute.id(), attribute);
+            }
+        });
+        List<MergedNestedReads.BranchCollection> branches = new ArrayList<>();
+        for (LogicalPlan branch : merged.merge().children()) {
+            Attribute branchColumn = merged.in(branch);
+            if (branchColumn == null) {
+                branches.add(MergedNestedReads.BranchCollection.NONE);
+                continue;
+            }
+            Expression body = nested.body().transformUp(Attribute.class, attribute -> {
+                String path = paths.get(attribute.id());
+                return path == null ? attribute : new UnresolvedAttribute(attribute.source(), branchColumn.name() + "." + path);
+            });
+            branches.add(inBranch(nested.source(), body, branch, branchColumn, configuration));
+        }
+        checkSearchesMappedTypes(nested, paths, branches);
+        Map<String, Attribute> merges = new HashMap<>();
+        paths.forEach((id, path) -> merges.put(path, reads.get(id)));
+        return new MergedNestedPredicate(
+            nested.source(),
+            name,
+            nested.body(),
+            List.copyOf(reads.values()),
+            List.copyOf(paths.values()),
+            column,
+            branches.stream().map(branch -> branch.readAs(merges, configuration)).toList(),
+            configuration
+        );
+    }
+
+    /**
+     * Each full-text function of a merged predicate must search a field that every branch reads as the type its indices map, as a shard
+     * searches a child only as that type, see {@link #checkSearchesChildren}. {@code paths} has the path of each field by its id.
+     */
+    private static void checkSearchesMappedTypes(
+        NestedAny nested,
+        Map<NameId, String> paths,
+        List<MergedNestedReads.BranchCollection> branches
+    ) {
+        nested.body().forEachDown(SingleFieldFullTextFunction.class, function -> {
+            if (function.field() instanceof Attribute child && paths.containsKey(child.id())) {
+                for (MergedNestedReads.BranchCollection branch : branches) {
+                    Attribute own = branch.fields().get(paths.get(child.id()));
+                    if (own != null && own.dataType() != child.dataType()) {
+                        throw searchOfSeveralTypes(nested, child, function);
                     }
                 }
-                // An aggregate drops the collection column, so scope leaves its fields unresolved: report the aggregate, not those names.
-                LogicalPlan aggregate = NestedRowChecks.aggregateBelow(input);
-                if (aggregate != null) {
-                    throw error(any, "NESTED_ANY reads each row's nested documents, so it cannot follow [" + aggregate.sourceText() + "]");
-                }
-                return any.resolved() ? bind(any, input, context.configuration()) : any;
-            });
+            }
         });
+    }
+
+    private static VerificationException searchOfSeveralTypes(NestedAny nested, Attribute child, SingleFieldFullTextFunction function) {
+        return error(
+            nested,
+            "NESTED_ANY cannot search ["
+                + child.sourceText()
+                + "] with ["
+                + function.functionName()
+                + "]: only a field mapped as one type can be searched"
+        );
+    }
+
+    /**
+     * Whether {@code attribute}, in a body over {@code input}, reads a field of the merged collection whose names start with
+     * {@code prefix}.
+     */
+    private static boolean isMergedFieldRead(Attribute attribute, LogicalPlan input, String prefix) {
+        return (attribute instanceof FieldAttribute || attribute instanceof UnsupportedAttribute)
+            && attribute.name().startsWith(prefix)
+            && input.outputSet().contains(attribute) == false;
+    }
+
+    /**
+     * What a predicate reads in {@code branch}, for {@code branchColumn}, its column of the merged collection, binding {@code body}
+     * there, whose names under that collection are unresolved. Where the collection is one of the rows of the branch, the body is
+     * bound as a predicate of the index's collection, each field the branch's objects lack reading {@code null} and each search of one
+     * {@code false}. Where it is a column of a merge in the branch, it is bound to that merge. Else the branch's rows have no objects
+     * of it.
+     */
+    private static MergedNestedReads.BranchCollection inBranch(
+        Source source,
+        Expression body,
+        LogicalPlan branch,
+        Attribute branchColumn,
+        Configuration configuration
+    ) {
+        NestedAny nested = new NestedAny(source, branchColumn, List.of(body));
+        LookupJoin lookup = NestedRowChecks.lookupOfTheCollection(branch, branchColumn);
+        if (lookup != null) {
+            throw lookupError(nested, branchColumn.name(), lookup);
+        }
+        Filter scoped = (Filter) scope(new Filter(source, branch, nested), branch.output());
+        NestedAny bound = (NestedAny) scoped.condition();
+        if (NestedRowChecks.collectionOfTheRows(branch, branchColumn) != null) {
+            String prefix = branchColumn.name() + ".";
+            Expression read = MergedNestedReads.withoutSearchesOf(
+                bound.body(),
+                field -> field instanceof UnresolvedAttribute attribute && attribute.name().startsWith(prefix)
+            )
+                .transformUp(
+                    UnresolvedAttribute.class,
+                    attribute -> attribute.name().startsWith(prefix) ? new Literal(attribute.source(), null, DataType.NULL) : attribute
+                );
+            AbstractNestedPredicate predicate = (AbstractNestedPredicate) bind(
+                new NestedAny(source, branchColumn, List.of(read)),
+                branch,
+                configuration
+            );
+            return MergedNestedReads.BranchCollection.own(predicate.path(), predicate.inputs(), predicate.relativePaths());
+        }
+        if (branchColumn.dataType() == DataType.NESTED && MergedNestedReads.of(branch, branchColumn) != null) {
+            MergedNestedPredicate predicate = (MergedNestedPredicate) bindMerged(bound, branch, Map.of(), configuration);
+            return MergedNestedReads.BranchCollection.merged(predicate.inputs(), predicate.relativePaths(), predicate.branches());
+        }
+        return MergedNestedReads.noCollection(branch, branchColumn, nested, "NESTED_ANY", branchColumn.name());
     }
 
     private static NestedAny find(LogicalPlan plan) {
@@ -314,14 +527,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         body.forEachDown(SingleFieldFullTextFunction.class, function -> {
             if (function.field() instanceof Attribute child && reads.children().get(child.id()) instanceof Read read) {
                 if (read.attribute().field() instanceof UnionTypeEsField) {
-                    throw error(
-                        nested,
-                        "NESTED_ANY cannot search ["
-                            + child.sourceText()
-                            + "] with ["
-                            + function.functionName()
-                            + "]: only a field mapped as one type can be searched"
-                    );
+                    throw searchOfSeveralTypes(nested, child, function);
                 }
                 return;
             }
@@ -460,8 +666,11 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         if (named == null) {
             return null;
         }
-        if (named instanceof Attribute column && NestedRowChecks.collectionOfALookupIndex(input, column)) {
-            throw lookupError(nested, column.name());
+        if (named instanceof Attribute column) {
+            LookupJoin lookup = NestedRowChecks.lookupOfTheCollection(input, column);
+            if (lookup != null) {
+                throw lookupError(nested, column.name(), lookup);
+            }
         }
         IndexNestedAttribute collection = named instanceof Attribute column ? NestedRowChecks.collectionOfTheRows(input, column) : null;
         if (collection != null) {
@@ -558,24 +767,36 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     }
 
     /**
-     * The name of the collection column of {@code output} that {@code nested} reads: its collection argument, or the longest leading
-     * part of a name of its body that is one. {@code null} if it reads none.
+     * The name of the collection column of {@code input} that {@code nested} reads: its collection argument, or the longest leading
+     * part of a name of its body that is one. A name of the body is one {@link #scope} left unresolved, or bound to a field of the
+     * nested objects. {@code null} if it reads none.
      */
     @Nullable
-    private static String mergedCollection(NestedAny nested, List<Attribute> output) {
-        if (nested.collection() instanceof NamedExpression named && isCollection(CollectionColumnBoundary.column(output, named.name()))) {
+    private static String mergedCollection(NestedAny nested, LogicalPlan input, Map<String, Attribute> assigned) {
+        List<Attribute> output = input.output();
+        if (nested.collection() instanceof NamedExpression named && isCollection(columnOrCopy(named.name(), output, assigned))) {
             return named.name();
         }
+        AttributeSet columns = input.outputSet();
         String[] found = { null };
-        nested.body().forEachDown(UnresolvedAttribute.class, attribute -> {
+        nested.body().forEachDown(Attribute.class, attribute -> {
+            if (attribute instanceof UnresolvedAttribute == false && columns.contains(attribute)) {
+                return;
+            }
             String name = attribute.name();
             for (int end = name.lastIndexOf('.'); found[0] == null && end > 0; end = name.lastIndexOf('.', end - 1)) {
-                if (isCollection(CollectionColumnBoundary.column(output, name.substring(0, end)))) {
+                if (isCollection(columnOrCopy(name.substring(0, end), output, assigned))) {
                     found[0] = name.substring(0, end);
                 }
             }
         });
         return found[0];
+    }
+
+    /** The column called {@code name}: what an earlier assignment of the same {@code EVAL} made, or else the column of {@code output}. */
+    @Nullable
+    private static Attribute columnOrCopy(String name, List<Attribute> output, Map<String, Attribute> assigned) {
+        return assigned.containsKey(name) ? assigned.get(name) : CollectionColumnBoundary.column(output, name);
     }
 
     private static boolean isCollection(@Nullable Attribute column) {
@@ -652,11 +873,8 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         );
     }
 
-    private static VerificationException lookupError(Expression at, String name) {
-        return error(
-            at,
-            "NESTED_ANY cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
-        );
+    private static VerificationException lookupError(Expression at, String name, LookupJoin lookup) {
+        return error(at, NestedRowChecks.lookupIndexRead("NESTED_ANY", name, lookup));
     }
 
     /**

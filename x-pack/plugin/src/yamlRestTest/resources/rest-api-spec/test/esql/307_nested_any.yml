@@ -68,6 +68,33 @@ setup:
   - match: { error.reason: "/(?s).*cannot\\sfollow.*/" }
 
 ---
+"NESTED_ANY after a LIMIT of a merge is computed in each branch, and cannot follow a LIMIT of a branch":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_reads_pushed_into_merges, fork_v9, subquery_in_from_command]
+      reason: "the optimizer moves nested reads into the branches of a FORK or a subquery"
+  - do:
+      esql.query:
+        body:
+          query: 'FROM nested_any | FORK (WHERE id == "1") (WHERE id == "2") | LIMIT 10 | WHERE NESTED_ANY(items.sku == "a") | KEEP id'
+  - match: { values: [ [ "1" ] ] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM nested_any, (FROM nested_any) | SORT id | LIMIT 10 | EVAL a = NESTED_ANY(items.qty > 1) | KEEP id, a'
+  - match: { values: [ [ "1", true ], [ "1", true ], [ "2", false ], [ "2", false ], [ "3", false ], [ "3", false ] ] }
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM nested_any | FORK (WHERE id == "1" | LIMIT 5) (WHERE id == "2") | WHERE NESTED_ANY(items.sku == "a") | KEEP id'
+  - match: { error.reason: "/(?s).*NESTED_ANY\\smust\\srun\\son\\sthe\\sdata\\snodes,\\sso\\sit\\scannot\\sfollow\\s\\[LIMIT\\s5\\].*/" }
+
+---
 "NESTED_ANY reads a mapped child of any type like a column":
   - do:
       indices.create:

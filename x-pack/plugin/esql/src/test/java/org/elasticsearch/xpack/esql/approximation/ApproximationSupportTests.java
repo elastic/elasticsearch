@@ -91,6 +91,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Lookup;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
+import org.elasticsearch.xpack.esql.plan.logical.MergedNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.MetricsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.ParameterizedQuery;
@@ -214,6 +215,7 @@ public class ApproximationSupportTests extends ESTestCase {
         // NESTED_EXPAND is behind a feature flag and its expanded columns have no confidence-interval buckets yet.
         NestedExpand.class,
         DatasetNestedExpand.class,
+        MergedNestedExpand.class,
 
         // These source commands makes no sense for approximation.
         Explain.class,

@@ -32,6 +32,7 @@ import org.elasticsearch.inference.DecisionQuestions;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
 import org.elasticsearch.xpack.esql.analysis.ColumnDescription;
+import org.elasticsearch.xpack.esql.analysis.rules.MergedNestedReads;
 import org.elasticsearch.xpack.esql.core.capabilities.UnresolvedException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
@@ -708,6 +709,13 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         if (argClass == SliceSelection.class) {
             // a record, which cannot be mocked
             return randomFrom(SliceSelection.UNSPECIFIED, SliceSelection.of(randomList(1, 3, () -> randomAlphaOfLengthBetween(1, 8))));
+        }
+        if (argClass == MergedNestedReads.BranchCollection.class) {
+            // a record, which cannot be mocked
+            return randomFrom(
+                MergedNestedReads.BranchCollection.NONE,
+                MergedNestedReads.BranchCollection.own(randomIdentifier(), List.of(), List.of())
+            );
         }
         if (argClass == TsidPrefixRange.class) {
             return new TsidPrefixRange(between(8, 18), between(0, 100), between(101, 200));

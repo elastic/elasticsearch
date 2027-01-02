@@ -299,6 +299,238 @@ id:keyword | items.sku:keyword
 3          | null
 ;
 
+expandAfterFork
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| NESTED_EXPAND items
+| KEEP _fork, id, items.sku, items.qty
+| SORT _fork, id, items.sku
+;
+
+_fork:keyword | id:keyword | items.sku:keyword | items.qty:long
+fork1         | 1          | a                 | 1
+fork1         | 1          | b                 | 2
+fork2         | 3          | c                 | 5
+;
+
+expandAfterForkPastRenameEvalWhereAndSort
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id != "1")
+| RENAME id AS order
+| EVAL tagged = CONCAT(order, "!")
+| WHERE order != "2"
+| SORT order
+| NESTED_EXPAND items
+| KEEP _fork, tagged, items.sku
+| SORT _fork, tagged, items.sku
+;
+
+_fork:keyword | tagged:keyword | items.sku:keyword
+fork1         | 1!             | a
+fork1         | 1!             | b
+fork2         | 3!             | c
+;
+
+expandAfterForkWithABranchWithoutTheCollection
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (STATS orders = COUNT(*))
+| NESTED_EXPAND items
+| KEEP _fork, id, items.sku, orders
+| SORT _fork, id, items.sku
+;
+
+_fork:keyword | id:keyword | items.sku:keyword | orders:long
+fork1         | 1          | a                 | null
+fork1         | 1          | b                 | null
+fork2         | null       | null              | 3
+;
+
+expandAfterForkWithTheBranchWithoutTheCollectionFirst
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (STATS orders = COUNT(*)) (WHERE id == "1")
+| NESTED_EXPAND items
+| KEEP _fork, id, items.sku, orders
+| SORT _fork, id, items.sku
+;
+
+_fork:keyword | id:keyword | items.sku:keyword | orders:long
+fork1         | null       | null              | 3
+fork2         | 1          | a                 | null
+fork2         | 1          | b                 | null
+;
+
+expandAfterSubquery
+required_capability: nested_expand
+required_capability: subquery_in_from_command
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders, (FROM nested_orders | WHERE id == "3")
+| NESTED_EXPAND items
+| KEEP id, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+2          | null
+3          | c
+3          | c
+;
+
+expandAfterSubqueryOfAFork
+required_capability: nested_expand
+required_capability: subquery_in_from_command
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders, (FROM nested_orders | FORK (WHERE id == "1") (WHERE id == "3") | KEEP id, items)
+| NESTED_EXPAND items
+| KEEP id, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | a
+1          | b
+1          | b
+2          | null
+3          | c
+3          | c
+;
+
+twoExpansionsAfterFork
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id != "1")
+| NESTED_EXPAND items
+| NESTED_EXPAND events
+| KEEP id, items.sku, events.start
+| SORT id, items.sku, events.start
+;
+
+id:keyword | items.sku:keyword | events.start:integer
+1          | a                 | 10
+1          | b                 | 10
+2          | null              | null
+3          | c                 | 30
+3          | c                 | 31
+;
+
+expandAfterForkAndDissect
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id != "1")
+| DISSECT id "%{d}"
+| NESTED_EXPAND items
+| KEEP d, items.sku
+| SORT d, items.sku
+;
+
+d:keyword | items.sku:keyword
+1         | a
+1         | b
+2         | null
+3         | c
+;
+
+expandAfterForkReplacesAColumnOfTheSameName
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id != "1")
+| EVAL items.sku = CONCAT(id, "-"), n = CONCAT(items.sku, "!")
+| NESTED_EXPAND items
+| KEEP id, n, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | n:keyword | items.sku:keyword
+1          | 1-!       | a
+1          | 1-!       | b
+2          | 2-!       | null
+3          | 3-!       | c
+;
+
+expandAfterSubqueriesOfIndicesWithDifferentChildren
+required_capability: nested_expand
+required_capability: subquery_in_from_command
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders, (FROM nested_notes | WHERE id == "b")
+| NESTED_EXPAND items
+| KEEP id, items.sku, items.tag, items.qty
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword | items.tag:keyword | items.qty:unsupported
+1          | a                 | null              | null
+1          | b                 | null              | null
+2          | null              | null              | null
+3          | c                 | null              | null
+b          | null              | x2                | null
+;
+
+expandAfterNestedSubqueries
+required_capability: nested_expand
+required_capability: subquery_in_from_command
+required_capability: nested_subquery_in_from_command
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders, (FROM nested_orders, (FROM nested_orders | WHERE id == "3") | WHERE id != "2")
+| NESTED_EXPAND items
+| STATS rows = COUNT(*), skus = COUNT(items.sku), qty = SUM(items.qty)
+;
+
+rows:long | skus:long | qty:long
+8         | 7         | 21
+;
+
+expandAfterSubqueriesOfDateAndDateNanos
+required_capability: nested_expand
+required_capability: subquery_in_from_command
+required_capability: nested_mixed_date_types
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_dates_millis, (FROM nested_dates_nanos)
+| NESTED_EXPAND items
+| KEEP id, ts, items.ts
+| SORT id, items.ts
+;
+
+id:keyword | ts:date_nanos                  | items.ts:date_nanos
+m1         | 2020-01-01T00:00:00.000Z       | 2020-01-01T00:00:00.000Z
+m1         | 2020-01-01T00:00:00.000Z       | 2021-06-01T12:30:45.123Z
+m2         | 2022-01-01T00:00:00.000Z       | null
+n1         | 2020-01-01T00:00:00.123456789Z | 2020-01-01T00:00:00.123456789Z
+n2         | 2022-01-01T00:00:00.000Z       | null
+;
+
 expandInSubqueryWithoutKeep
 required_capability: nested_expand
 required_capability: subquery_in_from_command
@@ -1590,6 +1822,45 @@ id:keyword | o:unsupported
 3          | null
 ;
 
+expandAfterAnyConditionAfterFork
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id != "1")
+| WHERE NESTED_ANY(items.qty > 1)
+| NESTED_EXPAND items
+| KEEP _fork, id, items.sku
+| SORT _fork, id, items.sku
+;
+
+_fork:keyword | id:keyword | items.sku:keyword
+fork1         | 1          | a
+fork1         | 1          | b
+fork2         | 3          | c
+;
+
+expandAfterAnyValueAfterFork
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id != "1")
+| EVAL big = NESTED_ANY(items.qty > 1)
+| NESTED_EXPAND items
+| KEEP _fork, id, big, items.sku
+| SORT _fork, id, items.sku
+;
+
+_fork:keyword | id:keyword | big:boolean | items.sku:keyword
+fork1         | 1          | true        | a
+fork1         | 1          | true        | b
+fork2         | 2          | false       | null
+fork2         | 3          | true        | c
+;
+
 dateAndDateNanosChildIsReadAsDateNanos
 required_capability: nested_expand
 required_capability: nested_mixed_date_types
@@ -1656,4 +1927,63 @@ id:keyword | items.ts:date_nanos            | items.ts.raw:keyword
 m1         | 2020-01-01T00:00:00.000Z       | 2020-01-01T00:00:00Z
 m1         | 2021-06-01T12:30:45.123Z       | 2021-06-01T12:30:45.123Z
 n1         | 2020-01-01T00:00:00.123456789Z | 2020-01-01T00:00:00.123456789Z
+;
+
+expandAfterForkAndDissectOfAColumnNamedLikeAChild
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL x = CONCAT(id, "-z")
+| DISSECT x "%{items.sku}-%{y}"
+| NESTED_EXPAND items
+| KEEP id, y, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | y:keyword | items.sku:keyword
+1          | z         | a
+1          | z         | b
+3          | z         | c
+;
+
+expandAfterForkKeepsACopyOfAColumnNamedLikeAChild
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| EVAL items.sku = CONCAT(id, "-")
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL saved = items.sku
+| NESTED_EXPAND items
+| KEEP id, saved, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | saved:keyword | items.sku:keyword
+1          | 1-            | a
+1          | 1-            | b
+3          | 3-            | c
+;
+
+expandACopyOfACopyAfterFork
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL a = items, b = a, a = id
+| NESTED_EXPAND b
+| KEEP id, a, b.sku
+| SORT id, b.sku
+;
+
+id:keyword | a:keyword | b.sku:keyword
+1          | 1         | a
+1          | 1         | b
+3          | 3         | c
 ;

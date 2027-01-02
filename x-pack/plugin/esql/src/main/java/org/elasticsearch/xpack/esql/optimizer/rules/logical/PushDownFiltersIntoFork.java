@@ -8,6 +8,8 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.MergedNestedPredicate;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -31,6 +33,10 @@ public class PushDownFiltersIntoFork extends OptimizerRules.OptimizerRule<Filter
             return filter;
         }
         Fork fork = (Fork) filter.child();
+        // a condition that reads a merged collection is left to PushCollectionReadsIntoMerges, which binds it to each branch's collection
+        if (AbstractNestedPredicate.usedBy(filter, MergedNestedPredicate.class)) {
+            return filter;
+        }
         // if none of the FORK branches benefits from pushing down a pipeline breaker, we can do an early return
         if (fork.children().stream().anyMatch(PushDownUtils::shouldPushDownPipelineBreakerIntoMergeBranch) == false) {
             return filter;

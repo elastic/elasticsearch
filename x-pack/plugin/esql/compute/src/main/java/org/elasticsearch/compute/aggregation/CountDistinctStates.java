@@ -14,6 +14,8 @@ import org.apache.lucene.util.BitUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.bytes.MixHash64;
+import org.elasticsearch.common.util.ByteUtils;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefVector;
@@ -25,6 +27,9 @@ import org.elasticsearch.search.aggregations.metrics.AbstractLinearCounting;
 import org.elasticsearch.search.aggregations.metrics.HyperLogLogPlusPlus;
 
 import java.util.Arrays;
+
+import static org.elasticsearch.common.util.PartitionedHashTable.NUM_PARTITIONS;
+import static org.elasticsearch.common.util.PartitionedHashTable.PARTITION_WRITE_BATCH;
 
 /**
  * The states of count distinct either in linear counting or HyperLogLog++
@@ -168,6 +173,10 @@ final class CountDistinctStates {
             }
         }
 
+        void collectBytes(BytesRef bytes) {
+            collect(MixHash64.hash64(bytes));
+        }
+
         private void addEncoded(int encoded) {
             if (registers != null) {
                 addEncodedToRegisters(registers, precision, encoded);
@@ -298,6 +307,10 @@ final class CountDistinctStates {
             // a group without values counts 0
         }
 
+        void ensureCapacity(int groupCount) {
+            growInlinePages((groupCount + PAGE_MASK) >>> PAGE_SHIFT);
+        }
+
         void collect(int groupId, long v) {
             if (groupId == lastGroup && v == last) {
                 return;
@@ -313,6 +326,10 @@ final class CountDistinctStates {
             } else {
                 add(inlinePage, slot, reference, AbstractLinearCounting.encodeHash(hash, precision));
             }
+        }
+
+        void collectBytes(int groupId, BytesRef bytes) {
+            collect(groupId, MixHash64.hash64(bytes));
         }
 
         private int[] inlinePage(int groupId) {
@@ -475,6 +492,20 @@ final class CountDistinctStates {
             return reference;
         }
 
+        private byte[] registersForMerge(int[] inlinePage, int slot, int reference) {
+            if (reference < 0) {
+                reference = moveInlineToRegisters(inlinePage, slot);
+            } else if (registers[reference] == null) {
+                moveToRegisters(reference);
+            }
+            return registers[reference];
+        }
+
+        private int tableLengthFor(int count) {
+            final int hashCount = Math.min(count, threshold);
+            return Math.max(MIN_TABLE_LENGTH, BitUtil.nextHighestPowerOfTwo((int) ((hashCount * 4L + 2) / 3)));
+        }
+
         void merge(int groupId, IntBlock values, BytesRef otherRegisters, int position) {
             if (values.isNull(position)) {
                 return;
@@ -484,12 +515,7 @@ final class CountDistinctStates {
             int reference = referenceSlot(inlinePage, slot);
             if (otherRegisters.length > 0) {
                 assert otherRegisters.length == 1 << precision;
-                if (reference < 0) {
-                    reference = moveInlineToRegisters(inlinePage, slot);
-                } else if (registers[reference] == null) {
-                    moveToRegisters(reference);
-                }
-                final byte[] groupRegisters = registers[reference];
+                final byte[] groupRegisters = registersForMerge(inlinePage, slot, reference);
                 for (int i = 0; i < groupRegisters.length; i++) {
                     groupRegisters[i] = (byte) Math.max(groupRegisters[i], otherRegisters.bytes[otherRegisters.offset + i]);
                 }
@@ -504,9 +530,7 @@ final class CountDistinctStates {
                 return;
             }
             if (reference < 0) {
-                final int hashCount = Math.min(count, threshold);
-                final int tableLength = Math.max(MIN_TABLE_LENGTH, BitUtil.nextHighestPowerOfTwo((int) ((hashCount * 4L + 2) / 3)));
-                reference = moveToTable(inlinePage, slot, tableLength);
+                reference = moveToTable(inlinePage, slot, tableLengthFor(count));
             }
             for (int i = start; i < start + count; i++) {
                 addToReference(inlinePage, slot, reference, values.getInt(i));
@@ -606,6 +630,62 @@ final class CountDistinctStates {
             return Math.toIntExact(count);
         }
 
+        GroupingAggregatorFunction.PartitionSplitter createPartitioningSplitter(CircuitBreaker breaker) {
+            return new Splitter(breaker);
+        }
+
+        void combinePartition(
+            GroupingAggregatorFunction.PartitionedState source,
+            int partition,
+            boolean appendOnly,
+            int[] dstIds,
+            int length
+        ) {
+            final Partitions partitions = (Partitions) source;
+            final int[] singles = partitions.singles[partition];
+            final int[] others = partitions.others[partition];
+            int next = 0;
+            for (int i = 0; i < length; i++) {
+                final int single = singles[i];
+                final int count = single == 0 ? others[next++] : 1;
+                if (count == 0) {
+                    continue;
+                }
+                final int dstId = appendOnly ? dstIds[0] + i : dstIds[i];
+                final int[] inlinePage = inlinePageForWrite(dstId);
+                final int slot = slot(dstId);
+                int reference = referenceSlot(inlinePage, slot);
+                if (single != 0) {
+                    add(inlinePage, slot, reference, single);
+                    continue;
+                }
+                if (count == Partitions.REGISTERS_COUNT) {
+                    final byte[] groupRegisters = registersForMerge(inlinePage, slot, reference);
+                    for (int r = 0; r < groupRegisters.length; r += Integer.BYTES) {
+                        final int four = others[next++];
+                        groupRegisters[r] = (byte) Math.max(groupRegisters[r], (byte) four);
+                        groupRegisters[r + 1] = (byte) Math.max(groupRegisters[r + 1], (byte) (four >>> 8));
+                        groupRegisters[r + 2] = (byte) Math.max(groupRegisters[r + 2], (byte) (four >>> 16));
+                        groupRegisters[r + 3] = (byte) Math.max(groupRegisters[r + 3], (byte) (four >>> 24));
+                    }
+                    continue;
+                }
+                final int end = next + count;
+                if (count <= slots) {
+                    while (next < end) {
+                        add(inlinePage, slot, referenceSlot(inlinePage, slot), others[next++]);
+                    }
+                    continue;
+                }
+                if (reference < 0) {
+                    reference = moveToTable(inlinePage, slot, tableLengthFor(count));
+                }
+                while (next < end) {
+                    addToReference(inlinePage, slot, reference, others[next++]);
+                }
+            }
+        }
+
         private void reserve(long bytes) {
             breaker.addEstimateBytesAndMaybeBreak(bytes, LABEL);
             reservedBytes += bytes;
@@ -620,6 +700,174 @@ final class CountDistinctStates {
         public void close() {
             breaker.addWithoutBreaking(-reservedBytes);
             reservedBytes = 0;
+        }
+
+        /** The groups of each partition: a group with a single hash in {@link #singles}, any other in {@link #others}. */
+        private static final class Partitions implements GroupingAggregatorFunction.PartitionedState {
+            private static final long BASE_RAM_USAGE = RamUsageEstimator.shallowSizeOf(Partitions.class);
+            private static final String LABEL = "count_distinct#partition";
+            /** Marks a group with registers in {@link #others}, in place of its number of hashes. */
+            static final int REGISTERS_COUNT = -1;
+
+            private final long baseBytes;
+            /** The hash of each group, or 0 for a group that is in {@link #others}. */
+            private final int[][] singles;
+            /**
+             * The other groups in order: the number of hashes and the hashes, or {@link #REGISTERS_COUNT} and the
+             * registers, four per int.
+             */
+            private final int[][] others = new int[NUM_PARTITIONS][];
+
+            Partitions(CircuitBreaker breaker) {
+                baseBytes = BASE_RAM_USAGE + 2 * ramOfPointers(NUM_PARTITIONS);
+                breaker.addEstimateBytesAndMaybeBreak(baseBytes + NUM_PARTITIONS * ramOfInts(PARTITION_WRITE_BATCH), LABEL);
+                singles = new int[NUM_PARTITIONS][PARTITION_WRITE_BATCH];
+            }
+
+            @Override
+            public boolean hasAllValues(int partition) {
+                return true;
+            }
+
+            @Override
+            public void releasePartition(CircuitBreaker breaker, int partition) {
+                if (singles[partition] != null) {
+                    long bytes = ramOfInts(singles[partition].length);
+                    if (others[partition] != null) {
+                        bytes += ramOfInts(others[partition].length);
+                    }
+                    breaker.addWithoutBreaking(-bytes);
+                    singles[partition] = null;
+                    others[partition] = null;
+                }
+            }
+
+            @Override
+            public void releaseAll(CircuitBreaker breaker) {
+                for (int p = 0; p < NUM_PARTITIONS; p++) {
+                    releasePartition(breaker, p);
+                }
+                breaker.addWithoutBreaking(-baseBytes);
+            }
+        }
+
+        private final class Splitter implements GroupingAggregatorFunction.PartitionSplitter {
+            private final CircuitBreaker partitionBreaker;
+            /** The number of ints written to each partition's {@link Partitions#others}. */
+            private final int[] otherSizes = new int[NUM_PARTITIONS];
+            private Partitions partitions;
+
+            Splitter(CircuitBreaker partitionBreaker) {
+                this.partitionBreaker = partitionBreaker;
+                this.partitions = new Partitions(partitionBreaker);
+            }
+
+            @Override
+            public void split(int firstId, short[] shiftedIds, int batchSize, int[] batchPartitionCounts, int[] partitionOffsets) {
+                for (int p = 0; p < NUM_PARTITIONS; p++) {
+                    final int count = batchPartitionCounts[p];
+                    if (count == 0) {
+                        continue;
+                    }
+                    final int offset = partitionOffsets[p];
+                    final int[] singles = singles(p, offset + count);
+                    final int base = p * PARTITION_WRITE_BATCH;
+                    for (int i = 0; i < count; i++) {
+                        final int groupId = firstId + shiftedIds[base + i];
+                        final int[] inlinePage = inlinePage(groupId);
+                        if (inlinePage == null) {
+                            final int[] others = others(p, 1);
+                            others[otherSizes[p]++] = 0;
+                            continue;
+                        }
+                        final int slot = slot(groupId);
+                        if (inlinePage[slot] != 0 && inlinePage[slot + 1] == 0) {
+                            singles[offset + i] = inlinePage[slot];
+                        } else {
+                            addOther(p, inlinePage, slot);
+                        }
+                    }
+                }
+            }
+
+            private void addOther(int p, int[] inlinePage, int slot) {
+                final int reference = referenceSlot(inlinePage, slot);
+                if (reference < 0) {
+                    final int count = inlineCount(inlinePage, slot);
+                    final int[] others = others(p, 1 + count);
+                    int size = otherSizes[p];
+                    others[size++] = count;
+                    for (int i = slot; i < slot + count; i++) {
+                        others[size++] = inlinePage[i];
+                    }
+                    otherSizes[p] = size;
+                    return;
+                }
+                if (registers[reference] != null) {
+                    final byte[] groupRegisters = registers[reference];
+                    final int[] others = others(p, 1 + groupRegisters.length / Integer.BYTES);
+                    int size = otherSizes[p];
+                    others[size++] = Partitions.REGISTERS_COUNT;
+                    for (int r = 0; r < groupRegisters.length; r += Integer.BYTES) {
+                        others[size++] = ByteUtils.readIntLE(groupRegisters, r);
+                    }
+                    otherSizes[p] = size;
+                    return;
+                }
+                final int count = inlinePage[slot + 2];
+                final int[] others = others(p, 1 + count);
+                int size = otherSizes[p];
+                others[size++] = count;
+                for (int encoded : tables[reference]) {
+                    if (encoded != 0) {
+                        others[size++] = encoded;
+                    }
+                }
+                otherSizes[p] = size;
+            }
+
+            private int[] singles(int p, int minLength) {
+                final int[] old = partitions.singles[p];
+                if (old.length >= minLength) {
+                    return old;
+                }
+                final int newLength = Math.max(minLength, 2 * old.length);
+                partitionBreaker.addEstimateBytesAndMaybeBreak(ramOfInts(newLength), Partitions.LABEL);
+                partitions.singles[p] = Arrays.copyOf(old, newLength);
+                partitionBreaker.addWithoutBreaking(-ramOfInts(old.length));
+                return partitions.singles[p];
+            }
+
+            /** The others of a partition, with room for {@code more} more ints. */
+            private int[] others(int p, int more) {
+                final int[] old = partitions.others[p];
+                final int minLength = otherSizes[p] + more;
+                if (old != null && old.length >= minLength) {
+                    return old;
+                }
+                final int newLength = ArrayUtil.oversize(minLength, Integer.BYTES);
+                partitionBreaker.addEstimateBytesAndMaybeBreak(ramOfInts(newLength), Partitions.LABEL);
+                partitions.others[p] = old == null ? new int[newLength] : Arrays.copyOf(old, newLength);
+                if (old != null) {
+                    partitionBreaker.addWithoutBreaking(-ramOfInts(old.length));
+                }
+                return partitions.others[p];
+            }
+
+            @Override
+            public GroupingAggregatorFunction.PartitionedState finish() {
+                final Partitions result = partitions;
+                partitions = null;
+                return result;
+            }
+
+            @Override
+            public void release(CircuitBreaker breaker) {
+                if (partitions != null) {
+                    partitions.releaseAll(breaker);
+                    partitions = null;
+                }
+            }
         }
     }
 }

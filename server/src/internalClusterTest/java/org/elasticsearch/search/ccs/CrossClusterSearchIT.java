@@ -21,12 +21,14 @@ import org.elasticsearch.action.search.SearchType;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.search.TransportMultiSearchAction;
 import org.elasticsearch.action.search.TransportSearchAction;
+import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
@@ -1103,6 +1105,41 @@ public class CrossClusterSearchIT extends AbstractCrossClusterSearchTestCase {
                 assertThat(hit.getIndex(), equalTo(remoteIndex));
             }
         });
+    }
+
+    public void testSearchWithAllRemoteClustersExcluded() throws Exception {
+        Map<String, Object> clusterInfo = setupTwoClusters();
+        var client = client(LOCAL_CLUSTER);
+
+        boolean minimizeRoundtrips = randomBoolean();
+        // Check that remote and local clusters are not empty
+        for (var index : List.of(REMOTE_CLUSTER + ":" + clusterInfo.get("remote.index"), clusterInfo.get("local.index").toString())) {
+            var control = new SearchRequest(index);
+            control.setCcsMinimizeRoundtrips(minimizeRoundtrips);
+            assertResponse(client.search(control), response -> assertThat(response.getHits().getTotalHits().value(), greaterThan(0L)));
+        }
+
+        var lenient = IndicesOptions.fromOptions(randomBoolean(), true, true, false);
+        var strict = IndicesOptions.fromOptions(randomBoolean(), false, true, false);
+        for (String[] expressions : emptyIndexExpressions()) {
+            String pattern = Strings.arrayToCommaDelimitedString(expressions);
+            var allowed = new SearchRequest(expressions).indicesOptions(lenient);
+            allowed.setCcsMinimizeRoundtrips(minimizeRoundtrips);
+            assertResponse(client.search(allowed), r -> CrossClusterSearchIT.assertNoSearchTargets(r, pattern));
+            var disallowed = new SearchRequest(expressions).indicesOptions(strict);
+            disallowed.setCcsMinimizeRoundtrips(minimizeRoundtrips);
+            expectThrows(
+                IndexNotFoundException.class,
+                "pattern [" + pattern + "] did not throw an exception",
+                client.search(disallowed)::actionGet
+            );
+        }
+    }
+
+    private static void assertNoSearchTargets(SearchResponse response, String pattern) {
+        assertEquals("hits should be empty for [" + pattern + "]", 0L, response.getHits().getTotalHits().value());
+        assertEquals("shards should be empty for [" + pattern + "]", 0, response.getTotalShards());
+        assertEquals("clusters should be empty for [" + pattern + "]", 0, response.getClusters().getTotal());
     }
 
     public void testMixedRemoteIndexAndClusterExclusionsClusterExclusionLast() throws Exception {

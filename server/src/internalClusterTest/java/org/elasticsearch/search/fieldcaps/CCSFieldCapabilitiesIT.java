@@ -14,10 +14,13 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ResolvedIndexExpression;
 import org.elasticsearch.action.ResolvedIndexExpressions;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesRequest;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.shard.IllegalIndexShardStateException;
 import org.elasticsearch.test.AbstractMultiClustersTestCase;
 import org.elasticsearch.transport.RemoteTransportException;
@@ -39,7 +42,6 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
-import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
 public class CCSFieldCapabilitiesIT extends AbstractMultiClustersTestCase {
@@ -259,19 +261,47 @@ public class CCSFieldCapabilitiesIT extends AbstractMultiClustersTestCase {
                 .prepareCreate("index")
                 .setMapping("@timestamp", "type=date", "field1", "type=keyword", "field2", "type=long")
         );
+        var allLocal = client().prepareFieldCaps().setFields("*").get();
+        assertThat(allLocal.getIndices(), arrayContaining("index"));
+        assertThat(allLocal.get().keySet(), hasItems("@timestamp", "field1", "field2"));
+
+        var noLocal = client().prepareFieldCaps().setFields("*").setReturnLocalAll(false).get();
+        assertThat(noLocal.getIndices(), emptyArray());
+        assertThat(noLocal.get(), anEmptyMap());
+
         for (var pattern : List.of("fake-remote*:index", "fake-remote*:*")) {
-            {
-                // returnLocalAll = true by default
-                var response = client().prepareFieldCaps(pattern).setFields("*").get();
-                assertThat(response.getIndices(), arrayContaining("index"));
-                assertThat(response.get().keySet(), hasItems("@timestamp", "field1", "field2"));
+            var response = client().prepareFieldCaps(pattern).setFields("*").setReturnLocalAll(randomBoolean()).get();
+            assertThat(response.getIndices(), emptyArray());
+            assertThat(response.get(), anEmptyMap());
+        }
+    }
+
+    public void testFieldCapsWithAllRemoteClustersExcluded() {
+        String localIndex = "index-local";
+        populateIndices(localIndex, "logs-1", remoteClusterAlias().getFirst(), false);
+        var client = client(LOCAL_CLUSTER);
+
+        for (String[] expressions : emptyIndexExpressions()) {
+            String pattern = Strings.arrayToCommaDelimitedString(expressions);
+            for (boolean returnLocalAll : List.of(false, true)) {
+                String fieldCapsCase = "[" + pattern + "] with returnLocalAll=" + returnLocalAll;
+                var response = client.fieldCaps(
+                    new FieldCapabilitiesRequest().indices(expressions).fields("*").includeResolvedTo(true).returnLocalAll(returnLocalAll)
+                ).actionGet();
+                assertEquals("indices should be empty for " + fieldCapsCase, 0, response.getIndices().length);
+                assertTrue("fields should be empty for " + fieldCapsCase, response.get().isEmpty());
+                assertTrue("failures should be empty for " + fieldCapsCase, response.getFailures().isEmpty());
+                assertNotNull("local resolution should be present for " + fieldCapsCase, response.getResolvedLocally());
+                assertTrue("local resolution should be empty for " + fieldCapsCase, response.getResolvedLocally().expressions().isEmpty());
+                assertTrue("remote resolution should be empty for " + fieldCapsCase, response.getResolvedRemotely().isEmpty());
             }
-            {
-                // user can opt out by explicitly setting returnLocalAll=false
-                var response = client().prepareFieldCaps(pattern).setFields("*").setReturnLocalAll(false).get();
-                assertThat(response.getIndices(), emptyArray());
-                assertThat(response.get().keySet(), not(hasItems("@timestamp", "field1", "field2")));
-            }
+
+            var strict = IndicesOptions.fromOptions(randomBoolean(), false, true, false);
+            expectThrows(
+                IndexNotFoundException.class,
+                "field caps pattern [" + pattern + "] did not throw an exception",
+                client.fieldCaps(new FieldCapabilitiesRequest().indices(expressions).fields("*").indicesOptions(strict))::actionGet
+            );
         }
     }
 

@@ -9,8 +9,12 @@
 
 package org.elasticsearch.action.admin.indices.resolve;
 
+import org.elasticsearch.action.support.IndicesOptions;
+import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.test.AbstractMultiClustersTestCase;
 
@@ -68,6 +72,39 @@ public class CrossClusterResolveIndexIT extends AbstractMultiClustersTestCase {
             equalTo(Set.of(remote1Alias, remote1Index, remote2Alias, remote2Index))
         );
         assertThat(resolveIndices("*:*", EnumSet.of(IndexMode.TIME_SERIES)), emptyIterable());
+    }
+
+    public void testResolveIndexWithAllRemoteClustersExcluded() {
+        createIndex(LOCAL_CLUSTER, "logs-local", IndexMode.STANDARD);
+        for (String alias : remoteClusterAlias()) {
+            createIndex(alias, "logs-1", IndexMode.STANDARD);
+        }
+        assertThat(resolveIndices("logs-local", EnumSet.noneOf(IndexMode.class)), equalTo(Set.of("logs-local")));
+
+        var client = client(LOCAL_CLUSTER).admin().indices();
+        for (String[] expressions : emptyIndexExpressions()) {
+            String pattern = Strings.arrayToCommaDelimitedString(expressions);
+            assertNoResolvedIndices(client.resolveIndex(new ResolveIndexAction.Request(expressions)).actionGet(), pattern);
+
+            var strict = IndicesOptions.fromOptions(randomBoolean(), false, true, false);
+            var strictResolve = client.resolveIndex(new ResolveIndexAction.Request(expressions, strict));
+            if (IndexNameExpressionResolver.isNoneExpression(expressions)) {
+                // Resolve Index treats the explicit match-none expression as an empty result even with strict options.
+                assertNoResolvedIndices(strictResolve.actionGet(), pattern);
+            } else {
+                expectThrows(
+                    IndexNotFoundException.class,
+                    "resolve index pattern [" + pattern + "] did not throw an exception",
+                    strictResolve::actionGet
+                );
+            }
+        }
+    }
+
+    private static void assertNoResolvedIndices(ResolveIndexAction.Response response, String pattern) {
+        assertTrue("resolved indices should be empty for [" + pattern + "]", response.getIndices().isEmpty());
+        assertTrue("resolved aliases should be empty for [" + pattern + "]", response.getAliases().isEmpty());
+        assertTrue("resolved data streams should be empty for [" + pattern + "]", response.getDataStreams().isEmpty());
     }
 
     private Set<String> resolveIndices(String pattern, EnumSet<IndexMode> indexModes) {

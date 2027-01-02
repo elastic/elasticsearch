@@ -9,11 +9,15 @@
 
 package org.elasticsearch.action.search;
 
+import org.apache.lucene.search.TotalHits;
+import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.plugins.Plugin;
@@ -484,6 +488,45 @@ public class CCSPointInTimeIT extends AbstractMultiClustersTestCase {
             assertAllSuccessfulShards(remoteCluster, 0, 0);
         } finally {
             closePointInTime(response.getPointInTimeId());
+        }
+    }
+
+    public void testOpenPITWithAllRequestedClustersExcluded() {
+        var localClient = client(LOCAL_CLUSTER);
+        indexDocs(localClient, "local-pit", 1);
+        indexDocs(client(REMOTE_CLUSTER), "logs-1", 1);
+        assertResponse(localClient.prepareSearch(), response -> assertHitCount(response, 1));
+
+        var emptyExpressions = emptyIndexExpressions();
+        emptyExpressions.add(new String[] { "no-local-pit-*" });
+        for (String[] expressions : emptyExpressions) {
+            String pattern = Strings.arrayToCommaDelimitedString(expressions);
+            var request = new OpenPointInTimeRequest(expressions).keepAlive(TimeValue.timeValueMinutes(1));
+            var response = localClient.execute(TransportOpenPointInTimeAction.TYPE, request).actionGet();
+            BytesReference pitId = response.getPointInTimeId();
+            try {
+                assertEquals("PIT shards should be empty for [" + pattern + "]", 0, response.getTotalShards());
+                assertEquals("PIT clusters should be empty for [" + pattern + "]", 0, response.getClusters().getTotal());
+                assertNoFailuresAndResponse(localClient.prepareSearch().setPointInTime(new PointInTimeBuilder(pitId)), result -> {
+                    assertEquals(
+                        "PIT search hits should be empty for [" + pattern + "]",
+                        new TotalHits(0, TotalHits.Relation.EQUAL_TO),
+                        result.getHits().getTotalHits()
+                    );
+                    assertEquals("PIT search shards should be empty for [" + pattern + "]", 0, result.getTotalShards());
+                });
+            } finally {
+                closePointInTime(pitId);
+            }
+
+            var strictWildcards = IndicesOptions.WildcardOptions.builder(request.indicesOptions().wildcardOptions())
+                .allowEmptyExpressions(false);
+            var strictRequest = new OpenPointInTimeRequest(expressions).keepAlive(request.keepAlive())
+                .indicesOptions(IndicesOptions.builder(request.indicesOptions()).wildcardOptions(strictWildcards).build());
+            expectThrows(
+                IndexNotFoundException.class,
+                () -> localClient.execute(TransportOpenPointInTimeAction.TYPE, strictRequest).actionGet()
+            );
         }
     }
 

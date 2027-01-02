@@ -22,6 +22,7 @@ import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchResponseUtils;
+import org.elasticsearch.test.RemoteClusterTestUtils;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.cluster.LogType;
 import org.elasticsearch.test.cluster.local.distribution.DistributionType;
@@ -42,6 +43,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -328,6 +330,101 @@ public class RemoteClusterSecurityRestIT extends AbstractRemoteClusterSecurityTe
                     fail(e.getMessage());
                 }
             });
+        }
+    }
+
+    public void testCrossClusterRequestsWithAllRemoteTargetsExcluded() throws Exception {
+        configureRemoteCluster();
+        var remoteDoc = new Request("POST", "/index-ccs-exclusion/_doc");
+        remoteDoc.addParameter("refresh", "true");
+        remoteDoc.setJsonEntity("{\"remote_ccs_field\": \"remote\"}");
+        assertOK(performRequestAgainstFulfillingCluster(remoteDoc));
+
+        var localDoc = new Request("POST", "/local-ccs-exclusion/_doc");
+        localDoc.addParameter("refresh", "true");
+        localDoc.setJsonEntity("{\"local_ccs_field\": \"local\"}");
+        assertOK(adminClient().performRequest(localDoc));
+
+        var role = new Request("PUT", "/_security/role/" + REMOTE_SEARCH_ROLE);
+        role.setJsonEntity("""
+            {
+              "indices": [{"names": ["local-ccs-exclusion"], "privileges": ["read"]}],
+              "remote_indices": [{
+                "names": ["index-ccs-exclusion", "not_found_index"],
+                "privileges": ["read"],
+                "clusters": ["my_remote_cluster"]
+              }]
+            }""");
+        assertOK(adminClient().performRequest(role));
+        var user = new Request("PUT", "/_security/user/" + REMOTE_SEARCH_USER);
+        user.setJsonEntity("""
+            {"password": "x-pack-test-password", "roles": ["remote_search"]}
+            """);
+        assertOK(adminClient().performRequest(user));
+
+        var localSearch = assertOKAndCreateObjectPath(performRequestWithRemoteSearchUser(new Request("GET", "/_search")));
+        assertThat(localSearch.evaluate("hits.total.value"), equalTo(1));
+        assertEquals("local-ccs-exclusion", localSearch.evaluate("hits.hits.0._index"));
+        var localCaps = assertOKAndCreateObjectPath(
+            performRequestWithRemoteSearchUser(new Request("GET", "/local-ccs-exclusion/_field_caps?fields=*"))
+        );
+        assertNotNull(localCaps.evaluate("fields.local_ccs_field"));
+
+        var emptyExpressions = RemoteClusterTestUtils.emptyRemoteIndexExpressions(Set.of("my_remote_cluster"));
+        emptyExpressions.add(new String[] { "my_remote_cluster:index-ccs-exclusion", "-my_remote_cluster:*" });
+        emptyExpressions.add(new String[] { "my_remote_cluster:not_found_index", "-my_remote_cluster:*" });
+        for (String[] expressions : emptyExpressions) {
+            String expression = String.join(",", expressions);
+            for (String endpoint : List.of("/%s/_search", "/%s/_field_caps?fields=*", "/_resolve/index/%s")) {
+                assertNoTargetOptions(endpoint, expression);
+            }
+
+            var termsEnum = new Request("POST", "/" + expression + "/_terms_enum");
+            termsEnum.setJsonEntity("{\"field\": \"local_ccs_field.keyword\"}");
+            var terms = assertOKAndCreateObjectPath(performRequestWithRemoteSearchUser(termsEnum));
+            assertEquals(expression, List.of(), terms.evaluate("terms"));
+            assertEquals(expression, Boolean.TRUE, terms.evaluate("complete"));
+            assertThat(expression, terms.evaluate("_shards.total"), equalTo(0));
+        }
+    }
+
+    private void assertNoTargetOptions(String endpoint, String expression) throws IOException {
+        String path = endpoint.formatted(expression);
+        assertEmptyRemoteExclusionResponse(endpoint, new Request("GET", path));
+        for (boolean ignoreUnavailable : List.of(false, true)) {
+            for (boolean allowNoIndices : List.of(false, true)) {
+                var request = new Request("GET", path);
+                request.addParameter("ignore_unavailable", Boolean.toString(ignoreUnavailable));
+                request.addParameter("allow_no_indices", Boolean.toString(allowNoIndices));
+                if (allowNoIndices) {
+                    assertEmptyRemoteExclusionResponse(endpoint, request);
+                } else {
+                    var exception = expectThrows(ResponseException.class, () -> performRequestWithRemoteSearchUser(request));
+                    assertEquals(404, exception.getResponse().getStatusLine().getStatusCode());
+                    var error = responseAsMap(exception.getResponse());
+                    assertThat(ObjectPath.eval("error.type", error), equalTo("index_not_found_exception"));
+                }
+            }
+        }
+    }
+
+    private void assertEmptyRemoteExclusionResponse(String endpoint, Request request) throws IOException {
+        var response = assertOKAndCreateObjectPath(performRequestWithRemoteSearchUser(request));
+        switch (endpoint) {
+            case "/%s/_search" -> {
+                assertThat(response.evaluate("hits.total.value"), equalTo(0));
+                assertThat(response.evaluate("_shards.total"), equalTo(0));
+            }
+            case "/%s/_field_caps?fields=*" -> {
+                assertEquals(List.of(), response.evaluate("indices"));
+                assertEquals(Map.of(), response.evaluate("fields"));
+            }
+            case "/_resolve/index/%s" -> {
+                assertEquals(List.of(), response.evaluate("indices"));
+                assertEquals(List.of(), response.evaluate("aliases"));
+                assertEquals(List.of(), response.evaluate("data_streams"));
+            }
+            default -> throw new AssertionError(endpoint);
         }
     }
 

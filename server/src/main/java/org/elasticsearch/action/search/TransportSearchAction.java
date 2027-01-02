@@ -531,12 +531,13 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 namedWriteableRegistry
             );
         } else {
-            resolvedIndices = ResolvedIndices.resolveWithIndexNamesAndOptions(
-                original.indices(),
-                resolutionIdxOpts,
+            // With CPS resolution metadata, defer empty-selection validation so the validator can see recorded failures.
+            var validationIdxOpts = original.getResolvedIndexExpressions() == null ? original.indicesOptions() : resolutionIdxOpts;
+            var groups = remoteClusterService.groupIndices(resolutionIdxOpts, original.indices(), true, validationIdxOpts);
+            resolvedIndices = ResolvedIndices.resolveWithClusterGroups(
+                groups,
                 projectState.metadata(),
                 indexNameExpressionResolver,
-                remoteClusterService,
                 timeProvider.absoluteStartMillis()
             );
             frozenIndexCheck(resolvedIndices);

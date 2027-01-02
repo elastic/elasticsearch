@@ -49,6 +49,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -1090,6 +1091,20 @@ public class EsqlCCSUtilsTests extends ESTestCase {
         assertThat(EsqlCCSUtils.concreteIndexRequested(",logs"), equalTo(true));
         assertThat(EsqlCCSUtils.concreteIndexRequested("logs*,,metrics"), equalTo(true));
         assertThat(EsqlCCSUtils.concreteIndexRequested(","), equalTo(false));
+    }
+
+    public void testInitCrossClusterStateWithoutRemainingClusters() {
+        var executionInfo = createEsqlExecutionInfo(true);
+        AtomicInteger initVisited = new AtomicInteger();
+        initCrossClusterState((options, expressions, returnLocalAll) -> {
+            assertFalse(returnLocalAll);
+            assertArrayEquals(new String[] { "remote:index", "-remote:*" }, expressions);
+            initVisited.incrementAndGet();
+            return new HashMap<>();
+        }, null, Set.of(new IndexPattern(EMPTY, "remote:index,-remote:*")), executionInfo);
+        assertTrue(executionInfo.clusterAliases().isEmpty());
+        assertFalse(executionInfo.isCrossClusterSearch());
+        assertEquals(1, initVisited.get());
     }
 
     public void testInitCrossClusterState() {

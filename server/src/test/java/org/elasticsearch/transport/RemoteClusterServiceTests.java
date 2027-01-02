@@ -14,6 +14,8 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.LatchedActionListener;
 import org.elasticsearch.action.OriginalIndices;
+import org.elasticsearch.action.ResolvedIndexExpressions;
+import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.ActionTestUtils;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -35,6 +37,7 @@ import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.FixForMultiProject;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.node.Node;
 import org.elasticsearch.tasks.TaskCancellationService;
 import org.elasticsearch.test.ESTestCase;
@@ -59,12 +62,15 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
+import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.groupIndicesForCrossProjectFanout;
+import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.indicesOptionsForCrossProjectFanout;
 import static org.elasticsearch.test.MockLog.assertThatLogger;
 import static org.elasticsearch.test.NodeRoles.masterOnlyNode;
 import static org.elasticsearch.test.NodeRoles.nonMasterNode;
 import static org.elasticsearch.test.NodeRoles.onlyRole;
 import static org.elasticsearch.test.NodeRoles.onlyRoles;
 import static org.elasticsearch.test.NodeRoles.removeRoles;
+import static org.elasticsearch.test.RemoteClusterTestUtils.emptyRemoteIndexExpressions;
 import static org.elasticsearch.transport.RemoteClusterSettings.ProxyConnectionStrategySettings;
 import static org.elasticsearch.transport.RemoteClusterSettings.SniffConnectionStrategySettings;
 import static org.elasticsearch.transport.RemoteClusterSettings.toConfig;
@@ -81,6 +87,8 @@ public class RemoteClusterServiceTests extends ESTestCase {
         .build();
     private final ThreadPool threadPool = new TestThreadPool(getClass().getName());
     private final ProjectResolver projectResolver = DefaultProjectResolver.INSTANCE;
+
+    public static final String[] MATCH_NONE = { "*", "-*" };
 
     @After
     public void terminateThreadPool() throws Exception {
@@ -335,17 +343,11 @@ public class RemoteClusterServiceTests extends ESTestCase {
                     assertThat(e.getMessage(), containsString("not included in the list of clusters to be included"));
                 }
                 {
-                    IllegalArgumentException e = expectThrows(
-                        IllegalArgumentException.class,
-                        () -> service.groupClusterIndices(
-                            service.getRegisteredRemoteClusterNames(),
-                            new String[] { "cluster*:*", "*:foo", "-*:*" }
-                        )
+                    Map<String, List<String>> perClusterIndices = service.groupClusterIndices(
+                        service.getRegisteredRemoteClusterNames(),
+                        new String[] { "cluster*:*", "*:foo", "-*:*" }
                     );
-                    assertThat(
-                        e.getMessage(),
-                        containsString("The '-' exclusions in the index expression list excludes all indexes. Nothing to search.")
-                    );
+                    assertEquals(Map.of(), perClusterIndices);
                 }
             }
         }
@@ -418,6 +420,118 @@ public class RemoteClusterServiceTests extends ESTestCase {
                 }
             }
         }
+    }
+
+    public void testGroupIndicesDistinguishesOmittedAndExplicitEmptyTargets() {
+        try (MockTransportService transportService = startTransport()) {
+            RemoteClusterService service = transportService.getRemoteClusterService();
+            Set<String> remotes = Set.of("foo", "bar");
+            String local = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
+
+            for (boolean returnLocalAll : List.of(false, true)) {
+                IndicesOptions options = IndicesOptions.fromOptions(randomBoolean(), randomBoolean(), true, false);
+                Map<String, OriginalIndices> omitted = service.groupIndices(remotes, options, Strings.EMPTY_ARRAY, returnLocalAll);
+                Map<String, OriginalIndices> none = service.groupIndices(remotes, options, MATCH_NONE, returnLocalAll);
+                assertNotSame(omitted, none);
+                if (returnLocalAll) {
+                    assertOnlyGroup(omitted, local, options, Strings.EMPTY_ARRAY);
+                    assertOnlyGroup(none, local, options, MATCH_NONE);
+                } else {
+                    assertMutableEmptyGroups(omitted);
+                    assertMutableEmptyGroups(none);
+                }
+
+                for (String[] expressions : emptyRemoteIndexExpressions(remotes)) {
+                    assertMutableEmptyGroups(service.groupIndices(remotes, options, expressions, returnLocalAll), expressions);
+                }
+
+                assertOnlyGroup(
+                    service.groupIndices(remotes, options, new String[] { "local", "foo:x", "-foo:*" }, returnLocalAll),
+                    local,
+                    options,
+                    "local"
+                );
+                assertOnlyGroup(
+                    service.groupIndices(remotes, options, new String[] { "foo:x", "bar:y", "-foo:*" }, returnLocalAll),
+                    "bar",
+                    options,
+                    "y"
+                );
+                assertOnlyGroup(service.groupIndices(remotes, options, new String[] { "foo:-*" }, returnLocalAll), "foo", options, "-*");
+
+                var noWildcardsOptions = IndicesOptions.fromOptions(false, true, false, false);
+                assertMutableEmptyGroups(service.groupIndices(Set.of(), noWildcardsOptions, MATCH_NONE, returnLocalAll));
+                assertMutableEmptyGroups(service.groupIndices(remotes, noWildcardsOptions, MATCH_NONE, returnLocalAll));
+            }
+
+            var strict = IndicesOptions.fromOptions(false, false, false, false);
+            assertOnlyGroup(service.groupIndices(remotes, strict, MATCH_NONE, true), local, strict, MATCH_NONE);
+            assertMutableEmptyGroups(service.groupIndices(remotes, strict, MATCH_NONE, false));
+        }
+    }
+
+    public void testPublicGroupIndicesValidatesEmptySelections() {
+        try (MockTransportService transportService = startTransport()) {
+            RemoteClusterService service = transportService.getRemoteClusterService();
+            var strict = IndicesOptions.fromOptions(false, false, true, false);
+            String[] unmatched = { "missing*:index" };
+            expectThrows(IndexNotFoundException.class, () -> service.groupIndices(strict, unmatched));
+            expectThrows(IndexNotFoundException.class, () -> service.groupIndices(strict, unmatched, false));
+            assertMutableEmptyGroups(service.groupIndices(IndicesOptions.DEFAULT, unmatched), unmatched);
+
+            var remotes = Set.of("foo");
+            for (String[] expressions : emptyRemoteIndexExpressions(remotes)) {
+                String pattern = String.join(",", expressions);
+                expectThrows(IndexNotFoundException.class, pattern, () -> service.groupIndices(remotes, strict, expressions));
+            }
+            assertMutableEmptyGroups(service.groupIndices(strict, Strings.EMPTY_ARRAY, false));
+            assertMutableEmptyGroups(service.groupIndices(strict, MATCH_NONE, false));
+        }
+    }
+
+    public void testCrossProjectGroupingValidatesWithOriginalOptions() {
+        try (MockTransportService transportService = startTransport()) {
+            RemoteClusterService service = transportService.getRemoteClusterService();
+            var strict = IndicesOptions.fromOptions(false, false, false, false);
+            var relaxed = indicesOptionsForCrossProjectFanout(strict);
+            for (String[] expressions : emptyRemoteIndexExpressions(Set.of())) {
+                String pattern = String.join(",", expressions);
+                expectThrows(IndexNotFoundException.class, pattern, () -> service.groupIndices(relaxed, expressions, true, strict));
+                var request = new SearchRequest(expressions).indicesOptions(strict);
+                expectThrows(IndexNotFoundException.class, pattern, () -> groupIndicesForCrossProjectFanout(service, request, true));
+
+                request.setResolvedIndexExpressions(ResolvedIndexExpressions.builder().build());
+                assertMutableEmptyGroups(groupIndicesForCrossProjectFanout(service, request, true), expressions);
+                assertEquals(strict, request.indicesOptions());
+            }
+            assertOnlyGroup(
+                groupIndicesForCrossProjectFanout(service, new SearchRequest("local").indicesOptions(strict), true),
+                RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY,
+                relaxed,
+                "local"
+            );
+            assertMutableEmptyGroups(
+                groupIndicesForCrossProjectFanout(service, new SearchRequest(MATCH_NONE).indicesOptions(strict), true)
+            );
+        }
+    }
+
+    private static void assertOnlyGroup(
+        Map<String, OriginalIndices> groups,
+        String cluster,
+        IndicesOptions options,
+        String... expressions
+    ) {
+        assertEquals(Set.of(cluster), groups.keySet());
+        OriginalIndices group = groups.remove(cluster);
+        assertArrayEquals(expressions, group.indices());
+        assertEquals(options, group.indicesOptions());
+    }
+
+    private static void assertMutableEmptyGroups(Map<String, OriginalIndices> groups, String... expressions) {
+        assertEquals(String.join(",", expressions), Map.of(), groups);
+        // this is a mutability check - it shouldn't return something immutable like Map.of() because remove would fail
+        assertNull(groups.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY));
     }
 
     public void testGroupIndicesWithoutRemoteClusterClientRole() throws Exception {

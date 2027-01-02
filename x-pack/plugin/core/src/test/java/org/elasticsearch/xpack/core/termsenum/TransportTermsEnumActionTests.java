@@ -22,9 +22,11 @@ import org.elasticsearch.xpack.core.termsenum.action.TermsEnumResponse;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.elasticsearch.test.RemoteClusterTestUtils.emptyRemoteIndexExpressions;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
@@ -62,6 +64,18 @@ public class TransportTermsEnumActionTests extends ESSingleNodeTestCase {
         };
         client().execute(TermsEnumAction.INSTANCE, new TermsEnumRequest("non-existent-index"), listener);
         assertThat(invoked.get(), equalTo(true)); // ensure that onFailure was invoked
+    }
+
+    public void testNoMatchingRemoteIndicesCompletesWithoutShards() {
+        createIndex("local");
+        for (String[] expressions : emptyRemoteIndexExpressions(Set.of())) {
+            String pattern = String.join(",", expressions);
+            var request = new TermsEnumRequest(expressions).field("field");
+            var response = client().execute(TermsEnumAction.INSTANCE, request).actionGet(TEST_REQUEST_TIMEOUT);
+            assertTrue(pattern, response.isComplete());
+            assertTrue(pattern, response.getTerms().isEmpty());
+            assertEquals(pattern, 0, response.getTotalShards());
+        }
     }
 
     /**

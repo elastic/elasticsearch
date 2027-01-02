@@ -19,6 +19,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.List;
 import java.util.Locale;
 import java.util.function.Function;
 
@@ -165,6 +166,14 @@ public class DateFormatTests extends ESTestCase {
             DateFormat.Unix.getFunction(null, ZoneOffset.UTC, null).apply("1495718015").toInstant().toEpochMilli(),
             equalTo(1495718015000L)
         );
+    }
+
+    public void testParseUnixRejectsValuesThatDoNotFitInMillis() {
+        Function<String, ZonedDateTime> function = DateFormat.Unix.getFunction(null, ZoneOffset.UTC, null);
+        for (String value : List.of("NaN", "Infinity", "-Infinity", "1e309", "1e17", "-1e17")) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> function.apply(value));
+            assertThat(e.getMessage(), equalTo("timestamp [" + value + "] is out of range"));
+        }
     }
 
     public void testParseISO8601() {

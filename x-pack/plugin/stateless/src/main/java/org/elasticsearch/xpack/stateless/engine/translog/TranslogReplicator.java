@@ -245,6 +245,22 @@ public class TranslogReplicator extends AbstractLifecycleComponent {
         return nodeState.maxUploadedGeneration.get();
     }
 
+    /**
+     * The number of the next translog file this node will build. Every file built so far, including one whose upload has not finished,
+     * has a lower number, and every operation added from now on goes into a file with this number or a higher one.
+     * <p>
+     * Unlike {@link #getMaxUploadedFile()}{@code  + 1}, this excludes files that are still uploading. Use it as the translog start file of
+     * a shard that is new to this node and has no operations in the translog yet, such as one just restored from a snapshot, so that
+     * files of an earlier shard with the same shard id are never replayed.
+     */
+    public long getNextFile() {
+        // A file is built with the current generation, which is only incremented afterwards, both under this lock. Reading it while a
+        // file is being built would return the number of a file that is about to hold operations of the earlier shard.
+        synchronized (generateFlushLock) {
+            return nodeState.currentGeneration.get();
+        }
+    }
+
     public void markShardCommitUploaded(ShardId shardId, long translogStartFile) {
         ShardSyncState shardSyncState = shardSyncStates.get(shardId);
         if (shardSyncState != null) {

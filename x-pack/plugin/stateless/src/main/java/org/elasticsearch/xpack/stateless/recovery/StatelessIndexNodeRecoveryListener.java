@@ -121,7 +121,9 @@ public class StatelessIndexNodeRecoveryListener extends AbstractStatelessRecover
                 return;
             }
             final var startFileValue = Long.parseLong(startFile);
-            final var currentNodeStartFileForNextCommit = translogReplicator.getMaxUploadedFile() + 1;
+            // Not getMaxUploadedFile() + 1: a file that is still uploading, e.g. one with operations of a shard that this restore replaced,
+            // would not be excluded and a later recovery would replay it.
+            final var currentNodeStartFileForNextCommit = translogReplicator.getNextFile();
             if (startFileValue == HOLLOW_TRANSLOG_RECOVERY_START_FILE) {
                 logger.debug("restoring {} from a hollow commit, updating hollow commit markers", indexShard.shardId());
                 final var updatedUserData = new HashMap<>(userData);

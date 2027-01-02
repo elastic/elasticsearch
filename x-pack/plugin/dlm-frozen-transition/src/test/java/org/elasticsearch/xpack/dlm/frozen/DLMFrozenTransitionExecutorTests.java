@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.dlm.frozen;
 
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.Version;
 import org.elasticsearch.action.datastreams.lifecycle.ErrorEntry;
 import org.elasticsearch.cluster.ClusterState;
@@ -91,6 +92,22 @@ public class DLMFrozenTransitionExecutorTests extends DLMFrozenTransitionExecuto
             ErrorEntry err = errorStore.getError(projectId, new Index("exception-index", "exception-index"));
             assertNotNull("expected an error to be recorded in the error store", err);
             assertThat(err.error(), containsString("simulated failure"));
+        }
+    }
+
+    public void testInterruptedTransitionNotRecordedInErrorStore() throws Exception {
+        var errorStore = makeErrorStore();
+        try (var handle = newExecutor(2, 100, errorStore)) {
+            var executor = handle.executor();
+            var interruptedTask = new TestDLMFrozenTransitionRunnable("interrupted-index", projectId);
+            // an interruption wrapped in an exception that is not a transient master failover exception
+            interruptedTask.throwOnRun = new ElasticsearchException("simulated failure", new InterruptedException());
+            executor.submit(interruptedTask).get(10, TimeUnit.SECONDS);
+            assertFalse(executor.transitionSubmitted(projectId, "interrupted-index"));
+            assertNull(
+                "expected no error to be recorded for an interrupted transition",
+                errorStore.getError(projectId, new Index("interrupted-index", "interrupted-index"))
+            );
         }
     }
 

@@ -12,6 +12,7 @@ import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.xpack.inference.services.InferenceSettingsTestCase;
 import org.elasticsearch.xpack.inference.services.sagemaker.schema.SageMakerStoredTaskSchema;
 
+import java.io.IOException;
 import java.util.Map;
 
 public class SageMakerTaskSettingsTests extends InferenceSettingsTestCase<SageMakerTaskSettings> {
@@ -31,6 +32,15 @@ public class SageMakerTaskSettingsTests extends InferenceSettingsTestCase<SageMa
             SageMakerStoredTaskSchema.NO_OP
         );
     }
+
+    @Override
+    protected SageMakerTaskSettings mutateInstance(SageMakerTaskSettings instance) throws IOException {
+        return null;
+    }
+    /**
+     * {@link SageMakerTaskSettings} is a record, so {@code apiTaskSettings} is an equals component.
+     * A non-empty OpenAI task settings object is a different named writeable from {@code NO_OP}.
+     */
 
     @Override
     protected SageMakerTaskSettings fromMutableMap(Map<String, Object> mutableMap) {

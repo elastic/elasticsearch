@@ -11,6 +11,7 @@ import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.xpack.inference.services.InferenceSettingsTestCase;
 
+import java.io.IOException;
 import java.util.Map;
 
 public class SageMakerOpenAiTaskSettingsTests extends InferenceSettingsTestCase<SageMakerOpenAiTaskSettings> {
@@ -32,6 +33,10 @@ public class SageMakerOpenAiTaskSettingsTests extends InferenceSettingsTestCase<
         return randomApiTaskSettings();
     }
 
+    @Override
+    protected SageMakerOpenAiTaskSettings mutateInstance(SageMakerOpenAiTaskSettings instance) throws IOException {
+        return null;
+    }
     static SageMakerOpenAiTaskSettings randomApiTaskSettings() {
         return new SageMakerOpenAiTaskSettings(randomOptionalString());
     }

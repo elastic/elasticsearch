@@ -13,10 +13,12 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.ActionTestUtils;
-import org.elasticsearch.action.support.replication.ClusterStateCreationUtils;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.ProjectState;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.IndexScopedSettings;
@@ -25,6 +27,11 @@ import org.elasticsearch.common.settings.SettingsFilter;
 import org.elasticsearch.common.settings.SettingsModule;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.indices.EmptySystemIndices;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.test.ESTestCase;
@@ -33,7 +40,6 @@ import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 import org.junit.After;
-import org.junit.Before;
 
 import java.util.Collections;
 import java.util.concurrent.TimeUnit;
@@ -49,6 +55,7 @@ public class GetSettingsActionTests extends ESTestCase {
     private SettingsFilter settingsFilter;
     private final String indexName = "test_index";
 
+    private IndexMetadata metadata = IndexMetadata.builder(indexName).settings(indexSettings(IndexVersion.current(), 1, 1)).build();
     private TestTransportGetSettingsAction getSettingsAction;
 
     class TestTransportGetSettingsAction extends TransportGetSettingsAction {
@@ -72,16 +79,22 @@ public class GetSettingsActionTests extends ESTestCase {
             ProjectState state,
             ActionListener<GetSettingsResponse> listener
         ) {
-            ProjectState stateWithIndex = ClusterStateCreationUtils.state(indexName, 1, 1).projectState(state.projectId());
+            ProjectState stateWithIndex = state.updatedState(project -> project.put(metadata, false)).projectState(state.projectId());
             super.localClusterStateOperation(task, request, stateWithIndex, listener);
         }
     }
 
-    @Before
-    public void initServices() throws Exception {
+    private static Settings statelessSettings(boolean combineUpdates) {
+        return Settings.builder()
+            .put(IndexSettings.COMBINE_DYNAMIC_MAPPING_UPDATES_BY_DEFAULT_SETTING_NAME, combineUpdates)
+            .put(DiscoveryNode.STATELESS_ENABLED_SETTING_NAME, true)
+            .build();
+    }
+
+    private void initServices(Settings nodeSettings) throws Exception {
         settingsFilter = new SettingsModule(Settings.EMPTY, emptyList(), emptyList()).getSettingsFilter();
         threadPool = new TestThreadPool("GetSettingsActionTests");
-        clusterService = createClusterService(threadPool);
+        clusterService = createClusterService(threadPool, nodeSettings);
         CapturingTransport capturingTransport = new CapturingTransport();
         transportService = capturingTransport.createTransportService(
             clusterService.getSettings(),
@@ -103,7 +116,8 @@ public class GetSettingsActionTests extends ESTestCase {
         clusterService.close();
     }
 
-    public void testIncludeDefaults() {
+    public void testIncludeDefaults() throws Exception {
+        initServices(Settings.EMPTY);
         GetSettingsRequest noDefaultsRequest = new GetSettingsRequest(TEST_REQUEST_TIMEOUT).indices(indexName);
         ActionTestUtils.execute(
             getSettingsAction,
@@ -133,7 +147,63 @@ public class GetSettingsActionTests extends ESTestCase {
 
     }
 
-    public void testIncludeDefaultsWithFiltering() {
+    private GetSettingsResponse getWithDefaults(String... names) {
+        GetSettingsRequest request = new GetSettingsRequest(TEST_REQUEST_TIMEOUT).indices(indexName).includeDefaults(true).names(names);
+        var future = new PlainActionFuture<GetSettingsResponse>();
+        ActionTestUtils.execute(getSettingsAction, null, request, future);
+        return safeGet(future);
+    }
+
+    /** The defaults should match the node's indexing behavior without exposing its internal settings. */
+    public void testIncludeNodeDerivedDefaults() throws Exception {
+        initServices(statelessSettings(true));
+        String key = MapperService.INDEX_MAPPING_COMBINE_DYNAMIC_UPDATES_SETTING.getKey();
+        assertTrue(new IndexSettings(metadata, clusterService.getSettings()).isCombineDynamicMappingUpdates());
+        GetSettingsResponse response = getWithDefaults();
+        assertEquals("true", response.getIndexToDefaultSettings().get(indexName).get(key));
+        assertNull(response.getIndexToSettings().get(indexName).get(key));
+        assertNull(response.getSetting(indexName, IndexSettings.COMBINE_DYNAMIC_MAPPING_UPDATES_BY_DEFAULT_SETTING_NAME));
+        assertNull(response.getSetting(indexName, DiscoveryNode.STATELESS_ENABLED_SETTING_NAME));
+    }
+
+    /** Stateless nodes can disable combining independently of the sequence number default. */
+    public void testStatelessWithCombiningDisabled() throws Exception {
+        initServices(statelessSettings(false));
+        String key = MapperService.INDEX_MAPPING_COMBINE_DYNAMIC_UPDATES_SETTING.getKey();
+        assertFalse(new IndexSettings(metadata, clusterService.getSettings()).isCombineDynamicMappingUpdates());
+        assertEquals("false", getWithDefaults(key).getIndexToDefaultSettings().get(indexName).get(key));
+    }
+
+    /** An explicit false overrides the enabled node default and belongs only in the explicit settings. */
+    public void testExplicitFalseOverridesNodeDefault() throws Exception {
+        initServices(statelessSettings(true));
+        String key = MapperService.INDEX_MAPPING_COMBINE_DYNAMIC_UPDATES_SETTING.getKey();
+        metadata = IndexMetadata.builder(indexName).settings(indexSettings(IndexVersion.current(), 1, 1).put(key, false)).build();
+        assertFalse(new IndexSettings(metadata, clusterService.getSettings()).isCombineDynamicMappingUpdates());
+        GetSettingsResponse response = getWithDefaults(key);
+        assertEquals("false", response.getIndexToSettings().get(indexName).get(key));
+        assertNull(response.getIndexToDefaultSettings().get(indexName).get(key));
+    }
+
+    /** The same backported creation version has different columnar defaults on stateful and stateless nodes. */
+    public void testStatelessSequenceNumberDefaultWithFiltering() throws Exception {
+        initServices(statelessSettings(false));
+        Settings.Builder settings = indexSettings(IndexVersions.UPGRADE_TO_LUCENE_10_5_1, 1, 1).put(
+            IndexSettings.MODE.getKey(),
+            IndexMode.COLUMNAR.getName()
+        );
+        metadata = IndexMetadata.builder(indexName).settings(settings).build();
+        assertTrue(IndexSettings.sequenceNumbersDisabled(metadata.getSettings(), Settings.EMPTY));
+        assertFalse(IndexSettings.sequenceNumbersDisabled(metadata.getSettings(), clusterService.getSettings()));
+        String key = IndexSettings.DISABLE_SEQUENCE_NUMBERS.getKey();
+        GetSettingsResponse response = getWithDefaults(key);
+        assertEquals("false", response.getIndexToDefaultSettings().get(indexName).get(key));
+        assertEquals(1, response.getIndexToDefaultSettings().get(indexName).size());
+        assertTrue(response.getIndexToSettings().get(indexName).isEmpty());
+    }
+
+    public void testIncludeDefaultsWithFiltering() throws Exception {
+        initServices(Settings.EMPTY);
         GetSettingsRequest defaultsRequest = new GetSettingsRequest(TEST_REQUEST_TIMEOUT).indices(indexName)
             .includeDefaults(true)
             .names("index.refresh_interval");

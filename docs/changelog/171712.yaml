@@ -1,0 +1,5 @@
+area: Indices APIs
+issues: [167663]
+pr: 171712
+summary: Return node-derived defaults for index settings when `include_defaults` is enabled
+type: bug

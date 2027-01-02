@@ -25,6 +25,7 @@ import org.apache.http.HttpResponse;
 import org.apache.http.ProtocolVersion;
 import org.apache.http.RequestLine;
 import org.apache.http.StatusLine;
+import org.apache.http.entity.ByteArrayEntity;
 import org.apache.http.entity.ContentType;
 import org.apache.http.entity.InputStreamEntity;
 import org.apache.http.entity.StringEntity;
@@ -38,6 +39,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.endsWith;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
@@ -90,5 +93,20 @@ public class ResponseExceptionTests extends RestClientTestCase {
             message += "\n" + responseBody;
         }
         assertEquals(message, responseException.getMessage());
+    }
+
+    public void testMessageDecodesBodyWithoutCharsetAsUtf8() throws IOException {
+        ProtocolVersion protocolVersion = new ProtocolVersion("http", 1, 1);
+        StatusLine statusLine = new BasicStatusLine(protocolVersion, 500, "Internal Server Error");
+        HttpResponse httpResponse = new BasicHttpResponse(statusLine);
+
+        String responseBody = "{\"error\":\"caf\u00e9\"}";
+        ContentType contentType = ContentType.parse("application/vnd.elasticsearch+json;compatible-with=9");
+        httpResponse.setEntity(new ByteArrayEntity(responseBody.getBytes(StandardCharsets.UTF_8), contentType));
+
+        RequestLine requestLine = new BasicRequestLine("GET", "/", protocolVersion);
+        Response response = new Response(requestLine, new HttpHost("localhost", 9200), httpResponse);
+
+        assertThat(new ResponseException(response).getMessage(), endsWith("\n" + responseBody));
     }
 }

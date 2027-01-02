@@ -24,6 +24,7 @@ import org.apache.http.entity.BufferedHttpEntity;
 import org.apache.http.util.EntityUtils;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
 /**
@@ -59,7 +60,7 @@ public final class ResponseException extends IOException {
                 entity = new BufferedHttpEntity(entity);
                 response.getHttpResponse().setEntity(entity);
             }
-            message += "\n" + EntityUtils.toString(entity);
+            message += "\n" + EntityUtils.toString(entity, StandardCharsets.UTF_8);
         }
         return message;
     }

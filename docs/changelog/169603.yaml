@@ -1,0 +1,5 @@
+area: Cluster Coordination
+issues: []
+pr: 169603
+summary: Don't mark replicas stale when primary closes
+type: bug

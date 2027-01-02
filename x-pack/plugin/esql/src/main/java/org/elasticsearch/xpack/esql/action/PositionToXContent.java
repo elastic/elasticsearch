@@ -99,7 +99,7 @@ public abstract class PositionToXContent {
     }
 
     /**
-     * Writes one value of a column of the {@link DataType#NESTED} type, see {@link ResponseValueUtils#nestedToJson}.
+     * Writes one value of a column of the {@link DataType#NESTED} type, see {@link ResponseValueUtils#appendNestedAsJson}.
      */
     static void nestedToXContent(XContentBuilder builder, BlockFactory blockFactory, BytesRef value, CollectionSchema schema, ZoneId zoneId)
         throws IOException {

@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.analysis.rules.CollectionColumnBoundary;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.type.CompactMultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
@@ -314,6 +315,40 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         assertThat(carriedChildTypes(plan, "o"), equalTo(Map.of("qty", DataType.KEYWORD, "start", DataType.LONG)));
     }
 
+    /** {@code load_all} adds a column to the output of a merge, which leaves the value of its other columns as it is. */
+    public void testTheCollectionOfAMergeHoldsItsValueWithLoadAll() {
+        for (String query : List.of(
+            "FROM ne | WHERE NESTED_ANY(items.qty > 1) | FORK (WHERE id == \"1\") (WHERE id == \"2\")",
+            "FROM (FROM ne | WHERE NESTED_ANY(items.qty > 1)), (FROM ne)"
+        )) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement("SET unmapped_fields=\"load_all\"; " + query);
+            assertThat(query, names(plan), hasItem("items"));
+            assertThat(query, columnsOfNulls(plan), is(empty()));
+            assertThat(query, carriedChildTypes(plan, "items"), hasEntry("qty", DataType.LONG));
+        }
+    }
+
+    /** The branches of a {@code FORK} agree on a child where the subqueries below give it one type, whatever their branches map. */
+    public void testAForkOfSubqueriesComparesTheMergedTypesOfAChild() {
+        LogicalPlan plan = nestedAnalyzerWithValues().statement(
+            "FROM (FROM ne_fork_dates | EVAL a = items, b = events | KEEP id, a, b), "
+                + "(FROM ne_fork_dates | EVAL a = events, b = events | KEEP id, a, b) "
+                + "| FORK (EVAL o = a | KEEP id, o) (EVAL o = b | KEEP id, o) | KEEP id, o"
+        );
+        assertThat(columnsOfNulls(plan), is(empty()));
+        assertThat(carriedChildTypes(plan, "o"), equalTo(Map.of("ts", DataType.DATE_NANOS)));
+    }
+
+    /** The first subquery gives both columns a {@code date}, but the merged type of {@code a} is {@code date_nanos}. */
+    public void testAForkOfSubqueriesRejectsAChildWhoseMergedTypesDiffer() {
+        nestedAnalyzerWithValues().error(
+            "FROM (FROM ne_fork_dates | EVAL a = items, b = items | KEEP id, a, b), "
+                + "(FROM ne_fork_dates | EVAL a = events, b = items | KEEP id, a, b) "
+                + "| FORK (EVAL o = a | KEEP id, o) (EVAL o = b | KEEP id, o) | KEEP id, o",
+            containsString("Column [o.ts] has conflicting data types in FORK branches")
+        );
+    }
+
     public void testTheCollectionOfAMergeWithABranchThatHoldsNoValueIsAColumnOfNulls() {
         String query = "FROM (FROM ne | KEEP id, items), (FROM ne_orders | LOOKUP JOIN ne_lookup ON id | KEEP id, items) | KEEP id, items";
         assertThat(columnsOfNulls(nestedAnalyzerWithValues().statement(query)), equalTo(List.of("items")));
@@ -423,23 +458,44 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         );
     }
 
-    /** {@code INTO} gets the collection column as a column of nulls, which it does not write, as it does an unsupported one. */
-    public void testIntoGetsTheCollectionColumnAsAColumnOfNulls() {
+    /** {@code INTO} writes no collection column, whether it holds the nested objects of its row or, on an older cluster, nulls. */
+    public void testIntoGetsNoCollectionColumn() {
         assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
-        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | NESTED_EXPAND items | INTO dst");
-        List<Attribute> written = new ArrayList<>();
-        plan.forEachDown(Into.class, into -> written.addAll(into.child().output()));
-        assertThat(written.stream().map(Attribute::name).toList(), hasItem("items.sku"));
-        assertThat(written.stream().filter(Attribute::isAlwaysNull).map(Attribute::name).toList(), hasItem("items"));
+        for (TestAnalyzer analyzer : List.of(nestedAnalyzerWithValues(), nestedAnalyzerWithoutValues())) {
+            List<Attribute> written = new ArrayList<>();
+            analyzer.statement("FROM ne | NESTED_EXPAND items | EVAL o = items | INTO dst")
+                .forEachDown(Into.class, into -> written.addAll(into.child().output()));
+            assertThat(written.stream().map(Attribute::name).toList(), hasItems("id", "items.sku"));
+            assertThat(written.stream().filter(CollectionColumnBoundary::isCollectionColumn).toList(), is(empty()));
+        }
     }
 
-    /** {@code INTO} writes no collection column, also not one that holds the nested objects of its row elsewhere. */
-    public void testIntoGetsEveryCollectionColumnAsAColumnOfNulls() {
+    /** Only the write leaves a collection out: a {@code DEDUP} before it compares the nested objects, as it does without the write. */
+    public void testDedupBeforeIntoComparesACollectionThatHoldsItsValue() {
         assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
-        LogicalPlan plan = nestedAnalyzerWithValues().statement("FROM ne | EVAL o = items | INTO dst");
-        List<Attribute> written = new ArrayList<>();
-        plan.forEachDown(Into.class, into -> written.addAll(into.child().output()));
-        assertThat(written.stream().filter(Attribute::isAlwaysNull).map(Attribute::name).toList(), hasItems("items", "events", "o"));
+        LogicalPlan plan = nestedAnalyzerWithValues().statement("FROM ne | KEEP id, items | DEDUP | INTO dst");
+        List<String> keys = new ArrayList<>();
+        plan.forEachDown(Dedup.class, dedup -> dedup.keys().forEach(key -> keys.add(key.name())));
+        assertThat(keys, equalTo(List.of("id", "items")));
+        plan.forEachDown(Into.class, into -> assertThat(valueColumns(into.child()), is(empty())));
+    }
+
+    /** A column holds its value, or none, at every node that has it: a copy is not read at one node and nulls at the next. */
+    public void testACopyBelowIntoHoldsTheSameAtEveryNode() {
+        assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
+        for (String query : List.of(
+            "FROM ne | EVAL o = items | KEEP id, o | INTO dst",
+            "FROM ne | NESTED_EXPAND items | EVAL o = items | KEEP id, o | INTO dst",
+            "FROM ne | RENAME items AS o | KEEP id, o | INTO dst"
+        )) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+            Map<NameId, Boolean> alwaysNull = new HashMap<>();
+            plan.forEachDown(p -> p.output().forEach(column -> {
+                Boolean other = alwaysNull.putIfAbsent(column.id(), column.isAlwaysNull());
+                assertThat(query + " at " + p.nodeName() + ": " + column, other == null || other == column.isAlwaysNull(), is(true));
+            }));
+            plan.forEachDown(Into.class, into -> assertThat(query, valueColumns(into.child()), is(empty())));
+        }
     }
 
     public void testNoNodeAboveTheIndexHoldsThePrivateSchemaOfACollectionColumnWithoutANestedCommand() {
@@ -1205,6 +1261,15 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     /** The names of the output columns of {@code plan} that are collection columns of nulls. */
     private static List<String> columnsOfNulls(LogicalPlan plan) {
         return plan.output().stream().filter(a -> a.dataType() == DataType.NESTED && a.isAlwaysNull()).map(Attribute::name).toList();
+    }
+
+    /** The names of the output columns of {@code plan} that hold the nested objects of their row. */
+    private static List<String> valueColumns(LogicalPlan plan) {
+        return plan.output()
+            .stream()
+            .filter(a -> a.dataType() == DataType.NESTED && a.isAlwaysNull() == false)
+            .map(Attribute::name)
+            .toList();
     }
 
     /** The type of each child the output column {@code name} carries, by its path. */

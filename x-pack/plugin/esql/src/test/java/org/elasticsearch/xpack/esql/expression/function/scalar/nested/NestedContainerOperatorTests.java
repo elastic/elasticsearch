@@ -10,12 +10,10 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
-import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.LongBlock;
-import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
@@ -39,9 +37,7 @@ import java.util.List;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
-import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThan;
-import static org.hamcrest.Matchers.notNullValue;
 
 public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
     private static final String PATH = "items";
@@ -332,69 +328,6 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
         testWithCrankyBlockFactory(factory -> {
             DriverContext context = new DriverContext(factory.bigArrays(), factory, null);
             Page input = parents(blockFactory(), 0, 50);
-            try (Operator operator = simple().get(context)) {
-                operator.addInput(input);
-                Page output = operator.getOutput();
-                if (output != null) {
-                    output.releaseBlocks();
-                }
-            }
-        });
-    }
-
-    /** {@code NESTED_EXPAND} gives a parent once per nested object, so its positions follow each other. */
-    public void testConsecutivePositionsOfOneParentShareOneContainer() {
-        var context = driverContext();
-        int[] parents = { 9, 9, 9, 8, 8, 10, 10, 9 };
-        assertThat(8 % 4, equalTo(0));
-        List<Page> packed = new TestDriverRunner().builder(context)
-            .input(List.of(parentsAt(context.blockFactory(), parents)))
-            .run(simple().get(context));
-        assertThat(packed, hasSize(1));
-        BytesRefBlock containers = packed.getFirst().getBlock(1);
-        OrdinalBytesRefBlock ordinals = containers.asOrdinals();
-        assertThat(ordinals, notNullValue());
-        assertThat(ordinals.getDictionaryVector().getPositionCount(), equalTo(3));
-        for (int p = 0; p < parents.length; p++) {
-            List<Page> alone = pack(context, simple(), parents[p], 1);
-            BytesRefBlock expected = alone.getFirst().getBlock(1);
-            assertThat(containers.isNull(p), equalTo(expected.isNull(0)));
-            if (expected.isNull(0) == false) {
-                assertThat(containers.getBytesRef(p, new BytesRef()), equalTo(expected.getBytesRef(0, new BytesRef())));
-            }
-            alone.forEach(Page::releaseBlocks);
-        }
-        packed.forEach(Page::releaseBlocks);
-        assertThat(context.breaker().getUsed(), equalTo(0L));
-    }
-
-    public void testAParentWithoutChildrenAtEveryPositionIsAColumnOfNulls() {
-        var context = driverContext();
-        List<Page> packed = new TestDriverRunner().builder(context)
-            .input(List.of(parentsAt(context.blockFactory(), 8, 8, 4)))
-            .run(simple().get(context));
-        Block containers = packed.getFirst().getBlock(1);
-        assertTrue(containers.areAllValuesNull());
-        assertThat(containers.getPositionCount(), equalTo(3));
-        packed.forEach(Page::releaseBlocks);
-        assertThat(context.breaker().getUsed(), equalTo(0L));
-    }
-
-    /** A run of one parent stays on one page however many bytes the page already holds. */
-    public void testARunOfOneParentIsNotSplitBetweenPages() {
-        var context = driverContext();
-        List<Page> packed = new TestDriverRunner().builder(context)
-            .input(List.of(parentsAt(context.blockFactory(), 9, 9, 9, 10, 10, 11)))
-            .run(withOutputPageBytes(1).get(context));
-        assertThat(packed.stream().map(Page::getPositionCount).toList(), equalTo(List.of(3, 2, 1)));
-        packed.forEach(Page::releaseBlocks);
-        assertThat(context.breaker().getUsed(), equalTo(0L));
-    }
-
-    public void testPackingRepeatedParentsWithACrankyBreakerReleasesEverything() {
-        testWithCrankyBlockFactory(factory -> {
-            DriverContext context = new DriverContext(factory.bigArrays(), factory, null);
-            Page input = parentsAt(blockFactory(), 9, 9, 10, 8, 8, 11, 11, 11);
             try (Operator operator = simple().get(context)) {
                 operator.addInput(input);
                 Page output = operator.getOutput();

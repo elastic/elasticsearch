@@ -8,16 +8,15 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
-import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.ExponentialHistogramBlockBuilder;
-import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
-import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.TDigestBlockBuilder;
 import org.elasticsearch.compute.operator.DriverContext;
@@ -33,6 +32,7 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
 import org.elasticsearch.xpack.esql.action.PositionToXContent;
+import org.elasticsearch.xpack.esql.action.ResponseValueUtils;
 import org.elasticsearch.xpack.esql.common.collection.CollectionContainer;
 import org.elasticsearch.xpack.esql.common.collection.CollectionContainerCodec;
 import org.elasticsearch.xpack.esql.common.collection.CollectionSchema;
@@ -50,7 +50,6 @@ import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
-import static org.hamcrest.Matchers.notNullValue;
 
 public class NestedValueJsonOperatorTests extends OperatorTestCase {
     private static final CollectionSchema SCHEMA = CollectionSchema.of(Child.of("qty", DataType.LONG), Child.of("sku", DataType.KEYWORD));
@@ -171,43 +170,30 @@ public class NestedValueJsonOperatorTests extends OperatorTestCase {
         }
     }
 
-    public void testRowsThatShareAContainerShareItsJson() {
-        DriverContext context = driverContext();
-        BlockFactory blockFactory = context.blockFactory();
-        Page input;
-        try (BytesRefVector.Builder dictionary = blockFactory.newBytesRefVectorBuilder(2)) {
-            try (BytesRefBlock.Builder values = blockFactory.newBytesRefBlockBuilder(2)) {
-                appendObject(blockFactory, values, 1);
-                appendObject(blockFactory, values, 2);
-                try (BytesRefBlock built = values.build()) {
-                    BytesRef scratch = new BytesRef();
-                    dictionary.appendBytesRef(built.getBytesRef(0, scratch));
-                    dictionary.appendBytesRef(built.getBytesRef(1, scratch));
-                }
+    /**
+     * The json of a value is charged while it is built. The output has its own breaker here, since it grows by as much as the json does
+     * and would trip the limit even when the json is not charged.
+     */
+    public void testTheJsonOfAValueIsChargedToTheBreakerWhileItIsBuilt() {
+        int length = Math.toIntExact(ByteSizeValue.ofMb(4).getBytes());
+        CollectionSchema schema = CollectionSchema.of(Child.of("sku", DataType.KEYWORD));
+        BlockFactory unlimited = blockFactory();
+        // Decoding the value fits in this limit, the decoded value and its json do not
+        BlockFactory limited = blockFactory(ByteSizeValue.ofBytes(length * 3L));
+        try (
+            BytesRefBlock.Builder values = unlimited.newBytesRefBlockBuilder(1);
+            Page children = new Page(unlimited.newConstantBytesRefBlockWith(new BytesRef("a".repeat(length)), 1))
+        ) {
+            CollectionContainerCodec.append(values, new CollectionContainer(schema, children), unlimited);
+            try (BytesRefBlock value = values.build(); BytesRefBlock.Builder json = unlimited.newBytesRefBlockBuilder(1)) {
+                BytesRef bytes = value.getBytesRef(0, new BytesRef());
+                expectThrows(
+                    CircuitBreakingException.class,
+                    () -> ResponseValueUtils.appendNestedAsJson(json, limited, bytes, schema, ZoneOffset.UTC)
+                );
             }
-            IntBlock ordinals = blockFactory.newIntArrayVector(new int[] { 0, 0, 0, 1, 1 }, 5).asBlock();
-            input = new Page(new OrdinalBytesRefBlock(ordinals, dictionary.build()));
         }
-        List<Page> output = new TestDriverRunner().builder(context)
-            .input(input)
-            .run(new NestedValueJsonOperator.Factory(new int[] { 0 }, List.of(SCHEMA), ZoneOffset.UTC));
-        try {
-            assertThat(output, hasSize(1));
-            BytesRefBlock json = output.getFirst().getBlock(0);
-            OrdinalBytesRefBlock shared = json.asOrdinals();
-            assertThat(shared, notNullValue());
-            assertThat(shared.getDictionaryVector().getPositionCount(), equalTo(2));
-            BytesRef scratch = new BytesRef();
-            List<String> rows = new ArrayList<>();
-            for (int p = 0; p < json.getPositionCount(); p++) {
-                rows.add(json.getBytesRef(p, scratch).utf8ToString());
-            }
-            String first = "[{\"qty\":1,\"sku\":\"s1\"}]";
-            String second = "[{\"qty\":2,\"sku\":\"s2\"}]";
-            assertThat(rows, equalTo(List.of(first, first, first, second, second)));
-        } finally {
-            output.forEach(Page::releaseBlocks);
-        }
+        assertThat(limited.breaker().getUsed(), equalTo(0L));
     }
 
     public void testAColumnOfNullsStaysNull() {

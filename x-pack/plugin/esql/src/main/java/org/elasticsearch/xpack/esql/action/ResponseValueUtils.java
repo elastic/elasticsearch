@@ -9,9 +9,9 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesArray;
-import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.compress.NotXContentException;
+import org.elasticsearch.common.io.stream.ReleasableBytesStreamOutput;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlock;
 import org.elasticsearch.compute.data.Block;
@@ -28,6 +28,7 @@ import org.elasticsearch.compute.data.LongRangeBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.TDigestBlock;
 import org.elasticsearch.compute.data.TDigestHolder;
+import org.elasticsearch.core.Streams;
 import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
@@ -233,14 +234,22 @@ public final class ResponseValueUtils {
     }
 
     /**
-     * One value of a column of the {@link DataType#NESTED} type, written by {@link CollectionContainerCodec} with {@code schema}, as
-     * the json array of its nested objects. Each child that has a value is written as a column of its type writes it. The objects
-     * are decoded with {@code blockFactory}, so its circuit breaker accounts for them while they are written.
+     * Appends to {@code target} one value of a column of the {@link DataType#NESTED} type, written by {@link CollectionContainerCodec}
+     * with {@code schema}, as the json array of its nested objects. Each child that has a value is written as a column of its type
+     * writes it. The circuit breaker of {@code blockFactory} accounts for the decoded objects and for the json while it is built.
      */
-    public static BytesRef nestedToJson(BlockFactory blockFactory, BytesRef value, CollectionSchema schema, ZoneId zoneId) {
-        try (XContentBuilder builder = JsonXContent.contentBuilder()) {
-            PositionToXContent.nestedToXContent(builder, blockFactory, value, schema, zoneId);
-            return BytesReference.bytes(builder).toBytesRef();
+    public static void appendNestedAsJson(
+        BytesRefBlock.Builder target,
+        BlockFactory blockFactory,
+        BytesRef value,
+        CollectionSchema schema,
+        ZoneId zoneId
+    ) {
+        try (ReleasableBytesStreamOutput out = new ReleasableBytesStreamOutput(1024, blockFactory.bigArrays())) {
+            try (XContentBuilder builder = new XContentBuilder(JsonXContent.jsonXContent, Streams.noCloseStream(out))) {
+                PositionToXContent.nestedToXContent(builder, blockFactory, value, schema, zoneId);
+            }
+            target.appendBytesReference(out.bytes());
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }

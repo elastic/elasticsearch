@@ -1187,7 +1187,8 @@ public class LocalExecutionPlanner {
 
     /**
      * Reads the value of the parent of nested objects: for each row, its nested objects with the fields the column carries, packed by
-     * {@link NestedContainerPackOperator}. A parent read back without its fields, as one an older node planned, reads as nulls.
+     * {@link NestedContainerPackOperator}. Where a query can read none of their fields, they are objects without fields. A parent read
+     * back without its fields, as one an older node planned, reads as nulls.
      */
     private PhysicalOperation planNestedValue(
         FieldAttribute parent,
@@ -1201,7 +1202,7 @@ public class LocalExecutionPlanner {
         List<UnionTypeEsField> unionTypes = names.stream()
             .map(name -> field.childFields().get(name) instanceof UnionTypeEsField union ? union : null)
             .toList();
-        NestedChildren.Factory children = names.isEmpty()
+        NestedChildren.Factory children = field == null
             ? null
             : NestedChildren.factory(
                 context.shardContexts,

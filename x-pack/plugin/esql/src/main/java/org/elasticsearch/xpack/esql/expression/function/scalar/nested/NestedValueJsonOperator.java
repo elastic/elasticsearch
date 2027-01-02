@@ -11,8 +11,6 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
-import org.elasticsearch.compute.data.BytesRefVector;
-import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.AbstractPageMappingOperator;
 import org.elasticsearch.compute.operator.DriverContext;
@@ -31,8 +29,6 @@ import java.util.List;
  * Replaces the values of columns of the {@link DataType#NESTED} type, each written by {@link CollectionContainerCodec} with the schema
  * the plan gives the column, by the json arrays of their nested objects, as a column of the flattened type holds json. The coordinator
  * runs it before the result is built, so the result holds json, which the formatters write as it is, and the schema stays in the plan.
- * <p>
- * Rows that share one container, as {@link NestedContainerPackOperator} packs the rows of one parent, share its json too.
  */
 public final class NestedValueJsonOperator extends AbstractPageMappingOperator {
     /**
@@ -99,23 +95,7 @@ public final class NestedValueJsonOperator extends AbstractPageMappingOperator {
             block.incRef();
             return block;
         }
-        BytesRefBlock values = (BytesRefBlock) block;
-        OrdinalBytesRefBlock ordinals = values.asOrdinals();
-        return ordinals == null ? convertEach(values, schema) : convertDictionary(ordinals, schema);
-    }
-
-    private BytesRefBlock convertDictionary(OrdinalBytesRefBlock block, CollectionSchema schema) {
-        BytesRefVector dictionary = block.getDictionaryVector();
-        BytesRefVector json;
-        try (BytesRefVector.Builder builder = blockFactory.newBytesRefVectorBuilder(dictionary.getPositionCount())) {
-            BytesRef scratch = new BytesRef();
-            for (int p = 0; p < dictionary.getPositionCount(); p++) {
-                builder.appendBytesRef(toJson(dictionary.getBytesRef(p, scratch), schema));
-            }
-            json = builder.build();
-        }
-        block.getOrdinalsBlock().incRef();
-        return new OrdinalBytesRefBlock(block.getOrdinalsBlock(), json);
+        return convertEach((BytesRefBlock) block, schema);
     }
 
     private BytesRefBlock convertEach(BytesRefBlock block, CollectionSchema schema) {
@@ -132,7 +112,7 @@ public final class NestedValueJsonOperator extends AbstractPageMappingOperator {
                     builder.beginPositionEntry();
                 }
                 for (int v = first; v < first + count; v++) {
-                    builder.appendBytesRef(toJson(block.getBytesRef(v, scratch), schema));
+                    ResponseValueUtils.appendNestedAsJson(builder, blockFactory, block.getBytesRef(v, scratch), schema, factory.zoneId);
                 }
                 if (count > 1) {
                     builder.endPositionEntry();
@@ -140,10 +120,6 @@ public final class NestedValueJsonOperator extends AbstractPageMappingOperator {
             }
             return builder.build();
         }
-    }
-
-    private BytesRef toJson(BytesRef value, CollectionSchema schema) {
-        return ResponseValueUtils.nestedToJson(blockFactory, value, schema, factory.zoneId);
     }
 
     @Override

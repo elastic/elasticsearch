@@ -259,8 +259,14 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
             fieldType.getMetadata().get(BlockArrowFormatter.ESQL_TYPE_METADATA)
         );
         var listType = new FieldType(true, MinorType.LIST.getType(), null, listMetadata);
-        // List elements are non-nullable: neither ES|QL multivalues nor vector coordinates contain nulls.
-        var valueType = new FieldType(false, fieldType.getType(), fieldType.getDictionary(), fieldType.getMetadata());
+        // Multivalue list elements are nullable so ES|QL can support nulls inside multivalues without changing the schema;
+        // always-list types like dense_vector have non-nullable elements.
+        var valueType = new FieldType(
+            formatter.alwaysList() == false,
+            fieldType.getType(),
+            fieldType.getDictionary(),
+            fieldType.getMetadata()
+        );
         // The nested vector is named "$data$", following what the Arrow/Java library does.
         return new Field(name, listType, List.of(new Field("$data$", valueType, field.getChildren())));
     }

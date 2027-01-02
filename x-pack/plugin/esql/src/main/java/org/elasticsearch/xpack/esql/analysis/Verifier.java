@@ -122,6 +122,7 @@ import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.function.BiConsumer;
@@ -642,14 +643,15 @@ public class Verifier {
     /**
      * Build a list of checkers based on the components in the plan.
      */
-    private static List<BiConsumer<LogicalPlan, Failures>> planCheckers(
+    static List<BiConsumer<LogicalPlan, Failures>> planCheckers(
         LogicalPlan plan,
         AnalysisRegistry analysisRegistry,
         Consumer<String> warnings,
         QueryPragmas pragmas,
         EsqlFlags flags
     ) {
-        List<BiConsumer<LogicalPlan, Failures>> planCheckers = new ArrayList<>();
+        // A set, as every aggregate function returns the same checker. It should run once per plan node, not once per function.
+        Set<BiConsumer<LogicalPlan, Failures>> planCheckers = new LinkedHashSet<>();
         Consumer<? super Node<?>> collectPlanCheckers = p -> {
             if (p instanceof PostAnalysisPlanVerificationAware pva) {
                 planCheckers.add(pva.postAnalysisPlanVerification(analysisRegistry, pragmas, flags));
@@ -667,7 +669,7 @@ public class Verifier {
                 });
             }
         });
-        return planCheckers;
+        return new ArrayList<>(planCheckers);
     }
 
     /**

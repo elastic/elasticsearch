@@ -350,17 +350,26 @@ public final class ExponentialHistogramArrayBlock extends AbstractDelegatingComp
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
+        writeTo(out, false);
+    }
+
+    @Override
+    public void writeValuesTo(StreamOutput out) throws IOException {
+        writeTo(out, true);
+    }
+
+    private void writeTo(StreamOutput out, boolean values) throws IOException {
         if (out.getTransportVersion().supports(MULTIVALUE_SUPPORT)) {
             writeMultiValueMetadata(out);
         } else if (doesHaveMultivaluedFields()) {
             throw new IllegalStateException("Cannot serialize multi-valued exponential histogram block on old transport version");
         }
-        Block.writeTypedBlock(minima, out);
-        Block.writeTypedBlock(maxima, out);
-        Block.writeTypedBlock(sums, out);
-        Block.writeTypedBlock(valueCounts, out);
-        Block.writeTypedBlock(zeroThresholds, out);
-        Block.writeTypedBlock(encodedHistograms, out);
+        Block.writeTypedBlock(minima, out, values);
+        Block.writeTypedBlock(maxima, out, values);
+        Block.writeTypedBlock(sums, out, values);
+        Block.writeTypedBlock(valueCounts, out, values);
+        Block.writeTypedBlock(zeroThresholds, out, values);
+        Block.writeTypedBlock(encodedHistograms, out, values);
     }
 
     public static ExponentialHistogramArrayBlock readFrom(BlockStreamInput input) throws IOException {

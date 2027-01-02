@@ -145,8 +145,9 @@ public final class Page implements Writeable, Releasable {
     }
 
     /**
-     * Writes this page as {@link #writeTo} does, with each block written by {@link Block#writeValuesTo}, so pages with the same
-     * values write the same bytes. It is read back by {@link #Page(StreamInput)}.
+     * Writes this page as {@link #writeTo} does, with each block written by {@link Block#writeTypedBlock(Block, StreamOutput, boolean)}
+     * as its values, so pages with the same values and the same {@link BatchMetadata} write the same bytes. It is read back by
+     * {@link #Page(StreamInput)}.
      */
     public void writeValuesTo(StreamOutput out) throws IOException {
         writeTo(out, true);
@@ -156,11 +157,7 @@ public final class Page implements Writeable, Releasable {
         out.writeVInt(positionCount);
         out.writeVInt(getBlockCount());
         for (Block block : blocks) {
-            if (values) {
-                Block.writeTypedBlockValues(block, out);
-            } else {
-                Block.writeTypedBlock(block, out);
-            }
+            Block.writeTypedBlock(block, out, values);
         }
         if (out.getTransportVersion().supports(BATCH_METADATA_VERSION)) {
             out.writeOptionalWriteable(batchMetadata);

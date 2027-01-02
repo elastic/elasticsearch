@@ -535,7 +535,8 @@ public interface Block extends Accountable, BlockLoader.Block, Writeable, RefCou
     /**
      * Writes the data of the block as {@link #writeTo} does, but so that blocks with the same values write the same bytes, however
      * they are stored: a vector, an array, a big array or a constant, which {@link #writeTo} tells apart. It is read back the same
-     * way. A block whose type has no such encoding writes as {@link #writeTo} does.
+     * way. The blocks that a compound block is made of are written the same way. A block whose type has no such encoding, such as
+     * a {@link DocBlock} or a {@link CompositeBlock}, writes as {@link #writeTo} does.
      */
     default void writeValuesTo(StreamOutput out) throws IOException {
         writeTo(out);
@@ -550,20 +551,22 @@ public interface Block extends Accountable, BlockLoader.Block, Writeable, RefCou
     }
 
     /**
-     * Writes the type of the block followed by its data as {@link #writeValuesTo} writes it.
-     * This should be paired with {@link #readTypedBlock(BlockStreamInput)}
+     * Writes the type of the block followed by its data, as {@link #writeValuesTo} writes it if {@code values}, so that blocks with
+     * the same values write the same bytes: one whose every position is null writes as a {@link ConstantNullBlock}, whatever its
+     * type. This should be paired with {@link #readTypedBlock(BlockStreamInput)}
      */
-    static void writeTypedBlockValues(Block block, StreamOutput out) throws IOException {
-        writeTypedBlock(block, out, true);
-    }
-
-    private static void writeTypedBlock(Block block, StreamOutput out, boolean values) throws IOException {
+    static void writeTypedBlock(Block block, StreamOutput out, boolean values) throws IOException {
         if (block instanceof DocBlock && out.getTransportVersion().supports(DocVector.ESQL_DOC_ORIGINS) == false) {
             // older nodes know the element type but can't read it
             throw new IllegalStateException("can't send documents to a node on [" + out.getTransportVersion() + "]");
         }
         if (false == supportsAggregateMetricDoubleBlock(out.getTransportVersion()) && block instanceof AggregateMetricDoubleArrayBlock a) {
             block = a.asCompositeBlock();
+        }
+        if (values && block.areAllValuesNull()) {
+            ElementType.NULL.writeTo(out);
+            out.writeVInt(block.getPositionCount());
+            return;
         }
         block.elementType().writeTo(out);
         if (values) {

@@ -39,6 +39,12 @@ public final class $Type$VectorBlock extends AbstractVectorBlock implements $Typ
 
 $if(BytesRef)$
     @Override
+    public Block compact() {
+        BytesRefVector copy = BytesRefArrayVector.compactIfNeeded(vector);
+        return copy == null ? BytesRefBlock.super.compact() : copy.asBlock();
+    }
+
+    @Override
     public long estimateTotalValueBytes() {
         return vector.estimateTotalValueBytes();
     }

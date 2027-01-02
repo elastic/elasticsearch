@@ -71,6 +71,16 @@ public final class OrdinalBytesRefBlock extends AbstractBlockRefCounted implemen
     }
 
     @Override
+    public Block compact() {
+        BytesRefVector dictionary = BytesRefArrayVector.compactIfNeeded(bytes);
+        if (dictionary == null) {
+            return BytesRefBlock.super.compact();
+        }
+        ordinals.incRef();
+        return new OrdinalBytesRefBlock(ordinals, dictionary);
+    }
+
+    @Override
     public BytesRef getBytesRef(int valueIndex, BytesRef dest) {
         return bytes.getBytesRef(ordinals.getInt(valueIndex), dest);
     }

@@ -257,19 +257,37 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
      * Deep copy this array and return a new independent instance
      */
     public BytesRefArray deepCopy() {
-        final BytesRefArray copy = new BytesRefArray(size, bigArrays, lastOffset);
+        return copy(false);
+    }
+
+    private BytesRefArray copy(boolean compact) {
+        final BytesRefArray copy = new BytesRefArray(size, bigArrays, compact ? Math.max(1, lastOffset) : lastOffset);
         boolean success = false;
         try {
             long remaining = bytes.size();
             for (int p = 0; remaining > 0; p++) {
                 final int length = (int) Math.min(remaining, bytes.pages[p].length);
-                copy.bytes.append(bytes.pages[p], 0, length);
+                if (compact && p > 0 && length < HALF_PAGE_SIZE) {
+                    copy.bytes.currentPage = copy.bytes.pages[p] = copyTail(bytes.pages[p], length);
+                    copy.bytes.pageCount++;
+                    copy.bytes.currentPagePos = length;
+                } else {
+                    copy.bytes.append(bytes.pages[p], 0, length);
+                }
                 remaining -= length;
             }
             if (intOffsets != null) {
                 copy.intOffsets = new IntOffsets(bigArrays, intOffsets.size);
-                for (long i = 0; i < intOffsets.size; i++) {
+                int tail = compact && intOffsets.pageCount > 1 && intOffsets.posInPage < HALF_PAGE_SIZE ? intOffsets.posInPage : 0;
+                for (long i = 0; i < intOffsets.size - tail / Integer.BYTES; i++) {
                     copy.intOffsets.append(intOffsets.get(i));
+                }
+                if (tail > 0) {
+                    int last = intOffsets.pageCount - 1;
+                    copy.intOffsets.currentPage = copy.intOffsets.pages[last] = copyTail(intOffsets.currentPage, tail);
+                    copy.intOffsets.pageCount++;
+                    copy.intOffsets.posInPage = tail;
+                    copy.intOffsets.size = intOffsets.size;
                 }
             }
             if (longOffsets != null) {
@@ -404,6 +422,26 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
         return lastOffset;
     }
 
+    /**
+     * Returns an owned reference to an array with the same values. Copies only when a value or offset
+     * page is less than half full and can be replaced by a smaller buffer. Otherwise retains this array.
+     */
+    public BytesRefArray compact() {
+        if (bytes.currentPage.length == PageCacheRecycler.BYTE_PAGE_SIZE && bytes.currentPagePos < HALF_PAGE_SIZE
+            || intOffsets != null
+                && intOffsets.currentPage.length == PageCacheRecycler.BYTE_PAGE_SIZE
+                && intOffsets.posInPage < HALF_PAGE_SIZE) {
+            return copy(true);
+        }
+        incRef();
+        return this;
+    }
+
+    private byte[] copyTail(byte[] source, int length) {
+        bigArrays.adjustBreaker(length, false);
+        return Arrays.copyOf(source, length);
+    }
+
     /** Returns the fixed byte length of all entries, or {@code -1} if entry lengths vary. */
     public int fixedLength() {
         return fixedLength;
@@ -481,14 +519,14 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
             }
         }
 
-        private void growFirstPage() {
-            byte[] oldPage = pages[0];
-            final int newSize = ArrayUtil.oversize((int) size + 1, Integer.BYTES) * Integer.BYTES;
-            if (newSize >= PageCacheRecycler.INT_PAGE_SIZE / 2) {
+        private void growCurrentPage() {
+            byte[] oldPage = currentPage;
+            final int newSize = ArrayUtil.oversize(posInPage / Integer.BYTES + 1, Integer.BYTES) * Integer.BYTES;
+            if (pageCount > 1 || newSize >= PageCacheRecycler.INT_PAGE_SIZE / 2) {
                 bigArrays.adjustBreaker(PAGE_SIZE, false);
                 Recycler.V<byte[]> newPage = recycler.bytePage(false);
-                caches[0] = newPage;
-                currentPage = pages[0] = newPage.v();
+                caches[pageCount - 1] = newPage;
+                currentPage = pages[pageCount - 1] = newPage.v();
             } else {
                 bigArrays.adjustBreaker(newSize, false);
                 currentPage = pages[0] = new byte[newSize];
@@ -517,7 +555,7 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
         void append(int value) {
             if (posInPage + Integer.BYTES > currentPage.length) {
                 if (currentPage.length < PAGE_SIZE) {
-                    growFirstPage();
+                    growCurrentPage();
                 } else {
                     currentPage = grabNextPage();
                     posInPage = 0;
@@ -543,11 +581,9 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
             int targetPageIndex = (int) (targetSize >> PAGE_SHIFT);
             int targetPagePos = (int) (targetSize & PAGE_MASK) * Integer.BYTES;
             for (int i = pageCount - 1; i > targetPageIndex; i--) {
-                if (caches[i] != null) {
-                    bigArrays.adjustBreaker(-PAGE_SIZE, true);
-                    caches[i].close();
-                    caches[i] = null;
-                }
+                bigArrays.adjustBreaker(-pages[i].length, true);
+                Releasables.close(caches[i]);
+                caches[i] = null;
                 pages[i] = null;
             }
             pageCount = targetPageIndex + 1;
@@ -566,7 +602,7 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
         public long ramBytesUsed() {
             long used = SHALLOW_SIZE + estimateUseByPagesArray(pages.length);
             if (pageCount > 0) {
-                used += pages[0].length;
+                used += currentPage.length;
                 used += (long) (pageCount - 1) * PAGE_SIZE;
             }
             return used;
@@ -750,14 +786,14 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
             }
         }
 
-        private void growFirstPage(long minSize) {
-            byte[] oldPage = pages[0];
+        private void growCurrentPage(long minSize) {
+            byte[] oldPage = currentPage;
             final int newSize = ArrayUtil.oversize((int) Math.min(minSize, PAGE_SIZE), Integer.BYTES) * Integer.BYTES;
-            if (newSize >= PageCacheRecycler.INT_PAGE_SIZE / 2) {
+            if (pageCount > 1 || newSize >= PageCacheRecycler.INT_PAGE_SIZE / 2) {
                 bigArrays.adjustBreaker(PAGE_SIZE, false);
                 Recycler.V<byte[]> newPage = recycler.bytePage(false);
-                caches[0] = newPage;
-                currentPage = pages[0] = newPage.v();
+                caches[pageCount - 1] = newPage;
+                currentPage = pages[pageCount - 1] = newPage.v();
             } else {
                 bigArrays.adjustBreaker(newSize, false);
                 currentPage = pages[0] = new byte[newSize];
@@ -778,7 +814,7 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
         // Prepare for a chunked append without allocating subsequent byte pages until they are needed.
         private void ensureCapacity(long minSize) {
             if (currentPage.length < PAGE_SIZE && minSize > currentPage.length) {
-                growFirstPage(minSize);
+                growCurrentPage(minSize);
             }
             int numPages = Math.toIntExact((minSize + PAGE_SIZE - 1) >> PAGE_SHIFT);
             if (numPages > pages.length) {
@@ -808,7 +844,7 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
                     currentPagePos = (int) bytesRead;
                     return;
                 }
-                growFirstPage(newLength);
+                growCurrentPage(newLength);
             }
             long remaining = length;
             while (remaining > 0) {
@@ -857,7 +893,7 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
 
         private void promoteThenAdd(byte[] src, int offset, int len) {
             final int newSize = currentPagePos + len;
-            growFirstPage(newSize);
+            growCurrentPage(newSize);
             if (newSize <= PAGE_SIZE) {
                 System.arraycopy(src, offset, currentPage, currentPagePos, len);
                 currentPagePos += len;
@@ -899,11 +935,9 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
             int targetPageIndex = (int) (targetByteOffset >> PAGE_SHIFT);
             int targetPagePos = (int) (targetByteOffset & PAGE_MASK);
             for (int i = pageCount - 1; i > targetPageIndex; i--) {
-                if (caches[i] != null) {
-                    bigArrays.adjustBreaker(-PAGE_SIZE, true);
-                    caches[i].close();
-                    caches[i] = null;
-                }
+                bigArrays.adjustBreaker(-pages[i].length, true);
+                Releasables.close(caches[i]);
+                caches[i] = null;
                 pages[i] = null;
             }
             pageCount = targetPageIndex + 1;
@@ -1000,7 +1034,7 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
             if (pages != null) {
                 used += estimateUseByPagesArray(pages.length);
                 if (pageCount > 0) {
-                    used += pages[0].length;
+                    used += currentPage.length;
                     used += (long) (pageCount - 1) * PAGE_SIZE;
                 }
             }

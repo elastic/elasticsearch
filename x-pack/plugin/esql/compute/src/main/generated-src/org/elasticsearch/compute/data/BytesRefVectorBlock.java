@@ -36,6 +36,12 @@ public final class BytesRefVectorBlock extends AbstractVectorBlock implements By
     }
 
     @Override
+    public Block compact() {
+        BytesRefVector copy = BytesRefArrayVector.compactIfNeeded(vector);
+        return copy == null ? BytesRefBlock.super.compact() : copy.asBlock();
+    }
+
+    @Override
     public long estimateTotalValueBytes() {
         return vector.estimateTotalValueBytes();
     }

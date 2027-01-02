@@ -97,6 +97,24 @@ public final class BytesRefArrayBlock extends AbstractArrayBlock implements Byte
     }
 
     @Override
+    public Block compact() {
+        BytesRefArray compactedValues = vector.compactValues();
+        if (compactedValues == null) {
+            return BytesRefBlock.super.compact();
+        }
+        boolean success = false;
+        try {
+            var result = blockFactory().newBytesRefArrayBlock(compactedValues, positionCount, firstValueIndexes, nullsMask, mvOrdering());
+            success = true;
+            return result;
+        } finally {
+            if (success == false) {
+                compactedValues.close();
+            }
+        }
+    }
+
+    @Override
     public long estimateTotalValueBytes() {
         return vector.estimateTotalValueBytes();
     }

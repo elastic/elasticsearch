@@ -7,7 +7,6 @@
 
 package org.elasticsearch.compute.data;
 
-import org.apache.lucene.util.Accountable;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -287,7 +286,31 @@ public final class Page implements Writeable, Releasable {
     }
 
     public long ramBytesUsedByBlocks() {
-        return Arrays.stream(blocks).mapToLong(Accountable::ramBytesUsed).sum();
+        long bytes = 0;
+        for (Block block : blocks) {
+            bytes += block.ramBytesUsed();
+        }
+        return bytes;
+    }
+
+    /**
+     * Returns a page that owns a compact reference to each block. The input page remains valid.
+     */
+    public Page compact() {
+        Block[] compacted = new Block[blocks.length];
+        boolean success = false;
+        try {
+            for (int i = 0; i < blocks.length; i++) {
+                compacted[i] = blocks[i].compact();
+            }
+            var page = new Page(false, positionCount, compacted, batchMetadata);
+            success = true;
+            return page;
+        } finally {
+            if (success == false) {
+                Releasables.closeExpectNoException(compacted);
+            }
+        }
     }
 
     /**

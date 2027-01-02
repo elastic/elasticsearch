@@ -30,6 +30,7 @@ import org.elasticsearch.action.admin.indices.refresh.TransportUnpromotableShard
 import org.elasticsearch.action.admin.indices.rollover.RolloverAction;
 import org.elasticsearch.action.admin.indices.segments.IndicesSegmentsAction;
 import org.elasticsearch.action.admin.indices.settings.put.TransportUpdateSettingsAction;
+import org.elasticsearch.action.admin.indices.shrink.TransportResizeAction;
 import org.elasticsearch.action.admin.indices.stats.IndicesStatsAction;
 import org.elasticsearch.action.admin.indices.template.put.PutComponentTemplateAction;
 import org.elasticsearch.action.bulk.TransportBulkAction;
@@ -252,6 +253,19 @@ public class InternalUsersTests extends ESTestCase {
         checkIndexAccess(role, randomFrom(sampleDeniedActions), randomAlphaOfLengthBetween(4, 8), false);
         checkIndexAccess(role, randomFrom(sampleDeniedActions), ".ds-" + randomAlphaOfLengthBetween(4, 8), false);
         checkIndexAccess(role, randomFrom(sampleDeniedActions), INTERNAL_SECURITY_MAIN_INDEX_7, false);
+    }
+
+    /**
+     * The data stream lifecycle clones an index with a resize, which creates the clone. A resize does not allow its target to hold more
+     * privileges than its source, so the user needs the privilege to create an index on the source of the resize as well as on the clone.
+     */
+    public void testDataStreamLifecycleUserCanCreateTheIndexOfAResize() {
+        final SimpleRole role = getLocalClusterRole(InternalUsers.DATA_STREAM_LIFECYCLE_USER);
+
+        checkIndexAccess(role, TransportResizeAction.TYPE.name(), randomAlphaOfLengthBetween(3, 12), true);
+        checkIndexAccess(role, TransportCreateIndexAction.TYPE.name(), ".ds-" + randomAlphaOfLengthBetween(3, 12), true);
+        checkIndexAccess(role, TransportCreateIndexAction.TYPE.name(), "dlm-clone-" + randomAlphaOfLengthBetween(3, 12), true);
+        checkIndexAccess(role, TransportCreateIndexAction.TYPE.name(), INTERNAL_SECURITY_MAIN_INDEX_7, false);
     }
 
     public void testDataStreamLifecycleUser() {

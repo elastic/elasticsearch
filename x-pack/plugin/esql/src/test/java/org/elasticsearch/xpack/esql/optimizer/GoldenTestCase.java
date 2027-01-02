@@ -13,8 +13,13 @@ import org.apache.lucene.tests.util.LuceneTestCase;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BlockUtils;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
+import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.Tuple;
@@ -67,9 +72,12 @@ import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
@@ -275,6 +283,7 @@ public abstract class GoldenTestCase extends ESTestCase {
         private QueryBuilder requestFilter;
         private Map<String, String> views = Map.of();
         private boolean singleConcreteIndex;
+        private List<List<Object>> hashJoinBuildSide;
         private EsqlFlags flags = EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.DISABLED);
         private QueryPragmas pragmas = QueryPragmas.EMPTY;
 
@@ -449,6 +458,16 @@ public abstract class GoldenTestCase extends ESTestCase {
 
         public TestBuilder singleConcreteIndex() {
             this.singleConcreteIndex = true;
+            return this;
+        }
+
+        /**
+         * The rows the build side of each {@link HashJoin} returns, each a list of values in the order of the build side's columns,
+         * in place of the empty result it gets otherwise. With rows, the join decides by them as it does in {@code EsqlSession},
+         * with the default threshold and no known {@code index.max_terms_count}.
+         */
+        public TestBuilder hashJoinBuildSide(List<List<Object>> rows) {
+            this.hashJoinBuildSide = rows;
             return this;
         }
 
@@ -657,6 +676,7 @@ public abstract class GoldenTestCase extends ESTestCase {
                 requestFilter,
                 views,
                 singleConcreteIndex,
+                hashJoinBuildSide,
                 flags,
                 pragmas
             );
@@ -808,6 +828,7 @@ public abstract class GoldenTestCase extends ESTestCase {
         QueryBuilder requestFilter,
         Map<String, String> views,
         boolean singleConcreteIndex,
+        List<List<Object>> hashJoinBuildSide,
         EsqlFlags flags,
         QueryPragmas pragmas
     ) {
@@ -917,7 +938,7 @@ public abstract class GoldenTestCase extends ESTestCase {
                 // optimization. Since subplan execution is not done in the golden tests,
                 // manually replace the placeholders instead by a fixed value.
                 logicallyOptimized = SampleProbability.substitute(logicallyOptimized, SAMPLE_PROBABILITY);
-                logicallyOptimized = substituteHashJoinBuildSides(logicallyOptimized);
+                logicallyOptimized = substituteHashJoinBuildSides(logicallyOptimized, hashJoinBuildSide);
                 var physicalPlanOptimizer = new PhysicalPlanOptimizer(new PhysicalOptimizerContext(configuration, transportVersion));
                 PhysicalPlan physicalPlan = physicalPlanOptimizer.optimize(
                     new Mapper().map(new Versioned<>(logicallyOptimized, transportVersion))
@@ -1135,17 +1156,29 @@ public abstract class GoldenTestCase extends ESTestCase {
     }
 
     /**
-     * Replaces the build side of each {@link HashJoin} with an empty result, as {@code EsqlSession} replaces it with the result of
-     * running it as a sub-plan, which golden tests don't do. The physical planner only maps a {@link HashJoin} whose build side is
-     * a result.
+     * Replaces the build side of each {@link HashJoin} with a result, as {@code EsqlSession} replaces it with the result of running
+     * it as a sub-plan, which golden tests don't do: an empty one, or one of {@code rows} (see {@link TestBuilder#hashJoinBuildSide}).
+     * The physical planner only maps a {@link HashJoin} whose build side is a result.
      */
-    private static LogicalPlan substituteHashJoinBuildSides(LogicalPlan plan) {
-        LogicalPlan substituted = plan.transformUp(
-            HashJoin.class,
-            join -> join.right() instanceof LocalRelation
-                ? join
-                : join.withSubPlanResult(new LocalRelation(join.right().source(), join.right().output(), EmptyLocalSupplier.EMPTY), null)
-        );
+    private static LogicalPlan substituteHashJoinBuildSides(LogicalPlan plan, @Nullable List<List<Object>> rows) {
+        LogicalPlan substituted = plan.transformUp(HashJoin.class, join -> {
+            if (join.right() instanceof LocalRelation) {
+                return join;
+            }
+            if (rows == null) {
+                return join.withSubPlanResult(
+                    new LocalRelation(join.right().source(), join.right().output(), EmptyLocalSupplier.EMPTY),
+                    null
+                );
+            }
+            BlockFactory blockFactory = TestBlockFactory.getNonBreakingInstance();
+            Page page = new Page(BlockUtils.fromList(blockFactory, rows));
+            LocalRelation result = new LocalRelation(join.right().source(), join.right().output(), LocalSupplier.of(page));
+            return join.withSubPlanResult(
+                result,
+                new SubPlanJoin.ResultContext(AbstractInSubqueryJoin.DEFAULT_FILTER_PATH_MAX_VALUES, relation -> 0, blockFactory, null)
+            );
+        });
         substituted.setOptimized();
         return substituted;
     }

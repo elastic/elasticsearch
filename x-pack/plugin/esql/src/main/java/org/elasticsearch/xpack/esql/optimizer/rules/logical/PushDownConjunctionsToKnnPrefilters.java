@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
+import org.elasticsearch.xpack.esql.expression.predicate.OptionalFilter;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.BinaryLogic;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
@@ -99,15 +100,16 @@ public class PushDownConjunctionsToKnnPrefilters extends OptimizerRules.Optimize
     }
 
     /**
-     * Removes knn functions from the expression tree
+     * Removes knn functions from the expression tree, and {@link OptionalFilter}s: an optional filter must not change results, and a
+     * prefilter changes which documents knn finds.
      * @param expression expression to process
-     * @return expression without knn functions, or null if the expression is a knn function
+     * @return expression without knn functions or {@link OptionalFilter}s, or null if nothing is left
      */
     private static Expression removeKnn(Expression expression) {
         if (expression.children().isEmpty()) {
             return expression;
         }
-        if (expression instanceof Knn) {
+        if (expression instanceof Knn || expression instanceof OptionalFilter) {
             return null;
         }
 

@@ -1,0 +1,3 @@
+FROM employees
+| EVAL language_code = languages
+| FORK (INNER JOIN (FROM languages) ON language_code | KEEP emp_no, language_name) (WHERE emp_no < 10010 | KEEP emp_no)

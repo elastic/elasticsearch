@@ -140,6 +140,7 @@ import org.elasticsearch.xpack.esql.enrich.EnrichPolicyResolver;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.BucketColumnMetadata;
+import org.elasticsearch.xpack.esql.expression.predicate.OptionalFilter;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.GrantedNames;
@@ -4048,12 +4049,18 @@ public class EsqlSession {
     }
 
     private PhysicalPlan logicalPlanToPhysicalPlan(
-        LogicalPlan optimizedPlan,
+        LogicalPlan plan,
         @Nullable String phase,
         EsqlQueryRequest request,
         PhysicalPlanOptimizer physicalPlanOptimizer,
         PlanTimeProfile planTimeProfile
     ) {
+        // Every join replaces its OptionalFilters with the result of its subquery. One that a rule carried into another subquery,
+        // which runs before that result is known, is still there, and keeps every row as nothing.
+        LogicalPlan optimizedPlan = OptionalFilter.dropAll(plan);
+        if (optimizedPlan != plan) {
+            optimizedPlan.setOptimized();
+        }
         // Capture the optimized plan before mapping so a failure in physical planning still
         // surfaces it in the failure log.
         planSnapshot = planSnapshot.withOptimized(optimizedPlan);

@@ -1,0 +1,5 @@
+FROM employees
+| MV_EXPAND job_positions
+| EVAL language_code = languages
+| INNER JOIN (FROM languages) ON language_code
+| KEEP emp_no, job_positions, language_name

@@ -21,6 +21,7 @@ import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.LongValues;
 import org.apache.lucene.util.packed.DirectReader;
 import org.apache.lucene.util.packed.DirectWriter;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.codec.vectors.GenericFlatVectorReaders;
 import org.elasticsearch.index.codec.vectors.OptimizedScalarQuantizer;
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringVectorValues;
@@ -36,7 +37,6 @@ import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.QueryTarge
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfAutoCalibration;
 import org.elasticsearch.index.codec.vectors.diskbbq.PostingMetadata;
 import org.elasticsearch.index.codec.vectors.diskbbq.Preconditioner;
-import org.elasticsearch.index.codec.vectors.diskbbq.PrefetchingCentroidIterator;
 import org.elasticsearch.index.codec.vectors.diskbbq.QuantEncoding;
 import org.elasticsearch.index.codec.vectors.diskbbq.SegmentCalibrationParameters;
 import org.elasticsearch.index.codec.vectors.diskbbq.SlicedBlockRange;
@@ -93,12 +93,6 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
         return new ESNextDiskBBQVectorsReader(this, genericReaders);
     }
 
-    CentroidIterator getPostingListPrefetchIterator(CentroidIterator centroidIterator, IndexInput postingListSlice) throws IOException {
-        // TODO we may want to prefetch more than one postings list, however, we will likely want to place a limit
-        // so we don't bother prefetching many lists we won't end up scoring
-        return new PrefetchingCentroidIterator(centroidIterator, postingListSlice);
-    }
-
     @Override
     protected int getNumberOfVectors(NextFieldEntry entry, KnnVectorValues values, IndexInput centroidSlice, ESAcceptDocs esAcceptDocs)
         throws IOException {
@@ -141,7 +135,6 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
         int numCentroids,
         IndexInput centroids,
         QueryTarget queryTarget,
-        IndexInput postingListSlice,
         AcceptDocs acceptDocs,
         float approximateCost,
         KnnVectorValues values,
@@ -177,7 +170,7 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
                 fieldEntry.byteCentroids()
             ).getIterator();
         };
-        return getPostingListPrefetchIterator(iterator, postingListSlice);
+        return iterator;
     }
 
     @Override
@@ -410,6 +403,24 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
     }
 
     @Override
+    protected PostingListBounds postingListBounds(FieldInfo fieldInfo, NextFieldEntry entry) {
+        // as its posting visitor reads a list: a float distance to the parent, the size (a vint) and the doc id encoding (a byte),
+        // then blocks of entries, an entry being the quantized vector, three float corrections and an int component sum. Flushed
+        // sliced segments (numSlices == 0) omit doc ids and hold only one posting list, so they are never split across parts.
+        assert entry.numSlices != 0 || entry.numCentroids() <= 1 : "flushed sliced segments hold at most one posting list";
+        return PostingListBounds.withDocIdBlocks(
+            entry.quantEncoding().getDocPackedLength(fieldInfo.getVectorDimension()) + 3 * Float.BYTES + Integer.BYTES,
+            Float.BYTES + PostingListBounds.MAX_VINT_BYTES + Byte.BYTES,
+            BULK_SIZE
+        );
+    }
+
+    @Override
+    protected int sharedQuantizedQueryBytes(FieldInfo fieldInfo, NextFieldEntry entry) {
+        return entry.quantEncoding().getQueryPackedLength(fieldInfo.getVectorDimension());
+    }
+
+    @Override
     public PostingVisitor getPostingVisitor(
         FieldInfo fieldInfo,
         KnnVectorValues values,
@@ -493,12 +504,11 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
         }
     }
 
-    private record QueryQuantizerResult(OptimizedScalarQuantizer.QuantizationResult queryCorrections, ScoringQuery quantizedTarget) {}
-
     private static final int QUERY_CACHE_SIZE = 16;
 
     private static class QueryQuantizer {
-        private final LinkedHashMap<Integer, QueryQuantizerResult> cache;
+        private final LinkedHashMap<Integer, QueryQuantizerResult> localCache;
+        private Map<Integer, QueryQuantizerResult> cache;
         private final QuantEncoding quantEncoding;
         private final float[] target;
         private final float[] scratch;
@@ -523,7 +533,7 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
             this.parentsSlice = parentsSlice;
             this.globalCentroid = globalCentroid;
 
-            this.cache = new LinkedHashMap<>(QUERY_CACHE_SIZE, 0.75f, true) {
+            this.localCache = new LinkedHashMap<>(QUERY_CACHE_SIZE, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<Integer, QueryQuantizerResult> eldest) {
                     if (size() > QUERY_CACHE_SIZE) {
@@ -533,10 +543,18 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
                     return false;
                 }
             };
+            this.cache = localCache;
         }
 
         void reset(int centroidOrdinal) {
             this.nextCentroidOrdinal = centroidOrdinal;
+        }
+
+        /** Uses {@code sharedCache}, shared by the parts of a split search, instead of the local cache; {@code null} switches back. */
+        void setCache(@Nullable Map<Integer, QueryQuantizerResult> sharedCache) {
+            this.cache = sharedCache != null ? sharedCache : localCache;
+            // the shared cache never evicts, so a leftover evicted array would be reused for every new entry
+            this.evictedQuantizedQuery = null;
         }
 
         void quantizeQueryIfNecessary() throws IOException {
@@ -574,7 +592,10 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
                 quantEncoding.packQuery(quantizationScratch, quantizedQuery);
                 currentCentroidOrdinal = nextCentroidOrdinal;
                 result = new QueryQuantizerResult(queryCorrections, new ScoringQuery(quantizedQuery));
-                cache.put(nextCentroidOrdinal, result);
+                QueryQuantizerResult published = cache.putIfAbsent(nextCentroidOrdinal, result);
+                if (published != null) {
+                    result = published; // another part of the segment quantized it first
+                }
             }
         }
 
@@ -739,6 +760,11 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
         }
 
         @Override
+        public void setQuantizedQueryCache(@Nullable Map<Integer, QueryQuantizerResult> cache) {
+            queryQuantizer.setCache(cache);
+        }
+
+        @Override
         public int resetPostingsScorer(PostingMetadata metadata) throws IOException {
             float score = metadata.documentCentroidScore();
             indexInput.seek(metadata.offset());
@@ -900,7 +926,7 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
                         scores
                     );
                 }
-                if (knnCollector.minCompetitiveSimilarity() < maxScore) {
+                if (PostingVisitor.isCompetitive(knnCollector, maxScore)) {
                     collectBulk(knnCollector, scores, BULK_SIZE, mask, docsToBulkScore, maxScore);
                 }
                 scoredDocs += docsToBulkScore;
@@ -944,7 +970,7 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
                             tailSize
                         );
                     }
-                    if (knnCollector.minCompetitiveSimilarity() < maxScore) {
+                    if (PostingVisitor.isCompetitive(knnCollector, maxScore)) {
                         collectBulk(knnCollector, scores, tailSize, mask, docsToBulkScore, maxScore);
                     }
                     scoredDocs += docsToBulkScore;

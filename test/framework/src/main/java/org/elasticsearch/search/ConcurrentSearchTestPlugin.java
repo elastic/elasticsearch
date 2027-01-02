@@ -18,10 +18,12 @@ import java.util.List;
  * This plugin is used to register the {@link SearchService#MINIMUM_DOCS_PER_SLICE} setting.
  * This setting forces the {@link SearchService} to create many slices even when very few documents
  * are available, something we don;t really want to happen in real usage.
+ * It also registers {@link SearchService#IVF_PARALLEL_SCAN_MIN_VECTORS_TO_SCORE_PER_PART}, so that DiskBBQ's parallel scan can
+ * split the small segments of tests.
  */
 public class ConcurrentSearchTestPlugin extends Plugin {
     @Override
     public List<Setting<?>> getSettings() {
-        return List.of(SearchService.MINIMUM_DOCS_PER_SLICE);
+        return List.of(SearchService.MINIMUM_DOCS_PER_SLICE, SearchService.IVF_PARALLEL_SCAN_MIN_VECTORS_TO_SCORE_PER_PART);
     }
 }

@@ -1,0 +1,5 @@
+area: Security
+issues: []
+pr: 171137
+summary: Upgrade Guava to 33.8.0-jre
+type: upgrade

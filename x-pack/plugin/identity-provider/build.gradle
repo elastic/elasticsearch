@@ -53,7 +53,7 @@ dependencies {
   api "org.apache.httpcomponents.client5:httpclient5:${versions.httpclient5}"
   api "org.apache.httpcomponents.core5:httpcore5:${versions.httpcore5}"
   api "org.apache.httpcomponents.client5:httpclient5-cache:${versions.httpclient5}"
-  runtimeOnly 'com.google.guava:guava:33.7.2-jre'
+  runtimeOnly 'com.google.guava:guava:33.8.0-jre'
   runtimeOnly 'com.google.guava:failureaccess:1.0.3'
   runtimeOnly "commons-codec:commons-codec:${versions.commonscodec}"
 

@@ -70,7 +70,7 @@ dependencies {
   testImplementation project(xpackModule('esql'))
   testImplementation project(xpackModule('esql-core'))
   testImplementation project(xpackModule('esql:qa:testFixtures'))
-  runtimeOnly 'com.google.guava:guava:33.7.2-jre'
+  runtimeOnly 'com.google.guava:guava:33.8.0-jre'
   runtimeOnly 'com.google.guava:failureaccess:1.0.3'
 }
 

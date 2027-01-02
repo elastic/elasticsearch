@@ -14,6 +14,9 @@ import org.apache.lucene.search.CollectionStatistics;
 import org.apache.lucene.search.Explanation;
 import org.apache.lucene.search.TermStatistics;
 import org.apache.lucene.search.similarities.Similarity;
+import org.apache.lucene.search.similarities.Similarity.BulkSimScorer;
+
+import java.util.Arrays;
 
 /**
  * A {@link Similarity} that rejects negative scores. This class exists so that users get
@@ -73,6 +76,43 @@ public final class NonNegativeScoresSimilarity extends Similarity {
                     }
                 }
                 return score;
+            }
+
+            @Override
+            public BulkSimScorer asBulkSimScorer() {
+                BulkSimScorer inBulkScorer = inScorer.asBulkSimScorer();
+                if (inBulkScorer.getClass().getSimpleName().equals("DefaultBulkSimScorer")) {
+                    // The delegate has no bulk specialization, so keep the scalar
+                    // loop: negative scores are then reported in document order,
+                    // exactly as with score(float, long). Lucene's default adapter
+                    // class is private, so this is only an optimization hint;
+                    // falling through to the wrapping path below (e.g. if the
+                    // class is renamed) remains correct.
+                    return (size, freqs, norms, scores) -> {
+                        for (int i = 0; i < size; i++) {
+                            scores[i] = score(freqs[i], norms[i]);
+                        }
+                    };
+                }
+                return (size, freqs, norms, scores) -> {
+                    // Bulk implementations may score in place (freqs == scores is
+                    // legal), which would overwrite the frequencies needed to
+                    // explain a negative score, so copy them first in that case.
+                    float[] freqsCopy = freqs == scores ? Arrays.copyOf(freqs, size) : freqs;
+                    inBulkScorer.score(size, freqs, norms, scores);
+                    for (int i = 0; i < size; i++) {
+                        if (scores[i] < 0f) {
+                            if (ENFORCE_POSITIVE_SCORES) {
+                                throw new IllegalArgumentException(
+                                    "Similarities must not produce negative scores, but got:\n"
+                                        + inScorer.explain(Explanation.match(freqsCopy[i], "term frequency"), norms[i])
+                                );
+                            } else {
+                                scores[i] = 0f;
+                            }
+                        }
+                    }
+                };
             }
 
             @Override

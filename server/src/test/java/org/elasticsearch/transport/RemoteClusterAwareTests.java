@@ -204,12 +204,20 @@ public class RemoteClusterAwareTests extends ESTestCase {
             IllegalArgumentException.class,
             "cannot apply exclusion for both the cluster and the index expression"
         );
-        // Excluding a cluster that we didn't previously include
+        // Excluding an explicit cluster that we didn't previously include
         mustThrowException(
-            new String[] { "cluster1:*", "-some*:*" },
+            new String[] { "cluster1:*", "-cluster2:*" },
             IllegalArgumentException.class,
             "not included in the list of clusters to be included"
         );
+        // Wildcard cluster exclusion is tolerant when matching clusters were not included
+        RemoteClusterAwareTest remoteClusterAware = new RemoteClusterAwareTest();
+        Map<String, List<String>> wildcardNoOp = remoteClusterAware.groupClusterIndices(
+            Set.of("cluster1", "cluster2", "some-cluster3"),
+            new String[] { "cluster1:*", "-some*:*" }
+        );
+        assertThat(wildcardNoOp.size(), equalTo(1));
+        assertThat(wildcardNoOp.get("cluster1"), contains("*"));
         // Excluded all clusters
         mustThrowException(
             new String[] { "*:index1", "-some*:*", "-cluster*:*" },
@@ -362,6 +370,13 @@ public class RemoteClusterAwareTests extends ESTestCase {
     public void testGroupClusterIndicesWildcardExclusionPartialMatch() {
         RemoteClusterAwareTest remoteClusterAware = new RemoteClusterAwareTest();
         Set<String> remoteClusterNames = Set.of("cluster1", "cluster2", "cluster3");
+        Map<String, List<String>> localSurvives = remoteClusterAware.groupClusterIndices(
+            remoteClusterNames,
+            new String[] { "local_index", "cluster1:logs", "cluster2:logs", "-cluster*:*" }
+        );
+        assertThat(localSurvives.size(), equalTo(1));
+        assertThat(localSurvives.get(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY), contains("local_index"));
+
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
             () -> remoteClusterAware.groupClusterIndices(
@@ -369,13 +384,7 @@ public class RemoteClusterAwareTests extends ESTestCase {
                 new String[] { "cluster1:logs", "cluster2:logs", "-cluster*:*" }
             )
         );
-        assertThat(
-            e.getMessage(),
-            equalTo(
-                "Attempt to exclude cluster [cluster3] failed as it is not included in the list of clusters to be included"
-                    + " (note: the \"include\" expression must precede the \"exclude\" expression)"
-            )
-        );
+        assertThat(e.getMessage(), containsString(RemoteClusterAware.ALL_INDICES_EXCLUDED_MESSAGE_PREFIX));
     }
 
     public void testGroupClusterIndicesMultipleInclusionsThenExclusion() {

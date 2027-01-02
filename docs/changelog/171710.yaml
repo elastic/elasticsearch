@@ -1,0 +1,5 @@
+area: Ingest
+issues: [171708]
+pr: 171710
+summary: Apply the CSV processor’s `empty_value` to trailing empty fields
+type: bug

@@ -132,6 +132,8 @@ import org.elasticsearch.search.sort.BucketedSort;
 import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -180,6 +182,50 @@ import static org.elasticsearch.search.SearchService.ALLOW_EXPENSIVE_QUERIES;
 public final class FlattenedFieldMapper extends FieldMapper implements PassThroughFieldSource {
 
     public static final String CONTENT_TYPE = "flattened";
+
+    /**
+     * Asserts that the top-level keys of the given flattened JSON object appear in ascending lexicographic (byte) order.
+     * <p>
+     * Flattened fields are persisted with their dotted keys sorted, so consumers that stream the stored JSON can rely on
+     * keys that share a common prefix being contiguous and can therefore group them in a single pass (for example
+     * {@code FIELD_EXTRACT_FLATTENED}). This method exists to make that invariant explicit and to catch regressions that
+     * would silently break such consumers.
+     * <p>
+     * It is intended to be used inside an {@code assert} statement: it always returns {@code true} and instead throws an
+     * {@link AssertionError} when the invariant is violated, so it has no effect when assertions are disabled.
+     *
+     * @return {@code true} always, so the call can be wrapped in an {@code assert}
+     * @throws AssertionError if two consecutive top-level keys are out of order
+     */
+    public static boolean assertSortedKeys(BytesRef json) {
+        try (
+            XContentParser parser = XContentType.JSON.xContent()
+                .createParser(XContentParserConfiguration.EMPTY, json.bytes, json.offset, json.length)
+        ) {
+            if (parser.nextToken() != XContentParser.Token.START_OBJECT) {
+                return true;
+            }
+            BytesRef prevKey = null;
+            XContentParser.Token token;
+            while ((token = parser.nextToken()) != XContentParser.Token.END_OBJECT) {
+                if (token == XContentParser.Token.FIELD_NAME) {
+                    BytesRef currentKey = new BytesRef(parser.currentName());
+                    if (prevKey != null && prevKey.compareTo(currentKey) > 0) {
+                        throw new AssertionError(
+                            "Keys are not sorted: '" + prevKey.utf8ToString() + "' > '" + currentKey.utf8ToString() + "'"
+                        );
+                    }
+                    prevKey = currentKey;
+                    parser.nextToken();
+                    parser.skipChildren();
+                }
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return true;
+    }
+
     public static final String KEYED_FIELD_SUFFIX = "._keyed";
     public static final String KEYED_IGNORED_VALUES_FIELD_SUFFIX = "._keyed._ignored";
     public static final String TIME_SERIES_DIMENSIONS_ARRAY_PARAM = "time_series_dimensions";

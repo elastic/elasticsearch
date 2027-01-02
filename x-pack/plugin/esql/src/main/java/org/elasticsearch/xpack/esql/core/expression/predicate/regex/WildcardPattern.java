@@ -8,6 +8,7 @@ package org.elasticsearch.xpack.esql.core.expression.predicate.regex;
 
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.WildcardQuery;
+import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
@@ -87,6 +88,10 @@ public class WildcardPattern extends AbstractStringPattern implements Writeable 
 
     @Override
     protected Automaton doCreateAutomaton(boolean ignoreCase) {
+        // Lucene's empty wildcard accepts no terms, but LIKE "" matches the empty string.
+        if (wildcard.isEmpty()) {
+            return Automata.makeEmptyString();
+        }
         return ignoreCase
             ? Operations.determinize(
                 new RegExp(luceneWildcardToRegExp(wildcard), RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT, RegExp.CASE_INSENSITIVE)

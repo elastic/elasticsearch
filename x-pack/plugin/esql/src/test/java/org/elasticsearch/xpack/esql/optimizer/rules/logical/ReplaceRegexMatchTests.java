@@ -70,7 +70,7 @@ public class ReplaceRegexMatchTests extends ESTestCase {
     }
 
     public void testExactMatchWildcardLike() {
-        for (String s : asList("ab", "ab\\*", "ab\\?c")) {
+        for (String s : asList("", "ab", "ab\\*", "ab\\?c")) {
             WildcardPattern pattern = new WildcardPattern(s);
             FieldAttribute fa = getFieldAttribute();
             WildcardLike l = new WildcardLike(EMPTY, fa, pattern);

@@ -495,11 +495,7 @@ public class EqlSourceOperator extends SourceOperator {
                         ComputeService.applyClusterStatusAfterBranch(builder, current, failed, true);
                     }
                 }
-                if (current.getTook() != null && executionInfo.clusterReportsSearchTook(alias)) {
-                    builder.setTook(TimeValue.timeValueNanos(current.getTook().nanos() + took.nanos()));
-                } else {
-                    builder.setTook(took);
-                }
+                builder.setTook(executionInfo.accumulateClusterSearchTook(alias, current.getTook(), took, null));
                 if (counts.failed() > 0
                     && current.getFailures().isEmpty()
                     && listedForCluster(response.shardFailures(), alias, unnamedCluster) == false) {
@@ -512,7 +508,6 @@ public class EqlSourceOperator extends SourceOperator {
                         builder.setStatus(EsqlExecutionInfo.Cluster.Status.PARTIAL);
                     }
                 }
-                executionInfo.markClusterSearchTook(alias);
                 return builder.build();
             });
             if (counts.failed() > 0) {

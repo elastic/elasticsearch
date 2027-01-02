@@ -83,7 +83,7 @@ For wire-format changes across mixed-version clusters, follow the root `AGENTS.m
 - `inference/` — `TrainedModelConfig`, model definitions; `trainedmodel/` (per-task InferenceConfig + tokenizations + ensemble/tree), `results/` (inference result types), `preprocessing/`.
 - `calendars/` — `Calendar` + `ScheduledEvent` (maintenance windows that suppress anomalies).
 - `annotations/` — `Annotation` + its system index definition.
-- `autoscaling/` — ML node autoscaling policy/decision contracts.
+- `autoscaling/` — `MlAutoscalingStats` (ML node autoscaling stats/requirements payload; policy and decision contracts live in `x-pack/plugin/autoscaling`).
 - `ltr/` — learning-to-rank config contracts.
 - `process/` — native-process result contracts (`DataCounts`, `ModelSizeStats`, `TimingStats`).
 - `stats/` — aggregated usage stats (e.g. `ForecastStats`).
@@ -107,7 +107,7 @@ ML contracts are tested almost entirely with serialization round-trip bases — 
 
 - `AbstractXContentSerializingTestCase` — JSON/XContent round-trip (most common).
 - `AbstractWireSerializingTestCase` — wire (`Writeable`) round-trip.
-- `AbstractBWCSerializationTestCase` / `AbstractBWCWireSerializationTestCase` — backwards-compat across versions; use these when a type's wire/XContent format changed under a version gate.
+- `AbstractBWCSerializationTestCase` / `AbstractBWCWireSerializationTestCase` — backwards-compat across `TransportVersion`s for `Writeable` wire serialization; use these when a type's wire format changed under a version gate (not XContent).
 - ML-local helpers: `org.elasticsearch.xpack.core.ml.AbstractBWCWireSerializationTestCase`, `AbstractChunkedBWCSerializationTestCase`.
 
 Every new serialized contract type (or new field on one) needs a round-trip test; format changes need the BWC variant. Tests live under `x-pack/plugin/core/src/test/java/org/elasticsearch/xpack/core/ml/`, mirroring the main-source subpackages.

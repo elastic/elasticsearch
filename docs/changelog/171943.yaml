@@ -1,0 +1,5 @@
+area: Infra/Core
+issues: []
+pr: 171943
+summary: Upgrade Jackson to 2.21.10
+type: upgrade

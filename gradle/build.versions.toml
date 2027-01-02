@@ -1,6 +1,6 @@
 [versions]
 asm = "9.11.1"
-jackson = "2.21.8"
+jackson = "2.21.10"
 jacoco = "0.8.16"
 junit = "6.1.3"
 spock = "2.3-groovy-4.0"

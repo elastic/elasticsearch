@@ -1,0 +1,6 @@
+pr: 171992
+summary: "ESQL: Don't throw on unmapped fields in SearchContextStats when allow_unmapped_fields is false"
+area: ES|QL
+type: bug
+issues:
+  - 171985

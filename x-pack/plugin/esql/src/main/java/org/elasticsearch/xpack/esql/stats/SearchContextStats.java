@@ -864,6 +864,9 @@ public class SearchContextStats implements SearchStats {
             if (isNestedSubfield(ctx, name.string())) {
                 return false;
             }
+            if (ctx.isFieldMapped(name.string()) == false) {
+                return false;
+            }
             MappedFieldType type = ctx.getFieldType(name.string());
             if (type instanceof TextFamilyFieldType textFamily) {
                 if (textFamily.valueQueries() == null) {
@@ -880,6 +883,9 @@ public class SearchContextStats implements SearchStats {
     public boolean canUseEqualityOnSyntheticSourceDelegate(FieldAttribute.FieldName name, String value) {
         for (SearchExecutionContext ctx : contexts) {
             if (isNestedSubfield(ctx, name.string())) {
+                return false;
+            }
+            if (ctx.isFieldMapped(name.string()) == false) {
                 return false;
             }
             MappedFieldType type = ctx.getFieldType(name.string());
@@ -903,6 +909,9 @@ public class SearchContextStats implements SearchStats {
             return false;
         }
         for (SearchExecutionContext ctx : contexts) {
+            if (ctx.isFieldMapped(name.string()) == false) {
+                return false;
+            }
             final MappedFieldType type = ctx.getFieldType(name.string());
             if ((type instanceof KeywordFieldMapper.KeywordFieldType keyword && keyword.emptyStringReadsAsNull()) == false) {
                 return false;
@@ -916,6 +925,12 @@ public class SearchContextStats implements SearchStats {
         String val = null;
         for (SearchExecutionContext ctx : contexts) {
             if (isNestedSubfield(ctx, name.string())) {
+                return null;
+            }
+            // getFieldType throws for unmapped fields when
+            // index.query.parse.allow_unmapped_fields is false; synthetic
+            // fields like _doc are never mapped, so check first.
+            if (ctx.isFieldMapped(name.string()) == false) {
                 return null;
             }
             MappedFieldType f = ctx.getFieldType(name.string());

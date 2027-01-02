@@ -488,3 +488,8 @@ tests:
   - :qa:smoke-test-multinode:yamlRestTest
   method: "test {yaml=mapping/70_columnar_prefix_dynamic_properties/logsdb_columnar: no prefix_properties when dynamic is only set at root level}"
   issue: https://github.com/elastic/elasticsearch/issues/172032
+- class: org.elasticsearch.gateway.PersistedClusterStateServiceTests
+  tasks:
+  - :server:test
+  method: testLimitsFileCount
+  issue: https://github.com/elastic/elasticsearch/issues/172048

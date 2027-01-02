@@ -43,8 +43,12 @@ import org.elasticsearch.index.analysis.IndexAnalyzers;
 import org.elasticsearch.index.analysis.LowercaseNormalizer;
 import org.elasticsearch.index.analysis.NamedAnalyzer;
 import org.elasticsearch.index.mapper.FieldMapper;
+import org.elasticsearch.index.mapper.MappedFieldType.FieldExtractPreference;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
+import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
+import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig.Function;
+import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.ESTestCase;
@@ -270,6 +274,34 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
             assertNotNull(prepared);
         } finally {
             IOUtils.close(toClose);
+        }
+    }
+
+    /**
+     * A field below a nested path cannot push a function, and must not resolve the field's type first: when the index does not
+     * allow unmapped fields, resolving a field it does not map throws. A search can ask about a field that only another index maps,
+     * and the answer for this index is no, as it was before the rule was shared.
+     * <p>
+     * The first two assertions are the control: with this setting, resolving {@code obj.message} throws, and a mapped keyword that is
+     * not nested still says yes. So the no at the end comes from the nested check alone.
+     */
+    public void testANestedSubfieldSaysNoWithoutResolvingItsTypeWhenUnmappedFieldsAreNotAllowed() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc": { "properties": {
+                "kw": { "type": "keyword" },
+                "obj": { "type": "nested", "properties": { "other": { "type": "keyword" } } }
+            }}}""");
+        try {
+            Settings unmappedFieldsNotAllowed = Settings.builder().put(IndexSettings.ALLOW_UNMAPPED.getKey(), false).build();
+            SearchExecutionContext context = createSearchExecutionContext(mapperService, null, unmappedFieldsNotAllowed);
+            expectThrows(QueryShardException.class, () -> context.getFieldType("obj.message"));
+            SearchStats stats = SearchContextStats.from(List.of(context));
+            BlockLoaderFunctionConfig length = new BlockLoaderFunctionConfig.JustFunction(Function.LENGTH);
+
+            assertTrue(stats.supportsLoaderConfig(new FieldAttribute.FieldName("kw"), length, FieldExtractPreference.NONE));
+            assertFalse(stats.supportsLoaderConfig(new FieldAttribute.FieldName("obj.message"), length, FieldExtractPreference.NONE));
+        } finally {
+            IOUtils.close(mapperService);
         }
     }
 

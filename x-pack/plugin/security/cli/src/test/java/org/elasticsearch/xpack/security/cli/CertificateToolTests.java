@@ -13,6 +13,7 @@ import joptsimple.OptionSpec;
 import com.google.common.jimfs.Configuration;
 import com.google.common.jimfs.Jimfs;
 
+import org.apache.lucene.tests.mockfile.FilterFileSystemProvider;
 import org.bouncycastle.asn1.ASN1ObjectIdentifier;
 import org.bouncycastle.asn1.ASN1Sequence;
 import org.bouncycastle.asn1.ASN1String;
@@ -70,6 +71,7 @@ import java.net.URISyntaxException;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
+import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.security.Key;
@@ -104,6 +106,7 @@ import javax.security.auth.x500.X500Principal;
 import static org.elasticsearch.common.ssl.KeyStoreUtil.createKeyManager;
 import static org.elasticsearch.common.ssl.KeyStoreUtil.createTrustManager;
 import static org.elasticsearch.test.FileMatchers.pathExists;
+import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.arrayWithSize;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -954,6 +957,173 @@ public class CertificateToolTests extends ESTestCase {
         checkTrust(node2KeyStore, new char[0], node1TrustStore, true);
     }
 
+    /**
+     * Creates a CA as a BCFKS keystore, then signs a certificate with that CA, reading it back through {@code --ca}, and writes the
+     * certificate to another BCFKS keystore.
+     */
+    public void testCreateCaAndCertificateWithBcfks() throws Exception {
+        final Path tempDir = initTempDir();
+        final MockTerminal terminal = MockTerminal.create();
+        final Environment env = TestEnvironment.newEnvironment(Settings.builder().put("path.home", tempDir).build());
+        final ProcessInfo processInfo = new ProcessInfo(Map.of(), Map.of(), createTempDir());
+        final CliKeyStoreFormat format = CliKeyStoreFormatTests.bcfks();
+
+        final Path caFile = tempDir.resolve("ca.bcfks");
+        final String caPassword = randomBcfksPassword();
+        final CertificateAuthorityCommand caCommand = new PathAwareCertificateAuthorityCommand(caFile, format);
+        caCommand.execute(
+            terminal,
+            caCommand.getParser().parse("-ca-dn", "CN=BCFKS CA", "-pass", caPassword, "-out", "<ca>"),
+            env,
+            processInfo
+        );
+        assertThat(caFile, pathExists());
+        assertThat(terminal.getOutput(), containsString(format.compatibilityNote()));
+
+        final Path nodeFile = tempDir.resolve("node01.bcfks");
+        final String nodePassword = randomBcfksPassword();
+        final GenerateCertificateCommand genCommand = new PathAwareGenerateCertificateCommand(Map.of("ca", caFile), nodeFile, format);
+        final OptionSet genOptions = genCommand.getParser()
+            .parse("-ca", "<ca>", "-ca-pass", caPassword, "-pass", nodePassword, "-out", "<node>", "-name", "node01");
+        genCommand.execute(terminal, genOptions, env, processInfo);
+        assertThat(nodeFile, pathExists());
+
+        final X509Certificate caCert = (X509Certificate) readKeyStore(format, caFile, caPassword).getCertificate("ca");
+        final KeyStore nodeKeyStore = readKeyStore(format, nodeFile, nodePassword);
+        final X509Certificate nodeCert = (X509Certificate) nodeKeyStore.getCertificate("node01");
+        assertThat(nodeCert.getIssuerX500Principal(), equalTo(caCert.getSubjectX500Principal()));
+        nodeCert.verify(caCert.getPublicKey());
+        assertThat(nodeKeyStore.getCertificate("ca"), equalTo(caCert));
+        assertThat(nodeKeyStore.getCertificateChain("node01"), arrayContaining(nodeCert, caCert));
+    }
+
+    public void testPkcs12CaWithoutExtensionIsOpenedOnlyOnce() throws Exception {
+        final Path tempDir = createTempDir();
+        final Path caFile = Files.copy(getDataPath("ca.p12"), tempDir.resolve("stdin"));
+        final CAInfo ca = readCaOpenedOnlyOnce(caFile, CliKeyStoreFormat.PKCS12);
+        assertThat(ca.certAndKey.cert, equalTo(CertParsingUtils.readX509Certificate(getDataPath("ca.crt"))));
+    }
+
+    /**
+     * BCFKS cannot be told apart from PKCS#12 by its leading bytes, so a BCFKS CA without the .bcfks extension is loaded as the
+     * runtime's format rather than refused.
+     */
+    public void testBcfksCaWithoutExtensionIsOpenedOnlyOnce() throws Exception {
+        final CliKeyStoreFormat format = CliKeyStoreFormatTests.bcfks();
+        final Path tempDir = createTempDir();
+        final Path bcfksFile = tempDir.resolve("ca.bcfks");
+        final CertificateAuthorityCommand caCommand = new PathAwareCertificateAuthorityCommand(bcfksFile, format);
+        caCommand.execute(
+            MockTerminal.create(),
+            caCommand.getParser().parse("-ca-dn", "CN=Test CA", "-pass", "ca-password", "-out", "<ca>"),
+            TestEnvironment.newEnvironment(Settings.builder().put("path.home", tempDir).build()),
+            new ProcessInfo(Map.of(), Map.of(), createTempDir())
+        );
+        final Path caFile = Files.copy(bcfksFile, tempDir.resolve("stdin"));
+        final CAInfo ca = readCaOpenedOnlyOnce(caFile, format);
+        assertThat(ca.certAndKey.cert.getSubjectX500Principal().getName(), equalTo("CN=Test CA"));
+    }
+
+    /**
+     * Reads {@code caFile} with {@code cert --ca}, failing if it is opened more than once. A CA supplied via a pipe such as
+     * /dev/stdin cannot be reopened to recover bytes consumed by format detection.
+     */
+    private CAInfo readCaOpenedOnlyOnce(Path caFile, CliKeyStoreFormat format) throws Exception {
+        // Enforce a single open without depending on platform-specific pipe support.
+        final var provider = new FilterFileSystemProvider("single-open://", caFile.getFileSystem()) {
+            private boolean opened;
+
+            @Override
+            public InputStream newInputStream(Path path, OpenOption... options) throws IOException {
+                assertFalse("CA input was opened twice", opened);
+                opened = true;
+                return super.newInputStream(path, options);
+            }
+        };
+        final Path tempDir = caFile.getParent();
+        final GenerateCertificateCommand command = new PathAwareGenerateCertificateCommand(
+            Map.of("ca", provider.wrapPath(caFile)),
+            tempDir.resolve("node" + format.extension()),
+            format
+        );
+        final OptionSet options = command.getParser().parse("--ca", "<ca>", "--ca-pass", "ca-password");
+        final Environment env = TestEnvironment.newEnvironment(Settings.builder().put("path.home", tempDir).build());
+        return command.getCAInfo(MockTerminal.create(), options, env);
+    }
+
+    /**
+     * With the BCFIPS provider registered only BCFKS is taken as an existing CA, as a matter of policy: PKCS#12 is not FIPS 140
+     * approved, even though the JVM running this test can read it.
+     */
+    public void testBcfksFormatRefusesPkcs12CaBeforePrompting() throws Exception {
+        final MockTerminal terminal = assertCaRefusedBeforePrompting(
+            CliKeyStoreFormat.PKCS12,
+            "ca.p12",
+            CliKeyStoreFormatTests.bcfks(),
+            "not FIPS 140 approved"
+        );
+        assertThat(terminal.getOutput(), containsString("same password for -destkeypass and -deststorepass"));
+    }
+
+    /**
+     * Without the BCFIPS provider there is nothing that can read BCFKS.
+     */
+    public void testPkcs12FormatRefusesBcfksCaBeforePrompting() throws Exception {
+        assertCaRefusedBeforePrompting(
+            CliKeyStoreFormatTests.bcfks(),
+            "ca.bcfks",
+            CliKeyStoreFormat.PKCS12,
+            "can only be read when the Bouncy Castle FIPS provider is registered"
+        );
+    }
+
+    private MockTerminal assertCaRefusedBeforePrompting(
+        CliKeyStoreFormat caFormat,
+        String caName,
+        CliKeyStoreFormat format,
+        String expectedReason
+    ) throws Exception {
+        final Path tempDir = initTempDir();
+        final Environment env = TestEnvironment.newEnvironment(Settings.builder().put("path.home", tempDir).build());
+        final ProcessInfo processInfo = new ProcessInfo(Map.of(), Map.of(), createTempDir());
+
+        final Path caFile = tempDir.resolve(caName);
+        final CertificateAuthorityCommand caCommand = new PathAwareCertificateAuthorityCommand(caFile, caFormat);
+        caCommand.execute(
+            MockTerminal.create(),
+            caCommand.getParser().parse("-ca-dn", "CN=Test CA", "-pass", "ca-password", "-out", "<ca>"),
+            env,
+            processInfo
+        );
+
+        // no secret input is queued, so asking for the CA password would fail with an IllegalStateException instead
+        final MockTerminal terminal = MockTerminal.create();
+        final Path nodeFile = tempDir.resolve("node" + format.extension());
+        final GenerateCertificateCommand genCommand = new PathAwareGenerateCertificateCommand(Map.of("ca", caFile), nodeFile, format);
+        final OptionSet genOptions = genCommand.getParser().parse("-ca", "<ca>", "-out", "<node>", "-name", "node01");
+        final UserException e = expectThrows(UserException.class, () -> genCommand.execute(terminal, genOptions, env, processInfo));
+        assertThat(e.exitCode, is(ExitCodes.DATA_ERROR));
+        assertThat(e.getMessage(), containsString("Unsupported keystore type"));
+        assertThat(terminal.getOutput(), containsString(expectedReason));
+        assertThat(nodeFile, not(pathExists()));
+        return terminal;
+    }
+
+    /**
+     * Unlike PKCS#12, BCFKS accepts blank and non-ASCII passwords.
+     */
+    private static String randomBcfksPassword() {
+        return randomFrom("", "pässwörd", randomAlphaOfLengthBetween(1, 40));
+    }
+
+    private static KeyStore readKeyStore(CliKeyStoreFormat format, Path path, String password) throws Exception {
+        final KeyStore keyStore = format.newKeyStore();
+        try (InputStream in = Files.newInputStream(path)) {
+            keyStore.load(in, password.toCharArray());
+        }
+        return keyStore;
+    }
+
     public void testZipOutputFromCommandLineOptions() throws Exception {
         final Path tempDir = initTempDir();
 
@@ -1220,6 +1390,8 @@ public class CertificateToolTests extends ESTestCase {
         final ProcessInfo processInfo = new ProcessInfo(Map.of(), Map.of(), createTempDir());
         caCommand.execute(terminal, caOptions, env, processInfo);
 
+        assertThat(terminal.getOutput(), not(containsString("Bouncy Castle FIPS")));
+
         // Check output for OpenSSL compatibility version
         if (caPassword.length() > 50) {
             assertThat(terminal.getOutput(), containsString("OpenSSL"));
@@ -1240,6 +1412,11 @@ public class CertificateToolTests extends ESTestCase {
         private final Path caFile;
 
         private PathAwareCertificateAuthorityCommand(Path caFile) {
+            this(caFile, CliKeyStoreFormat.PKCS12);
+        }
+
+        private PathAwareCertificateAuthorityCommand(Path caFile, CliKeyStoreFormat keyStoreFormat) {
+            super(keyStoreFormat);
             this.caFile = caFile;
         }
 
@@ -1263,6 +1440,11 @@ public class CertificateToolTests extends ESTestCase {
         }
 
         PathAwareGenerateCertificateCommand(Map<String, Path> inputPaths, Path outFile) {
+            this(inputPaths, outFile, CliKeyStoreFormat.PKCS12);
+        }
+
+        PathAwareGenerateCertificateCommand(Map<String, Path> inputPaths, Path outFile, CliKeyStoreFormat keyStoreFormat) {
+            super(keyStoreFormat);
             this.inputPaths = Map.copyOf(inputPaths);
             this.outFile = outFile;
         }

@@ -29,6 +29,8 @@ All of these settings can be added to the `elasticsearch.yml` configuration file
 
     If set to `false`, security auto configuration is disabled, which is not recommended. When disabled, security is not configured automatically when starting {{es}} for the first time, which means that you must [manually configure security](docs-content://deploy-manage/security/manually-configure-security-in-self-managed-cluster.md).
 
+    {applies_to}`stack: ga 9.7+` Security auto configuration runs in the JVM of the {{es}} command-line tools, which is configured by the `CLI_JAVA_OPTS` environment variable rather than by the {{es}} JVM options. If the Bouncy Castle FIPS provider (`BCFIPS`) is registered in that JVM, the HTTP and transport keystores are generated in BCFKS format. Otherwise they are generated in PKCS#12 format, which a JVM restricted to FIPS 140 approved algorithms cannot open. To auto configure a node that runs in FIPS 140 mode, place the Bouncy Castle FIPS JAR files in the {{es}} `lib` directory and set `CLI_JAVA_OPTS` to the same system properties as the {{es}} JVM options, for example `java.security.properties` and `org.bouncycastle.fips.approved_only`.
+
 
 `xpack.security.enrollment.enabled`
 :   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Defaults to `false`. Controls enrollment (of nodes and {{kib}}) to a local node that’s been [autoconfigured for security](docs-content://deploy-manage/deploy/self-managed/installing-elasticsearch.md). When set to `true`, the local node can generate new enrollment tokens. Existing tokens can be used for enrollment if they are still valid.
@@ -1886,7 +1888,7 @@ PKCS#12 files are configured in the same way as Java keystore files:
 
 
 `xpack.security.http.ssl.keystore.type`
-:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) The format of the keystore file. It must be either `jks` or `PKCS12`. If the keystore path ends in ".p12", ".pfx", or ".pkcs12", this setting defaults to `PKCS12`. Otherwise, it defaults to `jks`.
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) The format of the keystore file. It must be `jks`, `PKCS12`, or, when the Bouncy Castle FIPS provider is configured, `BCFKS`. If the keystore path ends in ".p12", ".pfx", or ".pkcs12", this setting defaults to `PKCS12`. Otherwise, it defaults to `jks`. `BCFKS` is not inferred from the file name, so set it explicitly.
 
 `xpack.security.http.ssl.keystore.password`
 :   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) The password for the keystore.
@@ -1918,7 +1920,7 @@ PKCS#12 files are configured in the same way as Java keystore files:
 
 
 `xpack.security.http.ssl.truststore.type`
-:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Set this to `PKCS12` to indicate that the truststore is a PKCS#12 file.
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Set this to `PKCS12` to indicate that the truststore is a PKCS#12 file, or to `BCFKS` for a BCFKS truststore when the Bouncy Castle FIPS provider is configured.
 
 `xpack.security.http.ssl.truststore.password`
 :   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) The password for the truststore.
@@ -2099,7 +2101,7 @@ PKCS#12 files are configured in the same way as Java keystore files:
 
 
 `xpack.security.transport.ssl.keystore.type`
-:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) The format of the keystore file. It must be either `jks` or `PKCS12`. If the keystore path ends in ".p12", ".pfx", or ".pkcs12", this setting defaults to `PKCS12`. Otherwise, it defaults to `jks`.
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) The format of the keystore file. It must be `jks`, `PKCS12`, or, when the Bouncy Castle FIPS provider is configured, `BCFKS`. If the keystore path ends in ".p12", ".pfx", or ".pkcs12", this setting defaults to `PKCS12`. Otherwise, it defaults to `jks`. `BCFKS` is not inferred from the file name, so set it explicitly.
 
 `xpack.security.transport.ssl.keystore.password`
 :   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) The password for the keystore.
@@ -2131,7 +2133,7 @@ PKCS#12 files are configured in the same way as Java keystore files:
 
 
 `xpack.security.transport.ssl.truststore.type`
-:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Set this to `PKCS12` to indicate that the truststore is a PKCS#12 file.
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Set this to `PKCS12` to indicate that the truststore is a PKCS#12 file, or to `BCFKS` for a BCFKS truststore when the Bouncy Castle FIPS provider is configured.
 
 `xpack.security.transport.ssl.truststore.password`
 :   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) The password for the truststore.

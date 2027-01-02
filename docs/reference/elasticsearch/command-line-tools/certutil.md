@@ -10,6 +10,10 @@ applies_to:
 
 The `elasticsearch-certutil` command simplifies the creation of certificates for use with Transport Layer Security (TLS) in the {{stack}}.
 
+:::{note}
+{applies_to}`stack: ga 9.7+` When the Bouncy Castle FIPS provider (`BCFIPS`) is registered in the JVM that runs the tool (set its options with the `CLI_JAVA_OPTS` environment variable), the `ca`, `cert`, and `http` modes write BCFKS (`.bcfks`) keystores instead of PKCS#12, and an existing CA must be a BCFKS keystore or PEM files. BCFKS keystores can be read only by Java applications that use the Bouncy Castle FIPS provider. Use `--pem` to generate files for other applications. Otherwise the tool behaves as described below.
+:::
+
 
 ## Synopsis [_synopsis_2]
 
@@ -94,7 +98,7 @@ The `http` mode guides you through the process of generating certificates for us
 :   Generates a new certificate or certificate request for the {{es}} HTTP interface. This parameter cannot be used with the `ca`, `cert` or `csr` parameters.
 
 `--ca <file_path>`
-:   Specifies the path to an existing CA key pair (in PKCS#12 format). This parameter is only applicable to the `cert` parameter.
+:   Specifies the path to an existing CA key pair (in PKCS#12 format, or BCFKS format when the Bouncy Castle FIPS provider is registered). This parameter is only applicable to the `cert` parameter.
 
 `--ca-cert <file_path>`
 :   Specifies the path to an existing CA certificate (in PEM format). You must also specify the `--ca-key` parameter. The `--ca-cert` parameter is only applicable to the `cert` parameter.

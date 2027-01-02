@@ -15,6 +15,7 @@ import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver.SelectorRe
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
+import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Strings;
@@ -187,10 +188,8 @@ public abstract class RemoteClusterAware implements LinkedProjectConfigService.L
                         index
                     );
                 }
-                List<String> clusters = ClusterNameExpressionResolver.resolveClusterNames(
-                    remoteClusterNames,
-                    isNegative ? remoteClusterName.substring(1) : remoteClusterName
-                );
+                String clusterExpression = isNegative ? remoteClusterName.substring(1) : remoteClusterName;
+                List<String> clusters = ClusterNameExpressionResolver.resolveClusterNames(remoteClusterNames, clusterExpression);
                 if (isNegative) {
                     Tuple<String, String> indexAndSelector = IndexNameExpressionResolver.splitSelectorExpression(indexName);
                     String indexPart = indexAndSelector.v1();
@@ -205,10 +204,11 @@ public abstract class RemoteClusterAware implements LinkedProjectConfigService.L
                                 )
                             );
                         }
+                        boolean isWildcardCluster = Regex.isSimpleMatchPattern(clusterExpression);
                         List<String> excludeFailed = new ArrayList<>();
                         for (String cluster : clusters) {
                             perClusterIndices.remove(cluster);
-                            if (everIncluded.contains(cluster) == false) {
+                            if (isWildcardCluster == false && everIncluded.contains(cluster) == false) {
                                 excludeFailed.add(cluster);
                             }
                         }

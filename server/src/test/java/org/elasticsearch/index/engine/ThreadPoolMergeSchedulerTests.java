@@ -9,10 +9,15 @@
 
 package org.elasticsearch.index.engine;
 
+import org.apache.lucene.document.Document;
+import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.index.MergePolicy.OneMerge;
 import org.apache.lucene.index.MergeScheduler.MergeSource;
 import org.apache.lucene.index.MergeTrigger;
+import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.index.SegmentCommitInfo;
+import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexOutput;
@@ -20,6 +25,7 @@ import org.apache.lucene.store.MergeInfo;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -40,6 +46,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.OptionalLong;
 import java.util.PriorityQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -48,6 +55,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
@@ -667,6 +676,122 @@ public class ThreadPoolMergeSchedulerTests extends ESTestCase {
                 verify(mergeMetrics, times(mergeCount)).moveQueuedMergeBytesToRunning(any(), anyLong());
                 verify(mergeMetrics, times(mergeCount)).decrementRunningMergeBytes(any());
                 verify(mergeMetrics, times(mergeCount)).markMergeMetrics(any(), anyLong(), anyLong());
+            }
+        }
+    }
+
+    /**
+     * Merges that are flagged as aborted while their tasks are waiting for a merge thread (this is what the {@link IndexWriter} does to
+     * the merges that it handed out, when it closes, and it then waits for them to finish) must be promptly aborted, without waiting for
+     * a merge thread to become available. The merge tasks are not removed from where they're waiting, they're skipped when a merge
+     * thread eventually gets to them.
+     */
+    public void testWaitingMergeTasksFlaggedAsAbortedAreAbortedWithoutMergeThread() throws Exception {
+        // with a single merge thread, that is busy running a merge, the other merge tasks wait in the queue of the merge executor,
+        // with two merge threads, the second one moves the other merge tasks to the backlog of the merge scheduler
+        int mergeExecutorThreadCount = randomIntBetween(1, 2);
+        boolean mergeTasksWaitInBacklog = mergeExecutorThreadCount == 2;
+        Settings settings = Settings.builder()
+            .put(EsExecutors.NODE_PROCESSORS_SETTING.getKey(), mergeExecutorThreadCount)
+            // the merge scheduler only runs one merge at a time
+            .put(MergeSchedulerConfig.MAX_THREAD_COUNT_SETTING.getKey(), 1)
+            // disable fs available disk space feature for this test
+            .put(ThreadPoolMergeExecutorService.INDICES_MERGE_DISK_CHECK_INTERVAL_SETTING.getKey(), "0s")
+            .build();
+        nodeEnvironment = newNodeEnvironment(settings);
+        try (TestThreadPool testThreadPool = new TestThreadPool("test", settings); Directory dir = newDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, newIndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
+                writer.addDocument(new Document());
+                writer.commit();
+            }
+            SegmentCommitInfo segment = SegmentInfos.readLatestCommit(dir).info(0);
+            ThreadPoolMergeExecutorService threadPoolMergeExecutorService = ThreadPoolMergeExecutorServiceTests
+                .getThreadPoolMergeExecutorService(testThreadPool, settings, nodeEnvironment);
+            assertThat(threadPoolMergeExecutorService.getMaxConcurrentMerges(), equalTo(mergeExecutorThreadCount));
+            Semaphore runningMergeSemaphore = new Semaphore(0);
+            try (
+                ThreadPoolMergeScheduler threadPoolMergeScheduler = new ThreadPoolMergeScheduler(
+                    new ShardId("index", "_na_", 1),
+                    IndexSettingsModule.newIndexSettings("index", settings),
+                    threadPoolMergeExecutorService,
+                    merge -> 0,
+                    MergeMetrics.NOOP
+                );
+                // closing the merge scheduler waits for the running merge, so always let it finish first, even if the test fails
+                Releasable ignored = runningMergeSemaphore::release
+            ) {
+                // the running merge, that keeps a merge thread busy, and the merge scheduler at its limit of concurrently running merges
+                MergeSource runningMergeSource = mock(MergeSource.class);
+                OneMerge runningMerge = mockSizeTrackingMerge();
+                when(runningMerge.getStoreMergeInfo()).thenReturn(getNewMergeInfo(randomLongBetween(1L, 10L)));
+                when(runningMerge.getMergeProgress()).thenReturn(new MergePolicy.OneMergeProgress());
+                when(runningMergeSource.getNextMerge()).thenReturn(runningMerge, (OneMerge) null);
+                doAnswer(invocation -> {
+                    runningMergeSemaphore.acquire();
+                    return null;
+                }).when(runningMergeSource).merge(any(OneMerge.class));
+                threadPoolMergeScheduler.merge(runningMergeSource, randomFrom(MergeTrigger.values()));
+                assertBusy(() -> assertThat(threadPoolMergeScheduler.getRunningMergeTasks().size(), is(1)));
+
+                // the merges that have to wait
+                List<OneMerge> executedMerges = new CopyOnWriteArrayList<>();
+                List<OneMerge> waitingMerges = new ArrayList<>();
+                int waitingMergeCount = randomIntBetween(2, 10);
+                for (int i = 0; i < waitingMergeCount; i++) {
+                    MergeInfo mergeInfo = getNewMergeInfo(randomLongBetween(1L, 10L));
+                    // a real merge, rather than a mock, because flagging it as aborted must notify the merge executor
+                    OneMerge oneMerge = new SizeTrackingOneMerge(new OneMerge(List.of(segment))) {
+                        @Override
+                        public MergeInfo getStoreMergeInfo() {
+                            return mergeInfo;
+                        }
+
+                        @Override
+                        public OptionalLong mergedSegmentSizeInBytes() {
+                            // the tests never commit a merge, but the scheduler asserts that a size is present
+                            return OptionalLong.of(0L);
+                        }
+                    };
+                    waitingMerges.add(oneMerge);
+                    MergeSource mergeSource = mock(MergeSource.class);
+                    when(mergeSource.getNextMerge()).thenReturn(oneMerge, (OneMerge) null);
+                    doAnswer(invocation -> {
+                        executedMerges.add((OneMerge) invocation.getArguments()[0]);
+                        return null;
+                    }).when(mergeSource).merge(any(OneMerge.class));
+                    threadPoolMergeScheduler.merge(mergeSource, randomFrom(MergeTrigger.values()));
+                }
+                assertBusy(() -> {
+                    assertThat(
+                        threadPoolMergeScheduler.getBackloggedMergeTasks().size(),
+                        is(mergeTasksWaitInBacklog ? waitingMergeCount : 0)
+                    );
+                    assertThat(
+                        threadPoolMergeExecutorService.getMergeTasksQueueLength(),
+                        is(mergeTasksWaitInBacklog ? 0 : waitingMergeCount)
+                    );
+                });
+
+                // flag some of the waiting merges as aborted
+                List<OneMerge> flaggedMerges = randomNonEmptySubsetOf(waitingMerges);
+                flaggedMerges.forEach(OneMerge::setAborted);
+                // the flagged merges are handed over to the merge source (which is what finishes them), while no merge thread is available
+                assertBusy(() -> assertThat(executedMerges, containsInAnyOrder(flaggedMerges.toArray())));
+                assertThat(threadPoolMergeScheduler.getRunningMergeTasks().size(), is(1));
+                // the merge tasks are still waiting, including the ones for the flagged merges
+                assertThat(threadPoolMergeScheduler.getBackloggedMergeTasks().size(), is(mergeTasksWaitInBacklog ? waitingMergeCount : 0));
+                assertThat(threadPoolMergeExecutorService.getMergeTasksQueueLength(), is(mergeTasksWaitInBacklog ? 0 : waitingMergeCount));
+
+                // let the running merge finish, so that the merge threads get to the waiting merge tasks
+                runningMergeSemaphore.release();
+                assertBusy(() -> assertTrue(threadPoolMergeExecutorService.allDone()));
+                assertThat(threadPoolMergeScheduler.getBackloggedMergeTasks(), empty());
+                assertThat(threadPoolMergeScheduler.getRunningMergeTasks().size(), is(0));
+                // every merge was executed exactly once: the flagged ones were not executed again, and the other ones ran as usual
+                assertThat(executedMerges, containsInAnyOrder(waitingMerges.toArray()));
+                for (OneMerge waitingMerge : waitingMerges) {
+                    assertThat(waitingMerge.isAborted(), is(flaggedMerges.contains(waitingMerge)));
+                }
             }
         }
     }

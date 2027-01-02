@@ -16,11 +16,13 @@ import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.store.Directory;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.util.List;
 import java.util.OptionalLong;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -50,6 +52,35 @@ public class SizeTrackingOneMergeTests extends ESTestCase {
             SizeTrackingOneMerge failed = newMerge(segment);
             failed.mergeFinished(false, false);
             assertThat(failed.mergedSegmentSizeInBytes(), equalTo(OptionalLong.empty()));
+        }
+    }
+
+    public void testAbortListeners() throws IOException {
+        try (Directory dir = newDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, newIndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
+                writer.addDocument(new Document());
+                writer.commit();
+            }
+            SizeTrackingOneMerge merge = newMerge(SegmentInfos.readLatestCommit(dir).info(0));
+
+            AtomicInteger earlyListenerNotifications = new AtomicInteger();
+            merge.addAbortListener(ActionListener.running(earlyListenerNotifications::incrementAndGet));
+            assertFalse(merge.isAborted());
+            assertThat(earlyListenerNotifications.get(), equalTo(0));
+
+            merge.setAborted();
+            assertTrue(merge.isAborted());
+            assertThat(earlyListenerNotifications.get(), equalTo(1));
+
+            // listeners that subscribe after the merge is flagged are notified on the spot
+            AtomicInteger lateListenerNotifications = new AtomicInteger();
+            merge.addAbortListener(ActionListener.running(lateListenerNotifications::incrementAndGet));
+            assertThat(lateListenerNotifications.get(), equalTo(1));
+
+            // flagging the merge again does not notify again
+            merge.setAborted();
+            assertThat(earlyListenerNotifications.get(), equalTo(1));
+            assertThat(lateListenerNotifications.get(), equalTo(1));
         }
     }
 

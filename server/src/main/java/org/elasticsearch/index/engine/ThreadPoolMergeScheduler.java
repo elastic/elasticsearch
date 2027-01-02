@@ -20,6 +20,7 @@ import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.store.RateLimitedIndexOutput;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.logging.Loggers;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -327,7 +328,12 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
     // exposed for tests
     // synchronized so that {@code #closed}, {@code #runningMergeTasks} and {@code #backloggedMergeTasks} are modified atomically
     synchronized Schedule schedule(MergeTask mergeTask) {
-        assert mergeTask.hasStartedRunning() == false;
+        if (mergeTask.hasStartedRunning()) {
+            assert mergeTask.isMergeAborted() : "only an aborted merge task can be queued while running";
+            // The merge task was already aborted out of band (i.e. not by the merge thread that took it off the queue), and aborting it
+            // again is a no-op.
+            return Schedule.ABORT;
+        }
         if (closed || tragedy != null) {
             // do not run or backlog tasks when closing the merge scheduler, instead abort them
             return Schedule.ABORT;
@@ -344,6 +350,15 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
             backloggedMergeTasks.add(mergeTask);
             return Schedule.BACKLOG;
         }
+    }
+
+    /**
+     * Marks the given merge task as started, in order to abort it, unless something else has already started to run or to abort it.
+     * This guarantees that a merge task is run or aborted exactly once, no matter how many times, or from where, it is aborted.
+     */
+    private synchronized boolean tryStartAbort(MergeTask mergeTask) {
+        return runningMergeTasks.containsKey(mergeTask.onGoingMerge.getMerge()) == false
+            && mergeTask.mergeStartTimeNS.compareAndSet(0L, System.nanoTime());
     }
 
     // exposed for tests
@@ -676,11 +691,17 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
          * MUST be invoked exactly once for evey {@link MergeTask}.
          * An aborted merge means that the segments involved will be made available
          * (by the {@link org.apache.lucene.index.IndexWriter}) to any subsequent merges.
+         * This can be invoked multiple times, and from any thread: it is a no-op if the merge task is running, or if it has already
+         * been aborted.
          */
         void abort() {
-            assert hasStartedRunning() == false;
-            assert ThreadPoolMergeScheduler.this.runningMergeTasks.containsKey(onGoingMerge.getMerge()) == false
-                : "cannot abort a merge task that's already running";
+            // An aborted merge task never takes up one of the slots for running merges. But it might have been re-enqueued from the
+            // backlog to take such a slot, so let another backlogged task have it. This is also the case for a task that has already
+            // been aborted (the no-op below), because that happens before a merge thread gets to it.
+            enqueueBackloggedTasks();
+            if (tryStartAbort(this) == false) {
+                return;
+            }
             if (verbose()) {
                 message(String.format(Locale.ROOT, "merge task %s aborted", this));
             }
@@ -693,10 +714,6 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
                 if (verbose()) {
                     message(String.format(Locale.ROOT, "merge task %s start abort", this));
                 }
-                // mark the merge task as running, even though the merge itself is aborted and the task will run for a brief time only
-                if (mergeStartTimeNS.compareAndSet(0L, System.nanoTime()) == false) {
-                    throw new IllegalStateException("The merge task is already started or aborted");
-                }
                 // This ensures {@code OneMerge#close} gets invoked.
                 // {@code IndexWriter} considers a merge as "running" once it has been pulled from the {@code MergeSource#getNextMerge},
                 // so in theory it's not enough to just call {@code MergeSource#onMergeFinished} on it (as for "pending" ones).
@@ -706,6 +723,29 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
                     message(String.format(Locale.ROOT, "merge task %s end abort", this));
                 }
                 mergeTaskDone(onGoingMerge);
+            }
+        }
+
+        /**
+         * Returns {@code true} if the merge of this task is flagged as aborted, whether by this task (see {@link #abort()}) or by
+         * something else, most notably by the {@link org.apache.lucene.index.IndexWriter} when it closes.
+         */
+        boolean isMergeAborted() {
+            return onGoingMerge.getMerge().isAborted();
+        }
+
+        /**
+         * Subscribes the given listener to be notified, once, when the merge of this task is flagged as aborted, whether by this task
+         * (see {@link #abort()}) or by something else, most notably by the {@link org.apache.lucene.index.IndexWriter} when it closes.
+         * The listener can be invoked while the {@code IndexWriter} lock is held, so it must return promptly, and must not block.
+         */
+        void addMergeAbortedListener(ActionListener<Void> listener) {
+            if (onGoingMerge.getMerge() instanceof SizeTrackingOneMerge sizeTrackingMerge) {
+                sizeTrackingMerge.addAbortListener(listener);
+            } else {
+                assert false
+                    : "merges must be wrapped in a SizeTrackingOneMerge (see InternalEngine#wrapMergePolicy) but got "
+                        + onGoingMerge.getMerge().getClass();
             }
         }
 

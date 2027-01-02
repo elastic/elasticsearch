@@ -11,11 +11,13 @@ package org.elasticsearch.index.engine;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.RelativeByteSizeValue;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -42,6 +44,7 @@ import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -229,6 +232,11 @@ public class ThreadPoolMergeExecutorService implements Closeable {
     private final AtomicIORate targetIORateBytesPerSec = new AtomicIORate(START_IO_RATE.getBytes());
     private final ExecutorService executorService;
     /**
+     * Aborts, out of band (i.e. NOT on a merge thread), the merge tasks whose merges got flagged as aborted while they were waiting,
+     * see {@link #abortMergeTaskOutOfBand}.
+     */
+    private final Executor outOfBandAbortExecutor;
+    /**
      * The maximum number of concurrently running merges, given the number of threads in the pool.
      */
     private final int maxConcurrentMerges;
@@ -258,6 +266,7 @@ public class ThreadPoolMergeExecutorService implements Closeable {
 
     private ThreadPoolMergeExecutorService(ThreadPool threadPool, ClusterSettings clusterSettings, NodeEnvironment nodeEnvironment) {
         this.executorService = threadPool.executor(ThreadPool.Names.MERGE);
+        this.outOfBandAbortExecutor = threadPool.generic();
         this.maxConcurrentMerges = threadPool.info(ThreadPool.Names.MERGE).getMax();
         // the intent here is to throttle down whenever we submit a task and no other task is running
         this.concurrentMergesFloorLimitForThrottling = 2;
@@ -306,12 +315,18 @@ public class ThreadPoolMergeExecutorService implements Closeable {
             }
             // then enqueue the merge task proper
             enqueueMergeTask(mergeTask);
+            // Whoever flags a merge as aborted (most notably the IndexWriter when it closes) most likely waits for the merge to finish,
+            // but the merge task might have to wait a long time for a merge thread (in the queue, behind other merges, or in its
+            // scheduler's backlog). So abort such a merge task elsewhere, without waiting for a merge thread.
+            mergeTask.addMergeAbortedListener(ActionListener.running(() -> abortMergeTaskOutOfBand(mergeTask)));
             return true;
         }
     }
 
     void reEnqueueBackloggedMergeTask(MergeTask mergeTask) {
-        assert mergeTask.hasStartedRunning() == false;
+        assert mergeTask.hasStartedRunning() == false || mergeTask.isMergeAborted();
+        // Note that the task might have been aborted out of band while it was backlogged. It is nevertheless enqueued, because every
+        // merge task must be eventually taken off the queue by one of the runnables on the merge thread pool.
         enqueueMergeTask(mergeTask);
     }
 
@@ -321,6 +336,35 @@ public class ThreadPoolMergeExecutorService implements Closeable {
         mergeEventListeners.forEach(l -> l.onMergeQueued(mergeTask.getOnGoingMerge(), mergeTask.getMergeMemoryEstimateBytes()));
         boolean added = queuedMergeTasks.enqueue(mergeTask);
         assert added;
+    }
+
+    /**
+     * Aborts the given merge task on a thread that is NOT a merge thread. The merge task is NOT removed from wherever it is waiting
+     * (the queue here, or the backlog of its merge scheduler). It is left to make its way to a merge thread, as any other merge task,
+     * which then goes through {@link #abortMergeTask}, where aborting the task again is a no-op (see {@link MergeTask#abort()}).
+     * This is invoked by whoever flags the merge as aborted, possibly while holding the {@code IndexWriter} lock, hence the fork.
+     */
+    private void abortMergeTaskOutOfBand(MergeTask mergeTask) {
+        if (mergeTask.hasStartedRunning()) {
+            // the merge is flagged as aborted by the task itself as it aborts, or while the task is running
+            return;
+        }
+        outOfBandAbortExecutor.execute(new AbstractRunnable() {
+            @Override
+            protected void doRun() {
+                mergeTask.abort();
+            }
+
+            @Override
+            public void onRejection(Exception e) {
+                // the node is shutting down, the merge task is left for the merge threads to abort
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                logger.warn("failed to abort merge task out of band", e);
+            }
+        });
     }
 
     public boolean allDone() {
@@ -407,9 +451,10 @@ public class ThreadPoolMergeExecutorService implements Closeable {
     }
 
     void abortMergeTask(MergeTask mergeTask) {
-        assert mergeTask.hasStartedRunning() == false;
+        assert mergeTask.hasStartedRunning() == false || mergeTask.isMergeAborted();
         assert runningMergeTasks.contains(mergeTask) == false;
         try {
+            // this is a no-op if the merge task has already been aborted out of band, see {@link #abortMergeTaskOutOfBand}
             mergeTask.abort();
         } finally {
             if (mergeTask.supportsIOThrottling()) {

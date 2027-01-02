@@ -478,3 +478,8 @@ tests:
   - :x-pack:plugin:security:internalClusterTest
   method: testGetMappings
   issue: https://github.com/elastic/elasticsearch/issues/172006
+- class: org.elasticsearch.xpack.slm.SLMSnapshotBlockingIntegTests
+  tasks:
+  - :x-pack:plugin:slm:internalClusterTest
+  method: testRetentionWhileSnapshotInProgress
+  issue: https://github.com/elastic/elasticsearch/issues/172030

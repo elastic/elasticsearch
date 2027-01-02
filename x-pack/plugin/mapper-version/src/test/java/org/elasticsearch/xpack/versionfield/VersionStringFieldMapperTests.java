@@ -23,6 +23,7 @@ import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperTestCase;
 import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SourceToParse;
@@ -154,10 +155,10 @@ public class VersionStringFieldMapperTests extends MapperTestCase {
     }
 
     public void testColumnarKeepsArrayOrder() throws IOException {
-        DocumentMapper mapper = columnarDocumentMapper(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER);
-        assertThat(mapper.mappers().getMapper("field").getOffsetFieldName(), equalTo("field.offsets"));
+        MapperService mapperService = columnarMapperService(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER);
+        assertThat(mapperService.documentMapper().mappers().getMapper("field").getOffsetFieldName(), equalTo("field.offsets"));
         assertThat(
-            syntheticSource(mapper, b -> b.array("field", "9.6.2", "4.8.7", "4.8.7", "1.2.7")),
+            syntheticSource(mapperService, b -> b.array("field", "9.6.2", "4.8.7", "4.8.7", "1.2.7")),
             equalTo("{\"field\":[\"9.6.2\",\"4.8.7\",\"4.8.7\",\"1.2.7\"]}")
         );
     }
@@ -167,21 +168,21 @@ public class VersionStringFieldMapperTests extends MapperTestCase {
      * deduplicated.
      */
     public void testColumnarBeforeArrayOrderSortsValues() throws IOException {
-        DocumentMapper mapper = columnarDocumentMapper(
+        MapperService mapperService = columnarMapperService(
             IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER)
         );
-        assertNull(mapper.mappers().getMapper("field").getOffsetFieldName());
-        ParsedDocument doc = mapper.parse(source(b -> b.array("field", "9.6.2", "4.8.7", "4.8.7", "1.2.7")));
+        assertNull(mapperService.documentMapper().mappers().getMapper("field").getOffsetFieldName());
+        ParsedDocument doc = mapperService.documentMapper().parse(source(b -> b.array("field", "9.6.2", "4.8.7", "4.8.7", "1.2.7")));
         assertThat(doc.rootDoc().getFields("field.offsets"), empty());
         assertThat(
-            syntheticSource(mapper, b -> b.array("field", "9.6.2", "4.8.7", "4.8.7", "1.2.7")),
+            syntheticSource(mapperService, b -> b.array("field", "9.6.2", "4.8.7", "4.8.7", "1.2.7")),
             equalTo("{\"field\":[\"1.2.7\",\"4.8.7\",\"9.6.2\"]}")
         );
     }
 
-    private DocumentMapper columnarDocumentMapper(IndexVersion version) throws IOException {
+    private MapperService columnarMapperService(IndexVersion version) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        return createMapperService(version, settings, fieldMapping(this::minimalMapping)).documentMapper();
+        return createMapperService(version, settings, fieldMapping(this::minimalMapping));
     }
 
     @Override

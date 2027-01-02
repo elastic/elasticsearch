@@ -409,11 +409,11 @@ public class MatchOnlyTextFieldMapperTests extends MapperTestCase {
             b.startObject("field2").field("type", "match_only_text").endObject();
         });
         var settings = Settings.builder().put("index.mapping.source.mode", "synthetic").build();
-        DocumentMapper mapper = createMapperService(IndexVersions.UPGRADE_TO_LUCENE_10_2_2, settings, () -> true, mappings)
-            .documentMapper();
+        MapperService mapperService = createMapperService(IndexVersions.UPGRADE_TO_LUCENE_10_2_2, settings, () -> true, mappings);
+        DocumentMapper mapper = mapperService.documentMapper();
 
         try (Directory directory = newDirectory()) {
-            RandomIndexWriter iw = indexWriterForSyntheticSource(directory);
+            RandomIndexWriter iw = indexWriterForSyntheticSource(mapperService, directory);
 
             LuceneDocument document = new LuceneDocument();
             document.add(new StringField("field1", "foo", Field.Store.NO));
@@ -865,11 +865,11 @@ public class MatchOnlyTextFieldMapperTests extends MapperTestCase {
             true
         );
         for (Map.Entry<IndexVersion, Boolean> nullKept : nullKeptByVersion.entrySet()) {
-            DocumentMapper mapper = createMapperService(
+            MapperService mapper = createMapperService(
                 nullKept.getKey(),
                 settings,
                 mapping(b -> b.startObject("field").field("type", "match_only_text").field("doc_values", true).endObject())
-            ).documentMapper();
+            );
 
             // Duplicate v2 and an interleaved null: sorted-deduped doc-values order would reorder/collapse them; the in-order binary doc
             // values must restore arrival order and the duplicate.

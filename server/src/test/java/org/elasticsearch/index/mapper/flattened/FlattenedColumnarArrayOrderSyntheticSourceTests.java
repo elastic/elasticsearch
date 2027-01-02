@@ -15,7 +15,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
-import org.elasticsearch.index.mapper.DocumentMapper;
+import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.test.WildcardFieldMaskingReader;
@@ -36,7 +36,7 @@ import java.util.Set;
  */
 public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServiceTestCase {
 
-    private DocumentMapper columnarMapper() throws IOException {
+    private MapperService columnarMapper() throws IOException {
         return columnarMapper(IndexVersion.current());
     }
 
@@ -45,13 +45,13 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
         return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS);
     }
 
-    private DocumentMapper columnarMapper(IndexVersion version) throws IOException {
+    private MapperService columnarMapper(IndexVersion version) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
         return createMapperService(
             version,
             settings,
             mapping(b -> b.startObject("field").field("type", "flattened").field("preserve_leaf_arrays", "exact").endObject())
-        ).documentMapper();
+        );
     }
 
     /**
@@ -75,7 +75,7 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
     // --- metadata ---
 
     public void testStoresArrayValuesInOrder() throws IOException {
-        var mapper = columnarMapper();
+        var mapper = columnarMapper().documentMapper();
         var fieldMapper = mapper.mappers().getMapper("field");
         assertTrue("flattened columnar path must store array values in order", fieldMapper.storesArrayValuesInOrder());
         assertNull("flattened columnar path must not use an offsets sidecar field", fieldMapper.getOffsetFieldName());
@@ -119,7 +119,7 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
     public void testNullValueReplacesNulls() throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
         for (IndexVersion version : List.of(IndexVersion.current(), legacyVersion())) {
-            DocumentMapper mapper = createMapperService(
+            MapperService mapper = createMapperService(
                 version,
                 settings,
                 mapping(
@@ -129,7 +129,7 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
                         .field("null_value", "NA")
                         .endObject()
                 )
-            ).documentMapper();
+            );
             assertEquals(
                 version.toString(),
                 """
@@ -249,7 +249,7 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
 
     public void testIgnoreAboveIsNoOpValuesStayInDocumentOrder() throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        DocumentMapper mapper = createMapperService(
+        MapperService mapper = createMapperService(
             settings,
             mapping(
                 b -> b.startObject("field")
@@ -258,7 +258,7 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
                     .field("ignore_above", 3)
                     .endObject()
             )
-        ).documentMapper();
+        );
         assertEquals(
             """
                 {"field":{"k":["cc","aaaa","bb"]}}""",
@@ -273,7 +273,7 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
         // When every value for a key exceeds ignore_above, the key does not appear in slotsByKey at all.
         // The ArrayOrderKeyedValueProducer union of slotsByKey and ignoredByKey must still emit the key.
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        DocumentMapper mapper = createMapperService(
+        MapperService mapper = createMapperService(
             settings,
             mapping(
                 b -> b.startObject("field")
@@ -282,7 +282,7 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
                     .field("ignore_above", 3)
                     .endObject()
             )
-        ).documentMapper();
+        );
         assertEquals("""
             {"field":{"k":"toolong"}}""", syntheticSource(mapper, b -> b.startObject("field").field("k", "toolong").endObject()));
     }

@@ -7,12 +7,14 @@
 
 package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.index.query.RangeQueryBuilder;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.RemoteTransportException;
@@ -21,6 +23,7 @@ import org.elasticsearch.xpack.core.esql.action.EsqlClusterInfo;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.core.esql.action.EsqlResponse;
 import org.elasticsearch.xpack.core.ml.datafeed.SearchInterval;
+import org.elasticsearch.xpack.core.ml.job.messages.Messages;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
 import org.elasticsearch.xpack.ml.datafeed.LinkedClusterState;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor.DataSummary;
@@ -37,7 +40,9 @@ import java.util.function.BiFunction;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -239,6 +244,175 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         assertThat(extractor.getIncompleteSearchInterval().isPresent(), equalTo(false));
     }
 
+    public void testBreakerOnMultiBucketWindowFallsBack() throws IOException {
+        // The summary sizes the first window to the whole range, which trips the breaker. Each trip halves the window and the second
+        // one caps later windows at one bucket. The empty bucket 0 is skipped.
+        FakeEsql esql = new FakeEsql((start, end) -> {
+            if (end - start > SPAN) {
+                throw new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
+            }
+            return start < SPAN ? List.of() : List.of(start);
+        });
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 4 * SPAN, 10_000);
+
+        Result second = extractor.next();
+        Result third = extractor.next();
+        Result fourth = extractor.next();
+
+        assertThat(
+            esql.reads,
+            contains(
+                new SearchInterval(0, 4 * SPAN),
+                new SearchInterval(0, 2 * SPAN),
+                new SearchInterval(0, SPAN),
+                new SearchInterval(SPAN, 2 * SPAN),
+                new SearchInterval(2 * SPAN, 3 * SPAN),
+                new SearchInterval(3 * SPAN, 4 * SPAN)
+            )
+        );
+        assertThat(times(second), contains(SPAN));
+        assertThat(times(third), contains(2 * SPAN));
+        assertThat(times(fourth), contains(3 * SPAN));
+        assertThat(extractor.hasNext(), equalTo(false));
+        assertThat(extractor.getIncompleteSearchInterval().isPresent(), equalTo(false));
+    }
+
+    public void testBreakerShouldCapLaterWindowsAtHalfTheTrippedWidth() throws IOException {
+        FakeEsql esql = new FakeEsql((start, end) -> {
+            if (end - start > SPAN) {
+                throw new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
+            }
+            return List.of(start);
+        });
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 2000 * SPAN, 10_000);
+
+        while (extractor.hasNext()) {
+            extractor.next();
+        }
+
+        // Sparse buckets regrow the window after every read, so only the cap keeps wide reads from tripping again and again. Each
+        // trip halves the cap, which takes about 11 trips for 2000 buckets. The cap then doubles back after a growing number of reads,
+        // so a trip that always repeats comes back about once every 1024 reads, and 2000 reads add one or two more.
+        long wideReads = esql.reads.stream().filter(r -> r.endMs() - r.startMs() > SPAN).count();
+        assertThat(wideReads, greaterThan(1L));
+        assertThat(wideReads, lessThanOrEqualTo(12L));
+    }
+
+    public void testBreakerOnSingleBucketShouldReadInHalves() throws IOException {
+        List<Long> times = List.of(100L, 300_000L, 500_000L, 800_000L);
+        long limit = SPAN / 4;
+        FakeEsql esql = new FakeEsql((start, end) -> {
+            if (end - start > limit) {
+                throw new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
+            }
+            return times.stream().filter(time -> time >= start && time < end).toList();
+        });
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, SPAN, 1, 10_000);
+
+        assertThat(readAllTimes(extractor), equalTo(times));
+        assertThat(
+            esql.reads,
+            contains(
+                new SearchInterval(0, SPAN),
+                new SearchInterval(0, SPAN / 2),
+                new SearchInterval(0, SPAN / 4),
+                new SearchInterval(SPAN / 4, SPAN / 2),
+                // The queued sibling [SPAN / 2, SPAN) is longer than the cap, so it is cut before it can trip again.
+                new SearchInterval(SPAN / 2, 3 * SPAN / 4),
+                new SearchInterval(3 * SPAN / 4, SPAN)
+            )
+        );
+        assertThat(extractor.getIncompleteSearchInterval().isPresent(), equalTo(false));
+    }
+
+    public void testBreakerCapShouldGrowBackAfterSuccessfulReads() throws IOException {
+        // Node memory pressure trips the first 6 reads: 100, 50, 25, 12, 6 and 3 buckets, so the cap falls to one bucket. The
+        // pressure then ends. The cap must not keep the remaining buckets at one bucket forever.
+        int[] reads = { 0 };
+        FakeEsql esql = new FakeEsql((start, end) -> {
+            if (reads[0]++ < 6) {
+                throw new CircuitBreakingException("[parent] Data too large", CircuitBreaker.Durability.TRANSIENT);
+            }
+            return List.of(start);
+        });
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 100 * SPAN, 10_000);
+
+        while (extractor.hasNext()) {
+            extractor.next();
+        }
+
+        long widestAfterTrips = esql.reads.stream().skip(6).mapToLong(r -> r.endMs() - r.startMs()).max().getAsLong();
+        assertThat(widestAfterTrips, greaterThan(SPAN));
+    }
+
+    public void testBreakerOnSingleBucketFailsOnce() {
+        CircuitBreakingException breaker = new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
+        RemoteTransportException wrapper = new RemoteTransportException("wrapper", breaker);
+        FakeEsql esql = new FakeEsql((start, end) -> { throw wrapper; });
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 2 * SPAN, 10_000);
+
+        ElasticsearchStatusException e = expectThrows(ElasticsearchStatusException.class, extractor::next);
+
+        assertThat(e.status(), equalTo(RestStatus.TOO_MANY_REQUESTS));
+        assertThat(e.getCause(), equalTo(wrapper));
+        assertThat(
+            e.getMessage(),
+            equalTo(Messages.getMessage(Messages.DATAFEED_ESQL_WINDOW_MEMORY, Instant.ofEpochMilli(0), Instant.ofEpochMilli(SPAN)))
+        );
+        assertThat(esql.reads, contains(new SearchInterval(0, 2 * SPAN), new SearchInterval(0, SPAN)));
+        assertThat(extractor.getIncompleteSearchInterval().isPresent(), equalTo(false));
+    }
+
+    public void testSummaryBreakerShouldReadFromStartWithoutSkip() throws IOException {
+        FakeEsql esql = new FakeEsql((start, end) -> List.of(start));
+        esql.summaryFailure = new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 4 * SPAN, 10_000);
+
+        Result first = extractor.next();
+
+        assertThat(esql.reads, contains(new SearchInterval(0, SPAN)));
+        assertThat(times(first), contains(0L));
+    }
+
+    public void testSummaryBreakerShouldMakeGapProbesWaitLonger() throws IOException {
+        FakeEsql esql = new FakeEsql((start, end) -> List.of());
+        esql.summaryFailure = new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 16 * SPAN, SPAN, SPAN, 10_000);
+
+        while (extractor.hasNext()) {
+            extractor.next();
+        }
+
+        // A maximum span of one bucket keeps the 16 empty windows apart. The summary and the probes after windows 1, 5 and 13 trip, and
+        // each trip doubles the wait.
+        assertThat(esql.reads.size(), equalTo(16));
+        assertThat(esql.summaryReads.size(), equalTo(4));
+    }
+
+    public void testBreakerOnRealTimeWindowOverTwoBucketsSplitsAtTheBucketBoundary() throws IOException {
+        long start = SPAN / 2;
+        long end = SPAN + SPAN / 2;
+        FakeEsql esql = new FakeEsql((startMs, endMs) -> {
+            long startBucket = Math.floorDiv(startMs, SPAN);
+            long endBucket = Math.floorDiv(endMs - 1, SPAN);
+            if (startBucket != endBucket) {
+                throw new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
+            }
+            return List.of(startMs);
+        });
+        EsqlWindowedDataExtractor extractor = extractor(esql, start, end, 10_000);
+
+        Result firstHalf = extractor.next();
+        Result secondHalf = extractor.next();
+
+        assertThat(esql.summaryReads, empty());
+        assertThat(esql.reads, contains(new SearchInterval(start, end), new SearchInterval(start, SPAN), new SearchInterval(SPAN, end)));
+        assertThat(times(firstHalf), contains(start));
+        assertThat(times(secondHalf), contains(SPAN));
+        assertThat(extractor.hasNext(), equalTo(false));
+        assertThat(extractor.getIncompleteSearchInterval().isPresent(), equalTo(false));
+    }
+
     public void testSparseLookbackShouldSkipAnInteriorGapAndTheTrailingGap() throws IOException {
         long day = 86_400_000L;
         FakeEsql esql = rawRows(List.of(100L, day + 100));
@@ -281,14 +455,16 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         expectThrows(ResourceNotFoundException.class, () -> readAllTimes(extractor));
     }
 
-    public void testBreakerInAGapProbeShouldStopProbingAndKeepReading() throws IOException {
+    public void testBreakerInAGapProbeShouldBackOffAndKeepReading() throws IOException {
         FakeEsql esql = rawRows(List.of(100L, 3 * SPAN + 100));
         esql.rangeSummary = true;
         esql.breakerFromSummary = 2;
         EsqlWindowedDataExtractor extractor = extractor(esql, 0, 4 * SPAN, 1000, 1, 10_000);
 
         assertThat(readAllTimes(extractor), equalTo(List.of(100L, 3 * SPAN + 100)));
-        assertThat(esql.summaryReads.size(), equalTo(2));
+        // 2,700 empty windows of 1 second lie between the rows. The wait doubles on each trip, so the probes stay near a dozen.
+        assertThat(esql.summaryReads.size(), greaterThan(2));
+        assertThat(esql.summaryReads.size(), lessThanOrEqualTo(12));
     }
 
     public void testRealtimeCycleLongerThanAJobBucketShouldBeOneQuery() throws IOException {
@@ -391,6 +567,7 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         final BiFunction<Long, Long, List<Long>> timesForWindow;
         DataSummary summary;
         boolean noSummary;
+        RuntimeException summaryFailure;
         /** Answers each summary query from the rows of its own range, like a real probe, instead of from {@link #summary}. */
         boolean rangeSummary;
         String query = QUERY;
@@ -446,6 +623,9 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         }
 
         private EsqlQueryResponse summaryResponse(long from, long to, boolean skipped) {
+            if (summaryFailure != null) {
+                throw summaryFailure;
+            }
             if (noSummary) {
                 throw new AssertionError("no summary expected");
             }

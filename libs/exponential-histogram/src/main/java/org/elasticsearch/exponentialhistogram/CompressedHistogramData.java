@@ -25,13 +25,14 @@ import org.apache.lucene.util.BitUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
 
-import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 
 import static org.elasticsearch.exponentialhistogram.ExponentialHistogram.MAX_SCALE;
 import static org.elasticsearch.exponentialhistogram.ExponentialHistogram.MIN_SCALE;
+import static org.elasticsearch.exponentialhistogram.ExponentialScaleUtils.compareExponentiallyScaledValues;
+import static org.elasticsearch.exponentialhistogram.ExponentialScaleUtils.reduceScale;
 
 /**
  * Encodes the data of an exponential histogram in a compact format as byte array.
@@ -95,20 +96,28 @@ final class CompressedHistogramData {
         this.encodedData = data.bytes;
         this.dataOffset = data.offset;
         this.dataLength = data.length;
-        AccessibleByteArrayStreamInput input = new AccessibleByteArrayStreamInput(data.bytes, data.offset, data.length);
-
-        int scaleWithFlags = input.read();
+        int pos = data.offset;
+        int scaleWithFlags = data.bytes[pos++] & 0xFF;
         this.scale = (scaleWithFlags & SCALE_MASK) - SCALE_OFFSET;
         boolean hasNegativeBuckets = (scaleWithFlags & HAS_NEGATIVE_BUCKETS_FLAG) != 0;
 
         negativeBucketsLength = 0;
         if (hasNegativeBuckets) {
-            negativeBucketsLength = (int) input.readVLong();
+            byte b = data.bytes[pos++];
+            long len = b & 0x7FL;
+            if (b < 0) {
+                int shift = 7;
+                do {
+                    b = data.bytes[pos++];
+                    len |= (b & 0x7FL) << shift;
+                    shift += 7;
+                } while (b < 0);
+            }
+            negativeBucketsLength = (int) len;
         }
 
-        negativeBucketsStart = input.getPosition();
-        input.skip(negativeBucketsLength);
-        positiveBucketsLength = input.available();
+        negativeBucketsStart = pos;
+        positiveBucketsLength = (data.offset + data.length) - (pos + negativeBucketsLength);
     }
 
     static void write(OutputStream output, int scale, BucketIterator negativeBuckets, BucketIterator positiveBuckets) throws IOException {
@@ -153,6 +162,143 @@ final class CompressedHistogramData {
         return new BucketsDecoder(negativeBucketsStart + negativeBucketsLength, positiveBucketsLength);
     }
 
+    /**
+     * Attempts to add all buckets of this compressed histogram into {@code target} in place without allocating iterators.
+     *
+     * @return the total bucket count added (&ge; 0) if all buckets existed in {@code target} and were added in place,
+     *         or {@code -1} if a bucket could not be added in place and {@code merger.mergeRemaining} was invoked instead.
+     */
+    long tryAddInPlace(FixedCapacityExponentialHistogram target, CompressedExponentialHistogram toAdd, ExponentialHistogramMerger merger) {
+        int targetScale = target.scale();
+        int scaleReduction = this.scale - targetScale;
+        assert scaleReduction >= 0;
+        ZeroBucket targetZb = target.zeroBucket();
+        boolean checkZeroOverlap = targetZb.isMinimalThreshold() == false;
+        long addedValueCount = 0;
+
+        if (negativeBucketsLength > 0) {
+            long negAdded = tryAddRangeInPlace(
+                target,
+                toAdd,
+                merger,
+                negativeBucketsStart,
+                negativeBucketsStart + negativeBucketsLength,
+                false,
+                targetScale,
+                scaleReduction,
+                targetZb,
+                checkZeroOverlap
+            );
+            if (negAdded < 0) {
+                return -1;
+            }
+            addedValueCount += negAdded;
+        }
+
+        if (positiveBucketsLength > 0) {
+            int posStart = negativeBucketsStart + negativeBucketsLength;
+            long posAdded = tryAddRangeInPlace(
+                target,
+                toAdd,
+                merger,
+                posStart,
+                posStart + positiveBucketsLength,
+                true,
+                targetScale,
+                scaleReduction,
+                targetZb,
+                checkZeroOverlap
+            );
+            if (posAdded < 0) {
+                return -1;
+            }
+            addedValueCount += posAdded;
+        }
+
+        return addedValueCount;
+    }
+
+    private long tryAddRangeInPlace(
+        FixedCapacityExponentialHistogram target,
+        CompressedExponentialHistogram toAdd,
+        ExponentialHistogramMerger merger,
+        int startOffset,
+        int limit,
+        boolean isPositive,
+        int targetScale,
+        int scaleReduction,
+        ZeroBucket targetZb,
+        boolean checkZeroOverlap
+    ) {
+        AccessibleByteArrayStreamInput input = new AccessibleByteArrayStreamInput(encodedData, startOffset, limit - startOffset);
+        long rawIndex = input.readZLong() - 1;
+        int lo = target.rangeStartSlot(isPositive);
+        int end = target.rangeEndSlot(isPositive);
+        long addedCount = 0;
+        boolean anyMutated = false;
+        boolean checkFirst = checkZeroOverlap;
+
+        while (input.available() > 0) {
+            rawIndex++;
+            long countOrSkip = input.readZLong();
+            long count;
+            if (countOrSkip < 0) {
+                rawIndex += -countOrSkip;
+                count = input.readZLong();
+            } else {
+                count = countOrSkip;
+            }
+            assert count > 0;
+
+            long idx = reduceScale(rawIndex, scaleReduction);
+            if (checkFirst) {
+                checkFirst = false;
+                if (compareExponentiallyScaledValues(idx, targetScale, targetZb.index(), targetZb.scale()) < 0) {
+                    finishViaFallback(target, toAdd, merger, isPositive, anyMutated, rawIndex, count, input.getPosition(), limit);
+                    return -1;
+                }
+            }
+
+            int slot = target.findBucketSlot(idx, lo, end);
+            if (slot < 0) {
+                finishViaFallback(target, toAdd, merger, isPositive, anyMutated, rawIndex, count, input.getPosition(), limit);
+                return -1;
+            }
+
+            target.addCountAtSlot(slot, count);
+            anyMutated = true;
+            addedCount += count;
+            lo = scaleReduction == 0 ? slot + 1 : slot;
+        }
+
+        if (anyMutated) {
+            target.invalidateCachedCountsSum(isPositive);
+        }
+        return addedCount;
+    }
+
+    private void finishViaFallback(
+        FixedCapacityExponentialHistogram target,
+        CompressedExponentialHistogram toAdd,
+        ExponentialHistogramMerger merger,
+        boolean isPositive,
+        boolean anyMutated,
+        long currentIndex,
+        long currentCount,
+        int nextPos,
+        int limit
+    ) {
+        if (anyMutated) {
+            target.invalidateCachedCountsSum(isPositive);
+        }
+        CopyableBucketIterator remaining = toAdd.wrapDecoder(new BucketsDecoder(currentIndex, currentCount, nextPos, limit));
+        if (isPositive) {
+            merger.mergeRemaining(target, toAdd, ExponentialHistogram.empty().negativeBuckets().iterator(), remaining);
+        } else {
+            merger.mergeRemaining(target, toAdd, remaining, toAdd.positiveBuckets().iterator());
+        }
+    }
+
     final class BucketsDecoder {
 
         private long currentIndex;
@@ -175,6 +321,12 @@ final class CompressedHistogramData {
                 // no data means we are iterating over an empty set of buckets
                 markEndReached();
             }
+        }
+
+        private BucketsDecoder(long currentIndex, long currentCount, int nextPos, int limit) {
+            this.currentIndex = currentIndex;
+            this.currentCount = currentCount;
+            this.bucketsStreamInput = new AccessibleByteArrayStreamInput(encodedData, nextPos, limit - nextPos);
         }
 
         private BucketsDecoder(BucketsDecoder toCopy) {
@@ -275,10 +427,16 @@ final class CompressedHistogramData {
 
     }
 
-    private static class AccessibleByteArrayStreamInput extends ByteArrayInputStream {
+    private static final class AccessibleByteArrayStreamInput {
+
+        private final byte[] buf;
+        private int pos;
+        private final int limit;
 
         AccessibleByteArrayStreamInput(byte[] buf, int offset, int length) {
-            super(buf, offset, length);
+            this.buf = buf;
+            this.pos = offset;
+            this.limit = offset + length;
         }
 
         int getPosition() {
@@ -286,7 +444,11 @@ final class CompressedHistogramData {
         }
 
         int getLimit() {
-            return this.count;
+            return limit;
+        }
+
+        int available() {
+            return limit - pos;
         }
 
         long readZLong() {
@@ -294,52 +456,52 @@ final class CompressedHistogramData {
         }
 
         long readVLong() {
-            byte b = (byte) read();
+            byte b = buf[pos++];
+            if (b >= 0) {
+                return b;
+            }
             long i = b & 0x7FL;
-            if ((b & 0x80) == 0) {
-                return i;
-            }
-            b = (byte) read();
+            b = buf[pos++];
             i |= (b & 0x7FL) << 7;
-            if ((b & 0x80) == 0) {
+            if (b >= 0) {
                 return i;
             }
-            b = (byte) read();
+            b = buf[pos++];
             i |= (b & 0x7FL) << 14;
-            if ((b & 0x80) == 0) {
+            if (b >= 0) {
                 return i;
             }
-            b = (byte) read();
+            b = buf[pos++];
             i |= (b & 0x7FL) << 21;
-            if ((b & 0x80) == 0) {
+            if (b >= 0) {
                 return i;
             }
-            b = (byte) read();
+            b = buf[pos++];
             i |= (b & 0x7FL) << 28;
-            if ((b & 0x80) == 0) {
+            if (b >= 0) {
                 return i;
             }
-            b = (byte) read();
+            b = buf[pos++];
             i |= (b & 0x7FL) << 35;
-            if ((b & 0x80) == 0) {
+            if (b >= 0) {
                 return i;
             }
-            b = (byte) read();
+            b = buf[pos++];
             i |= (b & 0x7FL) << 42;
-            if ((b & 0x80) == 0) {
+            if (b >= 0) {
                 return i;
             }
-            b = (byte) read();
+            b = buf[pos++];
             i |= (b & 0x7FL) << 49;
-            if ((b & 0x80) == 0) {
+            if (b >= 0) {
                 return i;
             }
-            b = (byte) read();
+            b = buf[pos++];
             i |= ((b & 0x7FL) << 56);
-            if ((b & 0x80) == 0) {
+            if (b >= 0) {
                 return i;
             }
-            b = (byte) read();
+            b = buf[pos++];
             if (b != 0 && b != 1) {
                 throw new IllegalStateException("Broken VLong detected");
             }

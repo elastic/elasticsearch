@@ -178,6 +178,10 @@ public final class ZeroBucket {
         return isIndexBased;
     }
 
+    boolean isMinimalThreshold() {
+        return index == MINIMAL_EMPTY.index && scale == MINIMAL_EMPTY.scale;
+    }
+
     /**
      * Merges this zero bucket with another one.
      * <ul>

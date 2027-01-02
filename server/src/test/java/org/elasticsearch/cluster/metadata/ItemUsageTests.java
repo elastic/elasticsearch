@@ -49,7 +49,18 @@ public class ItemUsageTests extends AbstractWireTestCase<ItemUsage> {
 
     @Override
     protected ItemUsage mutateInstance(ItemUsage instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        List<String> indices = instance.getIndices() == null ? null : List.copyOf(instance.getIndices());
+        List<String> dataStreams = instance.getDataStreams() == null ? null : List.copyOf(instance.getDataStreams());
+        List<String> composableTemplates = instance.getComposableTemplates() == null
+            ? null
+            : List.copyOf(instance.getComposableTemplates());
+        switch (between(0, 2)) {
+            case 0 -> indices = indices == null ? List.of(randomAlphaOfLengthBetween(2, 10)) : null;
+            case 1 -> dataStreams = dataStreams == null ? List.of(randomAlphaOfLengthBetween(2, 10)) : null;
+            case 2 -> composableTemplates = composableTemplates == null ? List.of(randomAlphaOfLengthBetween(2, 10)) : null;
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return new ItemUsage(indices, dataStreams, composableTemplates);
     }
 
     // We test this in a unit test and not a yml test because it is not required by API,

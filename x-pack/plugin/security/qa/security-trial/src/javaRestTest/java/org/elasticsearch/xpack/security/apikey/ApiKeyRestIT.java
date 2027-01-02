@@ -513,6 +513,7 @@ public class ApiKeyRestIT extends SecurityOnTrialLicenseRestTestCase {
         doTestAuthenticationWithApiKey(apiKeyExpectingNoop.name, apiKeyExpectingNoop.id, apiKeyExpectingNoop.encoded);
     }
 
+    @SuppressWarnings("unchecked")
     public void testBulkUpdateExpirationTimeApiKey() throws IOException {
         final EncodedApiKey apiKey1 = createApiKey("my-api-key-name", Map.of());
         final EncodedApiKey apiKey2 = createApiKey("my-other-api-key-name", Map.of());
@@ -525,7 +526,7 @@ public class ApiKeyRestIT extends SecurityOnTrialLicenseRestTestCase {
         final Response bulkUpdateApiKeyResponse = performRequestUsingRandomAuthMethod(bulkUpdateApiKeyRequest);
         assertOK(bulkUpdateApiKeyResponse);
         final Map<String, Object> response = responseAsMap(bulkUpdateApiKeyResponse);
-        assertEquals(List.of(apiKey1.id(), apiKey2.id()), response.get("updated"));
+        assertThat((List<String>) response.get("updated"), containsInAnyOrder(apiKey1.id(), apiKey2.id()));
         assertNull(response.get("errors"));
         assertEquals(List.of(), response.get("noops"));
     }

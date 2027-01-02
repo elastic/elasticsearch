@@ -420,12 +420,12 @@ Each layout below uses [composite path segments](#composite-path-segments) and r
 | Layout | Example folder | `resource` | `partition_path` | Recommended `partition_types` |
 |---|---|---|---|---|
 | **ISO date** | `2026-08-29/` | `s3://logs-bucket/logs/*/*.parquet` | `{year}-{month}-{day}` | `year:integer, month:integer, day:integer` |
-| **ISO date + hour** | `2026-08-29/14/` | `s3://logs-bucket/logs/*/*/*.parquet` | `{year}-{month}-{day}/{hour}` | `year:integer, month:integer, day:integer, hour:integer` |
-| **ISO dash datetime** | `2026-08-29-14/` | `s3://logs-bucket/logs/*/*.parquet` | `{year}-{month}-{day}-{hour}` | `year:integer, month:integer, day:integer, hour:integer` |
+| **ISO date and hour** | `2026-08-29/14/` | `s3://logs-bucket/logs/*/*/*.parquet` | `{year}-{month}-{day}/{hour}` | `year:integer, month:integer, day:integer, hour:integer` |
+| **ISO date-hour** | `2026-08-29-14/` | `s3://logs-bucket/logs/*/*.parquet` | `{year}-{month}-{day}-{hour}` | `year:integer, month:integer, day:integer, hour:integer` |
 | **Compact date** | `20260829/` | `s3://logs-bucket/logs/*/*.parquet` | `{year}{month}{day}` | `year:integer, month:integer, day:integer` |
 | **Keyed ISO date** | `dt=2026-08-29/` | `s3://logs-bucket/logs/dt=*/*.parquet` | `dt={year}-{month}-{day}` | `year:integer, month:integer, day:integer` |
-| **Keyed ISO datetime** | `dt=2026-08-29/hour=14/` | `s3://logs-bucket/logs/dt=*/hour=*/*.parquet` | `dt={year}-{month}-{day}/hour={hour}` | `year:integer, month:integer, day:integer, hour:integer` |
-| **Mixed keyed + slash date** | `env=prod/2026/08/29/` | `s3://logs-bucket/logs/env=*/*/*/*/*.parquet` | `env={env}/{year}/{month}/{day}` | `env:keyword, year:integer, month:integer, day:integer` |
+| **Keyed ISO date and hour** | `dt=2026-08-29/hour=14/` | `s3://logs-bucket/logs/dt=*/hour=*/*.parquet` | `dt={year}-{month}-{day}/hour={hour}` | `year:integer, month:integer, day:integer, hour:integer` |
+| **Mixed keyed and slash date** | `env=prod/2026/08/29/` | `s3://logs-bucket/logs/env=*/*/*/*/*.parquet` | `env={env}/{year}/{month}/{day}` | `env:keyword, year:integer, month:integer, day:integer` |
 
 **Keyed ISO date with `partition_types` and optional `partition_spec`:**
 

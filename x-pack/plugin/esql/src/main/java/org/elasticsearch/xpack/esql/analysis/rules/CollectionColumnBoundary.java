@@ -95,6 +95,7 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
             ? valueColumns(plan)
             : Map.of();
         LogicalPlan withChildren = withChildrenToRead(plan, values, context.configuration());
+        withChildren.forEachUp(LimitBy.class, CollectionColumnBoundary::checkGroupingsHoldValues);
         // DEDUP chose its keys while a collection column could not say yet whether it holds a value
         return withChildren.transformUp(Dedup.class, dedup -> new Dedup(dedup.source(), dedup.child()));
     }
@@ -562,6 +563,18 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
             return;
         }
         plan.forEachExpression(Attribute.class, attribute -> failIfCollectionColumn(attribute, expanded));
+    }
+
+    /**
+     * Rejects a grouping of {@code limitBy} that is a collection column holding no value, see {@link Attribute#isAlwaysNull}: it is
+     * {@code null} in every row, so it tells no rows apart.
+     */
+    private static void checkGroupingsHoldValues(LimitBy limitBy) {
+        for (Expression grouping : limitBy.groupings()) {
+            if (grouping instanceof Attribute attribute && attribute.isAlwaysNull()) {
+                failIfCollectionColumn(attribute, Set.of());
+            }
+        }
     }
 
     /**

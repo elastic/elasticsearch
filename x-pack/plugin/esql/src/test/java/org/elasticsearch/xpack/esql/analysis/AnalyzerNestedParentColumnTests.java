@@ -598,6 +598,15 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         }
     }
 
+    /** A collection that holds no value is {@code null} in every row, so it cannot group the rows of a {@code LIMIT BY}. */
+    public void testLimitByRejectsACollectionThatHoldsNoValue() {
+        assumeTrue("LIMIT BY required", EsqlCapabilities.Cap.ESQL_LIMIT_BY.isEnabled());
+        for (String query : List.of("FROM ne | LIMIT 1 BY items", "FROM ne | EVAL o = items | LIMIT 1 BY o, id")) {
+            nestedAnalyzerWithoutValues().error(query, containsString(COLUMN_ERROR));
+        }
+        nestedAnalyzerWithValues().error("FROM ne_orders | LOOKUP JOIN ne_lookup ON id | LIMIT 1 BY items", containsString(COLUMN_ERROR));
+    }
+
     public void testLimitByStillRejectsAnExpressionThatReadsACollection() {
         assumeTrue("LIMIT BY required", EsqlCapabilities.Cap.ESQL_LIMIT_BY.isEnabled());
         nestedAnalyzerWithValues().error("FROM ne | LIMIT 1 BY items IS NULL", containsString(COLUMN_ERROR));

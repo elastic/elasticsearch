@@ -452,7 +452,7 @@ public final class Authentication implements ToXContentObject, Accountable {
         return copyWithMetadata(Collections.emptyMap());
     }
 
-    private Authentication copyWithMetadata(final Map<String, Object> newMetadata) {
+    public Authentication copyWithMetadata(final Map<String, Object> newMetadata) {
         Objects.requireNonNull(newMetadata);
         return isRunAs()
             ? new Authentication(

@@ -40,6 +40,13 @@ final class BlockSkipper {
     }
 
     /**
+     * Advances the scorer to the next block that may contain a value that doesn't sort after {@code bound}, like {@link #skip}.
+     */
+    int skipBeyond(boolean ascending, long bound, int numDocs) throws IOException {
+        return skip(ascending ? Long.MIN_VALUE : bound, ascending ? bound : Long.MAX_VALUE, numDocs);
+    }
+
+    /**
      * Advances the scorer to the next block that may contain a value in the inclusive range.
      * Returns the number of documents to score, capped at {@code numDocs}, or zero if no block remains.
      * If block skipping is unavailable, returns {@code numDocs}.

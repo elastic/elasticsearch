@@ -90,6 +90,18 @@ public class AsyncExternalSourceOperator extends SourceOperator {
      */
     @Nullable
     private final Runnable onPagePolled;
+    /**
+     * Fired when a non-empty page is returned, before LimitOperator charges it. Paired with
+     * {@link #onPagePolled} so paged refill can wait until remaining is up to date.
+     */
+    @Nullable
+    private final Runnable onPageEmitted;
+    /**
+     * Fired when a poll leaves the buffer empty, including a 0-row page that never increments
+     * {@link #onPageEmitted}. Observed-LIMIT refill uses this as the buffer-empty half of caught-up.
+     */
+    @Nullable
+    private final Runnable onMaybeCaughtUp;
     private boolean pendingPagePolled;
     /**
      * Reference point for the time-to-first-row measurement, captured when this SCAN OPERATOR is constructed
@@ -150,6 +162,46 @@ public class AsyncExternalSourceOperator extends SourceOperator {
         @Nullable String datasetLabel,
         @Nullable Runnable onPagePolled
     ) {
+        this(buffer, driverContext, externalSourceMetrics, scheme, format, onOperatorClose, datasetLabel, onPagePolled, null, null);
+    }
+
+    public AsyncExternalSourceOperator(
+        AsyncExternalSourceBuffer buffer,
+        DriverContext driverContext,
+        ExternalSourceMetrics externalSourceMetrics,
+        String scheme,
+        String format,
+        Releasable onOperatorClose,
+        @Nullable String datasetLabel,
+        @Nullable Runnable onPagePolled,
+        @Nullable Runnable onPageEmitted
+    ) {
+        this(
+            buffer,
+            driverContext,
+            externalSourceMetrics,
+            scheme,
+            format,
+            onOperatorClose,
+            datasetLabel,
+            onPagePolled,
+            onPageEmitted,
+            null
+        );
+    }
+
+    public AsyncExternalSourceOperator(
+        AsyncExternalSourceBuffer buffer,
+        DriverContext driverContext,
+        ExternalSourceMetrics externalSourceMetrics,
+        String scheme,
+        String format,
+        Releasable onOperatorClose,
+        @Nullable String datasetLabel,
+        @Nullable Runnable onPagePolled,
+        @Nullable Runnable onPageEmitted,
+        @Nullable Runnable onMaybeCaughtUp
+    ) {
         this.buffer = Objects.requireNonNull(buffer, "buffer");
         this.driverContext = Objects.requireNonNull(driverContext, "driverContext");
         this.externalSourceMetrics = externalSourceMetrics == null ? ExternalSourceMetrics.NOOP : externalSourceMetrics;
@@ -158,6 +210,8 @@ public class AsyncExternalSourceOperator extends SourceOperator {
         this.onOperatorClose = onOperatorClose == null ? () -> {} : onOperatorClose;
         this.datasetLabel = datasetLabel;
         this.onPagePolled = onPagePolled;
+        this.onPageEmitted = onPageEmitted;
+        this.onMaybeCaughtUp = onMaybeCaughtUp;
     }
 
     private void notifyPendingPagePolled() {
@@ -174,7 +228,13 @@ public class AsyncExternalSourceOperator extends SourceOperator {
         long startNanos = System.nanoTime();
         try {
             notifyPendingPagePolled();
-            final var page = buffer.pollPage();
+            // Charge outstandingEmitted before size() drops, or a producer can see an empty buffer
+            // and zero outstanding and LIST the next page before this one reaches WHERE/LIMIT.
+            final var page = buffer.pollPage(p -> {
+                if (onPagePolled != null && onPageEmitted != null && p.getPositionCount() > 0) {
+                    onPageEmitted.run();
+                }
+            });
             if (page != null) {
                 if (pagesEmitted == 0) {
                     // First page delivered: record time-to-first-row once. The record method self-guards (best-effort).
@@ -189,6 +249,9 @@ public class AsyncExternalSourceOperator extends SourceOperator {
                 }
                 if (onPagePolled != null && page.getPositionCount() > 0) {
                     pendingPagePolled = true;
+                }
+                if (onMaybeCaughtUp != null && buffer.size() == 0) {
+                    onMaybeCaughtUp.run();
                 }
                 return page;
             }
@@ -276,6 +339,10 @@ public class AsyncExternalSourceOperator extends SourceOperator {
     public void close() {
         try {
             emitPendingWarnings();
+            // Driver.closeEarlyFinishedOperators can close after the last getOutput in the same
+            // pass, so the pending handshake never runs on isBlocked. Settle it here or
+            // outstandingEmitted stays positive and a sibling parked on caught-up waits forever.
+            notifyPendingPagePolled();
             driverContext.waitForAsyncActions(ActionListener.running(this::recordParseAndSplits));
             finish();
         } finally {
@@ -357,7 +424,8 @@ public class AsyncExternalSourceOperator extends SourceOperator {
             buffer.capturedSourceMetadataSnapshot(),
             buffer.isPartial(),
             buffer.requestCount(),
-            buffer.retryCount()
+            buffer.retryCount(),
+            buffer.diskCacheStats().toMap()
         );
     }
 
@@ -386,6 +454,7 @@ public class AsyncExternalSourceOperator extends SourceOperator {
             .required("stripes_committed", ProfileSchema.integer())
             .required("partial", ProfileSchema.bool())
             .required("format_reader", ProfileSchema.dynamicObject(Map.of()))
+            .optional("cache", ProfileSchema.dynamicObject(Map.of()))
             .optional("failure", ProfileSchema.string())
             .build();
 
@@ -402,6 +471,10 @@ public class AsyncExternalSourceOperator extends SourceOperator {
         private static final TransportVersion ESQL_EXTERNAL_SOURCE_REQUEST_COUNTS = TransportVersion.fromName("esql_external_planning_io");
 
         private static final TransportVersion ESQL_BYTES_DECODED = TransportVersion.fromName("esql_bytes_decoded");
+
+        private static final TransportVersion ESQL_EXTERNAL_DISK_CACHE_PROFILE = TransportVersion.fromName(
+            "esql_external_disk_cache_profile"
+        );
 
         private final int pagesWaiting;
         private final int pagesEmitted;
@@ -421,6 +494,7 @@ public class AsyncExternalSourceOperator extends SourceOperator {
         private final boolean partial;
         private final long requestCount;
         private final long retryCount;
+        private final Map<String, Object> cache;
 
         Status(
             int pagesWaiting,
@@ -479,6 +553,48 @@ public class AsyncExternalSourceOperator extends SourceOperator {
             long requestCount,
             long retryCount
         ) {
+            this(
+                pagesWaiting,
+                pagesEmitted,
+                rowsEmitted,
+                bytesDecoded,
+                bytesBuffered,
+                failure,
+                processNanos,
+                splitsProcessed,
+                splitsTotal,
+                currentSplit,
+                bytesRead,
+                readCounters,
+                formatReader,
+                capturedSourceMetadata,
+                partial,
+                requestCount,
+                retryCount,
+                Map.of()
+            );
+        }
+
+        Status(
+            int pagesWaiting,
+            int pagesEmitted,
+            long rowsEmitted,
+            long bytesDecoded,
+            long bytesBuffered,
+            Throwable failure,
+            long processNanos,
+            int splitsProcessed,
+            int splitsTotal,
+            int currentSplit,
+            long bytesRead,
+            ExternalReadCounters readCounters,
+            FormatReaderStatus formatReader,
+            Map<String, List<Map<String, Object>>> capturedSourceMetadata,
+            boolean partial,
+            long requestCount,
+            long retryCount,
+            Map<String, Object> cache
+        ) {
             this.pagesWaiting = pagesWaiting;
             this.pagesEmitted = pagesEmitted;
             this.rowsEmitted = rowsEmitted;
@@ -496,6 +612,7 @@ public class AsyncExternalSourceOperator extends SourceOperator {
             this.partial = partial;
             this.requestCount = requestCount;
             this.retryCount = retryCount;
+            this.cache = cache == null || cache.isEmpty() ? Map.of() : cache;
         }
 
         Status(StreamInput in) throws IOException {
@@ -554,6 +671,12 @@ public class AsyncExternalSourceOperator extends SourceOperator {
                 requestCount = 0L;
                 retryCount = 0L;
             }
+            if (in.getTransportVersion().supports(ESQL_EXTERNAL_DISK_CACHE_PROFILE)) {
+                Map<String, Object> readCache = in.readGenericMap();
+                cache = readCache == null || readCache.isEmpty() ? Map.of() : readCache;
+            } else {
+                cache = Map.of();
+            }
         }
 
         @Override
@@ -597,6 +720,9 @@ public class AsyncExternalSourceOperator extends SourceOperator {
             if (out.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_REQUEST_COUNTS)) {
                 out.writeVLong(requestCount);
                 out.writeVLong(retryCount);
+            }
+            if (out.getTransportVersion().supports(ESQL_EXTERNAL_DISK_CACHE_PROFILE)) {
+                out.writeGenericMap(cache);
             }
         }
 
@@ -702,6 +828,10 @@ public class AsyncExternalSourceOperator extends SourceOperator {
             return retryCount;
         }
 
+        public Map<String, Object> cache() {
+            return cache;
+        }
+
         public ExternalReadCounters readCounters() {
             return readCounters;
         }
@@ -759,6 +889,9 @@ public class AsyncExternalSourceOperator extends SourceOperator {
                 status.formatReader.toXContent(builder, params);
             }
             builder.endObject();
+            if (status.cache.isEmpty() == false) {
+                builder.field("cache", status.cache);
+            }
             if (status.failure != null) {
                 builder.field("failure", status.failure.getMessage());
             }
@@ -793,7 +926,8 @@ public class AsyncExternalSourceOperator extends SourceOperator {
                 && partial == status.partial
                 && Objects.equals(formatReader, status.formatReader)
                 && Objects.equals(thisFailureMsg, otherFailureMsg)
-                && Objects.equals(capturedSourceMetadata, status.capturedSourceMetadata);
+                && Objects.equals(capturedSourceMetadata, status.capturedSourceMetadata)
+                && Objects.equals(cache, status.cache);
         }
 
         @Override
@@ -816,7 +950,8 @@ public class AsyncExternalSourceOperator extends SourceOperator {
                 readCounters.readCpuNanos(),
                 formatReader,
                 capturedSourceMetadata,
-                partial
+                partial,
+                cache
             );
         }
 

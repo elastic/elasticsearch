@@ -119,7 +119,8 @@ public abstract class DefaultBuildParameterExtension implements BuildParameterEx
 
     @Override
     public void withFipsEnabledOnly(Task task) {
-        task.onlyIf("FIPS mode disabled", task1 -> getInFipsJvm() == false);
+        boolean inFipsJvm = getInFipsJvm();
+        task.onlyIf("FIPS mode disabled", task1 -> inFipsJvm == false);
     }
 
     @Override

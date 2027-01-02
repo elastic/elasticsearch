@@ -18,11 +18,9 @@ import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -42,6 +40,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
 
@@ -284,9 +283,9 @@ public class CsvModeReadTests extends ESTestCase {
         assertThat(csvReader(Map.of("multiline_fields", true)).recordSplitter(1024), instanceOf(CsvRecordSplitter.class));
     }
 
-    private static final List<Attribute> TWO_KEYWORDS = List.of(
-        new ReferenceAttribute(Source.EMPTY, null, "a", DataType.KEYWORD),
-        new ReferenceAttribute(Source.EMPTY, null, "b", DataType.KEYWORD)
+    private static final List<DatasetField> TWO_KEYWORDS = List.of(
+        datasetColumn("a", DataType.KEYWORD, false),
+        datasetColumn("b", DataType.KEYWORD, false)
     );
 
     private static FormatReadContext splitContext(boolean firstSplit, boolean lastSplit, boolean recordAligned) {
@@ -524,10 +523,7 @@ public class CsvModeReadTests extends ESTestCase {
      * block of a file cut in the middle of the {@code 2,bb} row.
      */
     public void testByteRangeSplitWithPinnedSchemaDropsLeadingPartialRecord() throws IOException {
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("name", DataType.KEYWORD, false));
         FormatReadContext split = FormatReadContext.builder()
             .batchSize(100)
             .firstSplit(false)
@@ -548,10 +544,7 @@ public class CsvModeReadTests extends ESTestCase {
      * quote. A quote inside the tail is just as inert.
      */
     public void testByteRangeSplitDiscardsLeadingPartialRecordUpToTheNewline() throws IOException {
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("name", DataType.KEYWORD, false));
         FormatReadContext split = FormatReadContext.builder()
             .batchSize(100)
             .firstSplit(false)
@@ -1082,9 +1075,12 @@ public class CsvModeReadTests extends ESTestCase {
 
     /** Reads every page and renders each value as a string ({@code null} stays null). */
     private static List<List<String>> readAll(CsvFormatReader reader, String content) throws IOException {
-        StorageObject object = new InMemoryStorageObject(content.getBytes(StandardCharsets.UTF_8));
+        return readAll(reader, new InMemoryStorageObject(content.getBytes(StandardCharsets.UTF_8)), FormatReadContext.of(null, 100));
+    }
+
+    private static List<List<String>> readAll(CsvFormatReader reader, StorageObject object, FormatReadContext context) throws IOException {
         List<List<String>> rows = new ArrayList<>();
-        try (CloseableIterator<Page> pages = reader.read(object, FormatReadContext.of(null, 100))) {
+        try (CloseableIterator<Page> pages = reader.read(object, context)) {
             while (pages.hasNext()) {
                 Page page = pages.next();
                 try {
@@ -1106,6 +1102,51 @@ public class CsvModeReadTests extends ESTestCase {
             }
         }
         return rows;
+    }
+
+    private record OverCapCase(String name, String csv, boolean escape) {}
+
+    /**
+     * Trips the record cap exactly on each lookahead branch (doubled quote, escaped follower inside and
+     * outside quotes, and LF in CRLF) on the direct-block path, pinning {@code fail_fast} error and
+     * {@code skip_row} recovery.
+     */
+    public void testOverCapLookaheadBranchesFailStrictAndRecoverLenient() throws IOException {
+        int cap = 20;
+        FormatReadContext context = FormatReadContext.builder()
+            .batchSize(100)
+            .firstSplit(true)
+            .lastSplit(true)
+            .recordAligned(false)
+            .readSchema(TWO_KEYWORDS)
+            .fileHeaderColumns(List.of("a", "b"))
+            .maxRecordBytes(cap)
+            .build();
+        List<OverCapCase> cases = List.of(
+            new OverCapCase("doubled quote", "a,b\n\"" + "x".repeat(18) + "\"\"zz\",2\nu,v\n", false),
+            new OverCapCase("escaped inside quotes", "a,b\n\"" + "x".repeat(18) + "\\azz\",2\nu,v\n", true),
+            new OverCapCase("escaped outside quotes", "a,b\n" + "x".repeat(19) + "\\azz,2\nu,v\n", true),
+            new OverCapCase("LF after CR", "a,b\r\n" + "x".repeat(17) + ",2\r\nu,v\r\n", false)
+        );
+        for (OverCapCase tc : cases) {
+            Map<String, Object> strictConfig = tc.escape()
+                ? Map.of("escape", "\\", "error_mode", "fail_fast")
+                : Map.of("error_mode", "fail_fast");
+            CsvFormatReader strictReader = csvReader(strictConfig).withDirectBlockEnabled(true).withSchema(TWO_KEYWORDS);
+            Exception ex = expectThrows(ExternalClientException.class, tc.name(), () -> drain(strictReader, bytes(tc.csv()), context));
+            assertThat(tc.name(), ex.getCause(), instanceOf(CsvRecordTooLargeException.class));
+
+            Map<String, Object> lenientConfig = tc.escape()
+                ? Map.of("escape", "\\", "error_mode", "skip_row")
+                : Map.of("error_mode", "skip_row");
+            CsvFormatReader lenientReader = csvReader(lenientConfig).withDirectBlockEnabled(true).withSchema(TWO_KEYWORDS);
+            assertEquals(tc.name(), List.of(List.of("u", "v")), readAll(lenientReader, bytes(tc.csv()), context));
+            List<String> warnings = drainWarnings();
+            assertTrue(
+                tc.name() + ": expected skip_row warning, got: " + warnings,
+                warnings.stream().anyMatch(w -> w.contains("record exceeds [20b]"))
+            );
+        }
     }
 
     private record InMemoryStorageObject(byte[] bytes) implements StorageObject {

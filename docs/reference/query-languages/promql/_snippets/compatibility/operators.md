@@ -46,6 +46,8 @@ Each [operator reference entry](/reference/query-languages/promql/operators.md) 
 
 `==`, `!=`, `>`, `<`, `>=`, and `<=` between an instant vector and a number, such as `rate(x[5m]) > 100`, with or without `bool`, such as `x > bool 100`.
 
+{applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` Between two aggregated instant vectors with `on(...)` or `ignoring(...)`, such as `sum by (job) (x) > on(job) sum by (job) (y)`, with or without `bool`, also inside another expression.
+
 **Not supported yet**
 
 :::{table}
@@ -56,7 +58,7 @@ Each [operator reference entry](/reference/query-languages/promql/operators.md) 
 | 23 | Filter with a scalar as the first operand | `100 < x`, `time() <= x` | Swap the operands: `x > 100` | [#158184]({{es-issue}}158184) |
 | 24 | Non-literal scalar as the second operand | `x > time()`, `x > scalar(y)` | - | [#158184]({{es-issue}}158184) |
 | 25 | Two vectors, or `bool` with a scalar as the first operand | `x > y`, `100 > bool x` | For `bool`, swap the operands: `x < bool 100` | [#158184]({{es-issue}}158184) |
-| 26 | Comparison inside another expression | `(x > 100) + 1`, `count(x > 100)` | - | [#158184]({{es-issue}}158184) |
+| 26 | Comparison inside another expression, without `on(...)` or `ignoring(...)` | `(x > 100) + 1`, `count(x > 100)` | - | [#158184]({{es-issue}}158184) |
 :::
 
 #### Logical/set binary operators [prometheus-compatibility-logical-set-binary-operators]
@@ -66,7 +68,7 @@ Each [operator reference entry](/reference/query-languages/promql/operators.md) 
 {applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga` `or` between instant vectors, such as `rate(a[5m]) or rate(b[5m])`.
 An `or` chain takes at most 8 operands by default.
 
-{applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` Change the limit with the `esql.query.max_branch_count_per_merge` cluster setting.
+{applies_to}`stack: ga 9.6+` Change the limit with the [`esql.query.max_branch_count_per_merge`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-max-branch-count-per-merge) cluster setting.
 
 **Not supported yet**
 

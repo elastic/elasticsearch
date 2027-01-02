@@ -42,6 +42,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.common.util.ByteUtils;
 import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.index.mapper.LuceneDocument;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
@@ -49,6 +50,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
 
 public class MappedColumnsTests extends ESTestCase {
 
@@ -89,7 +92,7 @@ public class MappedColumnsTests extends ESTestCase {
         );
 
         // [2, 6) → rows 2..5; then [1, 3) of that → original rows 3..4
-        MappedColumns sliced = mc.slice(2, 6).slice(1, 3);
+        MappedColumns sliced = slice(slice(mc, 2, 6), 1, 3);
         assertEquals(2, sliced.docCount());
 
         MappedColumns.RowCursor cursor = sliced.rowCursor();
@@ -121,7 +124,7 @@ public class MappedColumnsTests extends ESTestCase {
         );
 
         // [1, 5) → rows 1..4; then [1, 3) of that → original rows 2..3
-        MappedColumns sliced = mc.slice(1, 5).slice(1, 3);
+        MappedColumns sliced = slice(slice(mc, 1, 5), 1, 3);
         assertEquals(2, sliced.docCount());
 
         MappedColumns.RowCursor cursor = sliced.rowCursor();
@@ -329,7 +332,7 @@ public class MappedColumnsTests extends ESTestCase {
         filter.set(3);
         filter.set(5);
         // slice(2, 6) → docs 2,3,4,5 become local 0,1,2,3; only original docs 3 and 5 pass filter
-        MappedColumns sliced = mc.withFilter(filter).slice(2, 6);
+        MappedColumns sliced = slice(mc.withFilter(filter), 2, 6);
 
         assertEquals(4, sliced.docCount());
         assertEquals(2, sliced.toColumnBatch().numDocs());
@@ -358,7 +361,7 @@ public class MappedColumnsTests extends ESTestCase {
         filter.set(2);
         filter.set(3);
         // slice(1, 3) covers docs 1,2 — both set in filter → windowFilter returns null → DENSE
-        MappedColumns sliced = mc.withFilter(filter).slice(1, 3);
+        MappedColumns sliced = slice(mc.withFilter(filter), 1, 3);
         assertEquals(Column.Density.DENSE, sliced.toColumnBatch().columns().iterator().next().density());
         assertEquals(Map.of(0, new BytesRef("b"), 1, new BytesRef("c")), drainBinaryTuples(sliced));
     }
@@ -411,8 +414,8 @@ public class MappedColumnsTests extends ESTestCase {
         final int from = between(0, kept);
         final int to = between(kept + 1, docCount);
         final MappedColumns filtered = randomBoolean()
-            ? mc.slice(from, to).withFilter(filterOf(keep, from, to))
-            : mc.withFilter(filterOf(keep, 0, docCount)).slice(from, to);
+            ? slice(mc, from, to).withFilter(filterOf(keep, from, to))
+            : slice(mc.withFilter(filterOf(keep, 0, docCount)), from, to);
         final List<Integer> remaining = new ArrayList<>();
         for (int doc = from; doc < to; doc++) {
             if (keep[doc]) {
@@ -535,8 +538,14 @@ public class MappedColumnsTests extends ESTestCase {
         }
 
         @Override
-        public TermColumn slice(int from, int count) {
-            return new TermColumn(terms, this.from + from, count, EscfColumn.windowValidity(filter, from, count));
+        public Slicer<TermColumn> slicer() {
+            return new RowWindowSlicer<>(count) {
+                @Override
+                protected TermColumn doSlice(int sliceFrom, int sliceCount) {
+                    final FixedBitSet sliceFilter = EscfColumn.windowValidity(filter, sliceFrom, sliceCount);
+                    return new TermColumn(terms, from + sliceFrom, sliceCount, sliceFilter);
+                }
+            };
         }
 
         @Override
@@ -587,8 +596,14 @@ public class MappedColumnsTests extends ESTestCase {
         }
 
         @Override
-        public FloatVectorColumn slice(int from, int count) {
-            return new FloatVectorColumn(vectors, this.from + from, count, EscfColumn.windowValidity(filter, from, count));
+        public Slicer<FloatVectorColumn> slicer() {
+            return new RowWindowSlicer<>(count) {
+                @Override
+                protected FloatVectorColumn doSlice(int sliceFrom, int sliceCount) {
+                    final FixedBitSet sliceFilter = EscfColumn.windowValidity(filter, sliceFrom, sliceCount);
+                    return new FloatVectorColumn(vectors, from + sliceFrom, sliceCount, sliceFilter);
+                }
+            };
         }
 
         @Override
@@ -619,7 +634,7 @@ public class MappedColumnsTests extends ESTestCase {
         MappedColumns mc = new MappedColumns(0, 6, seqNos, primaryTerms, versions, List.of());
 
         // [2, 6) then [1, 3) → offset = 3 in the backing array
-        MappedColumns sliced = mc.slice(2, 6).slice(1, 3);
+        MappedColumns sliced = slice(slice(mc, 2, 6), 1, 3);
         sliced.setSeqNo(0, 100L);
         sliced.setSeqNo(1, 200L);
 
@@ -628,5 +643,150 @@ public class MappedColumnsTests extends ESTestCase {
         // neighbours must be untouched
         assertEquals(0L, ByteUtils.readLongLE(seqNos.bytes, 2 * 8));
         assertEquals(0L, ByteUtils.readLongLE(seqNos.bytes, 5 * 8));
+    }
+
+    /**
+     * Three parents with 2, 0 and 1 children: a root column of a long per parent, a child column of a binary value per child.
+     * The children's own buffers are 3 long.
+     */
+    private static MappedColumns threeParentsWithChildren(
+        BytesRef seqNos,
+        BytesRef versions,
+        BytesRef childSeqNos,
+        BytesRef childVersions
+    ) {
+        final BytesRef primaryTerms = new BytesRef(new byte[3 * 8]);
+        final List<LuceneColumn> rootColumns = List.of(
+            MappedColumns.longColumn(new BytesRef(longBytes(100L, 200L, 300L)), "root", LONG_FIELD_TYPE, LongColumn.NumericKind.LONG)
+        );
+        final BytesRef[] values = new BytesRef[] { new BytesRef("c0"), new BytesRef("c1"), new BytesRef("c2") };
+        final List<LuceneColumn> childColumns = List.of(MappedColumns.binaryColumn(values, "child", BINARY_FIELD_TYPE));
+        final MappedColumns children = new MappedColumns(0, 3, childSeqNos, new BytesRef(), childVersions, childColumns);
+        return new MappedColumns(
+            0,
+            3,
+            seqNos,
+            primaryTerms,
+            versions,
+            rootColumns,
+            List.of(new MappedColumns.NestedColumns("n", children, new int[] { 0, 2, 2, 3 }))
+        );
+    }
+
+    public void testBlockCursorYieldsTheChildrenBeforeTheRootWithFieldsOfTheirOwn() {
+        final MappedColumns columns = threeParentsWithChildren(
+            new BytesRef(new byte[3 * 8]),
+            new BytesRef(new byte[3 * 8]),
+            new BytesRef(new byte[3 * 8]),
+            new BytesRef(new byte[3 * 8])
+        );
+        assertTrue(columns.hasChildren());
+        assertEquals(2, columns.childCount(0));
+        assertEquals(0, columns.childCount(1));
+        assertEquals(1, columns.childCount(2));
+
+        final MappedColumns.BlockCursor cursor = columns.blockCursor();
+        final List<LuceneDocument> first = cursor.advance();
+        assertEquals(3, first.size());
+        final LuceneDocument root = first.get(2);
+        assertEquals("", root.getPath());
+        assertNull(root.getParent());
+        for (int c = 0; c < 2; c++) {
+            assertEquals("n", first.get(c).getPath());
+            assertSame("a child points at the root document of its block", root, first.get(c).getParent());
+        }
+        // The two children took a value from the same column: they must not share one mutable field.
+        final IndexableField firstChild = first.get(0).getFields().get(0);
+        final IndexableField secondChild = first.get(1).getFields().get(0);
+        assertNotSame(firstChild, secondChild);
+        assertEquals(new BytesRef("c0"), firstChild.binaryValue());
+        assertEquals(new BytesRef("c1"), secondChild.binaryValue());
+        assertEquals(100L, root.getFields().get(0).numericValue().longValue());
+
+        final List<LuceneDocument> second = cursor.advance();
+        assertEquals("a parent without children is a block of its own root", 1, second.size());
+        assertEquals(200L, second.get(0).getFields().get(0).numericValue().longValue());
+
+        final List<LuceneDocument> third = cursor.advance();
+        assertEquals(2, third.size());
+        assertEquals(new BytesRef("c2"), third.get(0).getFields().get(0).binaryValue());
+    }
+
+    public void testSeqNoAndVersionOfAParentAreSetOnItsChildren() {
+        final BytesRef childSeqNos = new BytesRef(new byte[3 * 8]);
+        final BytesRef childVersions = new BytesRef(new byte[3 * 8]);
+        final MappedColumns columns = threeParentsWithChildren(
+            new BytesRef(new byte[3 * 8]),
+            new BytesRef(new byte[3 * 8]),
+            childSeqNos,
+            childVersions
+        );
+        columns.setSeqNo(0, 7L);
+        columns.setSeqNo(1, 8L);
+        columns.setSeqNo(2, 9L);
+        columns.setVersion(0, 17L);
+        columns.setVersion(2, 19L);
+        assertEquals(7L, ByteUtils.readLongLE(childSeqNos.bytes, 0));
+        assertEquals(7L, ByteUtils.readLongLE(childSeqNos.bytes, 8));
+        assertEquals(9L, ByteUtils.readLongLE(childSeqNos.bytes, 16));
+        assertEquals(17L, ByteUtils.readLongLE(childVersions.bytes, 0));
+        assertEquals(17L, ByteUtils.readLongLE(childVersions.bytes, 8));
+        assertEquals(19L, ByteUtils.readLongLE(childVersions.bytes, 16));
+    }
+
+    public void testSliceOfAWindowWithChildrenSlicesTheChildrenAndSetsTheirValuesInPlace() {
+        final BytesRef childSeqNos = new BytesRef(new byte[3 * 8]);
+        final MappedColumns columns = threeParentsWithChildren(
+            new BytesRef(new byte[3 * 8]),
+            new BytesRef(new byte[3 * 8]),
+            childSeqNos,
+            new BytesRef(new byte[3 * 8])
+        );
+        // parents 1 and 2: no child, then one child, which is the third child of the batch
+        final MappedColumns slice = slice(columns, 1, 3);
+        assertEquals(0, slice.childCount(0));
+        assertEquals(1, slice.childCount(1));
+        slice.setSeqNo(1, 42L);
+        assertEquals("the child of the slice is the third child of the batch", 42L, ByteUtils.readLongLE(childSeqNos.bytes, 16));
+        assertEquals(0L, ByteUtils.readLongLE(childSeqNos.bytes, 0));
+
+        final MappedColumns.BlockCursor cursor = slice.blockCursor();
+        assertEquals(1, cursor.advance().size());
+        final List<LuceneDocument> block = cursor.advance();
+        assertEquals(2, block.size());
+        assertEquals(new BytesRef("c2"), block.get(0).getFields().get(0).binaryValue());
+
+        // a slice without children has none
+        assertFalse(slice(columns, 1, 2).hasChildren());
+    }
+
+    /** One slicer cuts consecutive windows and moves the children of each nested path along with their parents. */
+    public void testSlicerCutsConsecutiveWindowsWithTheirChildren() {
+        final MappedColumns columns = threeParentsWithChildren(
+            new BytesRef(new byte[3 * 8]),
+            new BytesRef(new byte[3 * 8]),
+            new BytesRef(new byte[3 * 8]),
+            new BytesRef(new byte[3 * 8])
+        );
+        final Slicer<MappedColumns> slicer = columns.slicer();
+        final boolean skipFirst = randomBoolean();
+        if (skipFirst) {
+            slicer.skip(1);
+        } else {
+            final List<LuceneDocument> block = slicer.slice(1).blockCursor().advance();
+            assertEquals(3, block.size());
+            assertEquals(new BytesRef("c0"), block.get(0).getFields().get(0).binaryValue());
+            assertEquals(new BytesRef("c1"), block.get(1).getFields().get(0).binaryValue());
+            assertEquals(100L, block.get(2).getFields().get(0).numericValue().longValue());
+        }
+        final MappedColumns rest = slicer.slice(2);
+        assertEquals(0, rest.childCount(0));
+        assertEquals(1, rest.childCount(1));
+        final MappedColumns.BlockCursor cursor = rest.blockCursor();
+        assertEquals(200L, cursor.advance().get(0).getFields().get(0).numericValue().longValue());
+        final List<LuceneDocument> last = cursor.advance();
+        assertEquals(new BytesRef("c2"), last.get(0).getFields().get(0).binaryValue());
+        assertEquals(300L, last.get(1).getFields().get(0).numericValue().longValue());
+        expectThrows(IndexOutOfBoundsException.class, () -> slicer.skip(1));
     }
 }

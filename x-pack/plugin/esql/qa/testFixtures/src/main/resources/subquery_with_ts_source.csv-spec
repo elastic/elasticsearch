@@ -1,5 +1,5 @@
 //
-// CSV spec for subqueries whose source command is TS (time-series).
+// CSV spec for TS (time-series) sources in the main query or a subquery.
 // Patterns mirror those in subquery.csv-spec, but each subquery is sourced
 // from one of the k8s* time-series indices used by the k8s-timeseries-* csv-specs.
 //
@@ -581,14 +581,14 @@ required_capability: metadata_tsid_field
 
 FROM sample_data,
      (TS k8s METADATA _tsid
-      | STATS cnt = count_distinct(_tsid))
-| WHERE cnt IS NOT NULL OR client_ip == "172.21.0.5"
-| SORT cnt, @timestamp
-| KEEP @timestamp, client_ip, cnt
+      | STATS bytes = max(last_over_time(network.bytes_in)))
+| WHERE bytes IS NOT NULL OR client_ip == "172.21.0.5"
+| SORT bytes, @timestamp
+| KEEP @timestamp, client_ip, bytes
 ;
 
-@timestamp:datetime      | client_ip:ip | cnt:long
-null                     | null         | 9
+@timestamp:datetime      | client_ip:ip | bytes:long
+null                     | null         | 972
 2023-10-23T13:33:34.937Z | 172.21.0.5   | null
 ;
 
@@ -1580,4 +1580,66 @@ FROM (ROW max_bytes=100),
 
 c:long
 11
+;
+
+leftOuterJoinTsSubquery
+required_capability: join_on_subquery
+required_capability: subquery_with_ts
+required_capability: ts_command_v0
+
+ROW env = ["prod", "qa", "dev"]
+| MV_EXPAND env
+| LEFT OUTER JOIN (
+    TS k8s
+    | STATS max_rate = ROUND(MAX(RATE(network.total_bytes_in)), 4) BY env = cluster
+  ) ON env
+| SORT env
+;
+
+env:keyword | max_rate:double
+dev         | null
+prod        | 8.7167
+qa          | 13.1737
+;
+
+innerJoinTsSubquery
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+required_capability: subquery_with_ts
+required_capability: ts_command_v0
+
+ROW env = ["prod", "qa", "dev"]
+| MV_EXPAND env
+| INNER JOIN (
+    TS k8s
+    | STATS max_rate = ROUND(MAX(RATE(network.total_bytes_in)), 4) BY env = cluster
+  ) ON env
+| SORT env
+;
+
+env:keyword | max_rate:double
+prod        | 8.7167
+qa          | 13.1737
+;
+
+leftOuterJoinAfterTsAggregation
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
+required_capability: join_on_subquery
+required_capability: ts_command_v0
+// TS and FROM require distinct index patterns even when reading the same samples.
+
+TS k8s
+| STATS max_rate = ROUND(MAX(RATE(network.total_bytes_in)), 4) BY cluster
+| LEFT OUTER JOIN (
+    FROM k8s_stored_source
+    | STATS samples = COUNT(*) BY cluster
+  ) ON cluster
+| KEEP cluster, max_rate, samples
+| SORT cluster
+;
+
+cluster:keyword | max_rate:double | samples:long
+prod            | 8.7167          | 61
+qa              | 13.1737         | 82
+staging         | 7.3776          | 57
 ;

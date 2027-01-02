@@ -14,12 +14,15 @@ import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.delete.DeleteRequest;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.search.SearchRequestBuilder;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexSettings;
-import org.elasticsearch.index.SliceIndexing;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.vectors.KnnSearchBuilder;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.InternalSettingsPlugin;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.junit.Before;
 
 import java.util.Collection;
@@ -46,12 +49,16 @@ public class SliceKnnDiskBBQIT extends ESIntegTestCase {
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
-        return List.of(LocalStateDiskBBQ.class);
+        return List.of(LocalStateDiskBBQ.class, InternalSettingsPlugin.class);
+    }
+
+    @Override
+    protected boolean forbidPrivateIndexSettings() {
+        // testKnnSearchSlicesOnPreES970Index pins index.version.created
+        return false;
     }
 
     public void testKnnSearchWithoutNamedSlicesIsRejected() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-
         assertAcked(
             prepareCreate("slice-knn-bbq-all").setSettings(
                 Settings.builder()
@@ -94,12 +101,32 @@ public class SliceKnnDiskBBQIT extends ESIntegTestCase {
     }
 
     public void testKnnSearchSlices() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        assertKnnSearchSlices(
+            "slice-knn-bbq-all-slices",
+            Settings.builder().put(IndexSettings.DENSE_VECTOR_EXPERIMENTAL_FEATURES_SETTING.getKey(), true).build()
+        );
+    }
 
+    /**
+     * Indices created before {@link IndexVersions#DISK_BBQ_ES970_FORMAT} keep the ES950 DiskBBQ format, which has no
+     * per-slice layout, so slice kNN on them must restrict by filter rather than hand slice ids to the IVF reader.
+     * Experimental features are randomized: in snapshot builds they route new segments to the ESNext format, which must
+     * then also skip the per-slice layout.
+     */
+    public void testKnnSearchSlicesOnPreES970Index() {
+        assertKnnSearchSlices(
+            "slice-knn-bbq-pre-es970",
+            Settings.builder()
+                .put(IndexSettings.DENSE_VECTOR_EXPERIMENTAL_FEATURES_SETTING.getKey(), randomBoolean())
+                .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersionUtils.getPreviousVersion(IndexVersions.DISK_BBQ_ES970_FORMAT))
+                .build()
+        );
+    }
+
+    private void assertKnnSearchSlices(String indexName, Settings extraSettings) {
         final int dimensions = randomIntBetween(12, 128);
         final int numDocs = randomIntBetween(20, 200);
         final int numSlices = randomIntBetween(3, 8);
-        final String indexName = "slice-knn-bbq-all-slices";
 
         assertAcked(
             prepareCreate(indexName).setSettings(
@@ -108,7 +135,7 @@ public class SliceKnnDiskBBQIT extends ESIntegTestCase {
                     .put("index.number_of_replicas", 0)
                     .put("index.shard.check_on_startup", "false")
                     .put(IndexSettings.SLICE_ENABLED.getKey(), true)
-                    .put(IndexSettings.DENSE_VECTOR_EXPERIMENTAL_FEATURES_SETTING.getKey(), true)
+                    .put(extraSettings)
             ).setMapping(String.format(Locale.ROOT, """
                 {
                   "properties": {
@@ -185,11 +212,15 @@ public class SliceKnnDiskBBQIT extends ESIntegTestCase {
             );
             final KnnSearchBuilder knn = new KnnSearchBuilder("vector", axisVector(dimensions, 0), k, numCandidates, 100f, null, null);
             final SearchRequestBuilder search = prepareSearch(indexName).setKnnSearch(List.of(knn)).setSize(k).setTrackTotalHits(true);
-            search.request().searchSlice("s" + slice);
+            final String sliceId = "s" + slice;
+            search.request().searchSlice(sliceId);
 
             assertResponse(search, response -> {
                 assertThat(response.getHits().getTotalHits().value(), equalTo((long) expectedSliceDocs));
                 assertThat(response.getHits().getHits().length, equalTo(expectedSliceDocs));
+                for (var hit : response.getHits().getHits()) {
+                    assertThat("hit [" + hit.getId() + "] is not in slice", docSliceIds[Integer.parseInt(hit.getId())], equalTo(sliceId));
+                }
             });
         }
     }

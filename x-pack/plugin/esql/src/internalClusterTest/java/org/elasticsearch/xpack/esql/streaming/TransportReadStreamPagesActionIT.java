@@ -22,6 +22,7 @@ import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfBatchBuilder;
 import org.elasticsearch.escf.EscfRowBuffer;
@@ -57,6 +58,10 @@ import java.util.stream.IntStream;
 
 import static org.elasticsearch.search.SearchService.ALLOW_EXPENSIVE_QUERIES;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
+import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.DEFAULT_MAX_BATCH_BYTES;
+import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.DEFAULT_MAX_BATCH_ROWS;
+import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.fromRow;
+import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.fromSeq;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -104,19 +109,20 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
      * wherever it stopped. The read of the last page tells that the result ends with it.
      */
     public void testReadPastEndedResultDoesNotWait() {
-        String streamId = randomAlphaOfLength(12);
+        String streamId = randomIdentifier();
         int pages = between(1, 4);
         StreamMetadata started = running(streamId);
         writeMetadata(started);
         writePages(streamId, 0, randomBlobs(pages));
         boolean failed = randomBoolean();
         writeMetadata(
-            failed ? started.failed(false, 10, new IllegalStateException("boom")) : started.complete(false, 10, pages, pages * 10L)
+            failed
+                ? started.failed(10, pages, pages * 10L, new IllegalStateException("boom"))
+                : started.complete(false, 10, pages, pages * 10L)
         );
         refreshPages();
 
-        Response response = client().execute(TransportReadStreamPagesAction.TYPE, Request.fromSeq(streamId, pages))
-            .actionGet(TEST_REQUEST_TIMEOUT);
+        Response response = client().execute(TransportReadStreamPagesAction.TYPE, fromSeq(streamId, pages)).actionGet(TEST_REQUEST_TIMEOUT);
         try {
             assertTrue(response.resultEnded());
             assertThat(response.pages(), empty());
@@ -125,7 +131,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         }
         // the pages before the end are still read
         assertThat(readAll(streamId, 0).size(), equalTo(pages));
-        assertTrue(resultEnded(Request.fromSeq(streamId, pages - 1)));
+        assertTrue(resultEnded(fromSeq(streamId, pages - 1)));
     }
 
     /**
@@ -133,8 +139,8 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
      * last page of the result is among them. The pages written by {@link #writePages} hold 10 rows each.
      */
     public void testReadReturnsPagesUpToRowLimit() {
-        String streamId = randomAlphaOfLength(12);
-        int pagesWithinLimit = TransportReadStreamPagesAction.MAX_BATCH_ROWS / 10;
+        String streamId = randomIdentifier();
+        int pagesWithinLimit = DEFAULT_MAX_BATCH_ROWS / 10;
         int pages = pagesWithinLimit + between(1, 20);
         StreamMetadata started = running(streamId);
         writeMetadata(started);
@@ -142,25 +148,38 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         writeMetadata(started.complete(false, 10, pages, pages * 10L));
         refreshPages();
 
-        assertThat(seqsOf(Request.fromSeq(streamId, 0)), equalTo(seqs(0, pagesWithinLimit)));
-        assertFalse(resultEnded(Request.fromSeq(streamId, 0)));
+        assertThat(seqsOf(fromSeq(streamId, 0)), equalTo(seqs(0, pagesWithinLimit)));
+        assertFalse(resultEnded(fromSeq(streamId, 0)));
         int from = pages - between(1, pagesWithinLimit);
-        assertThat(seqsOf(Request.fromSeq(streamId, from)), equalTo(seqs(from, pages)));
-        assertTrue(resultEnded(Request.fromSeq(streamId, from)));
+        assertThat(seqsOf(fromSeq(streamId, from)), equalTo(seqs(from, pages)));
+        assertTrue(resultEnded(fromSeq(streamId, from)));
+    }
+
+    /** The limits of the request, which the caller of the producer takes from the cluster settings, decide the size of a batch. */
+    public void testReadHonorsTheLimitsOfTheRequest() {
+        String streamId = randomAlphaOfLength(12);
+        writePages(streamId, 0, sameSizeBlobs(6, 10));
+        refreshPages();
+
+        // each page holds 10 rows: a limit of 25 rows returns two pages
+        assertThat(seqsOf(Request.fromSeq(streamId, 0, 25, DEFAULT_MAX_BATCH_BYTES, TimeValue.ZERO, true)), equalTo(seqs(0, 2)));
+        assertThat(seqsOf(Request.fromRow(streamId, 0, 35, DEFAULT_MAX_BATCH_BYTES, TimeValue.ZERO, true)), equalTo(seqs(0, 3)));
+        // a byte limit smaller than a page still returns the first page
+        assertThat(seqsOf(Request.fromSeq(streamId, 2, DEFAULT_MAX_BATCH_ROWS, 1, TimeValue.ZERO, true)), equalTo(seqs(2, 3)));
     }
 
     public void testReadReturnsPagesUpToByteLimit() {
-        String within = randomAlphaOfLength(12);
-        int pageBytes = (int) (TransportReadStreamPagesAction.MAX_BATCH_BYTES * 2 / 5);
+        String within = randomIdentifier();
+        int pageBytes = (int) (DEFAULT_MAX_BATCH_BYTES * 2 / 5);
         writePages(within, 0, sameSizeBlobs(3, pageBytes));
-        String over = randomAlphaOfLength(12);
-        writePages(over, 0, sameSizeBlobs(2, (int) TransportReadStreamPagesAction.MAX_BATCH_BYTES + 1));
+        String over = randomIdentifier();
+        writePages(over, 0, sameSizeBlobs(2, (int) DEFAULT_MAX_BATCH_BYTES + 1));
         refreshPages();
 
-        assertThat(seqsOf(Request.fromSeq(within, 0)), equalTo(seqs(0, 2)));
-        assertThat(seqsOf(Request.fromSeq(within, 2)), equalTo(seqs(2, 3)));
+        assertThat(seqsOf(fromSeq(within, 0)), equalTo(seqs(0, 2)));
+        assertThat(seqsOf(fromSeq(within, 2)), equalTo(seqs(2, 3)));
         // the first page is read whatever its size
-        assertThat(seqsOf(Request.fromSeq(over, 0)), equalTo(seqs(0, 1)));
+        assertThat(seqsOf(fromSeq(over, 0)), equalTo(seqs(0, 1)));
     }
 
     /**
@@ -168,19 +187,107 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
      * far.
      */
     public void testReadPastRunningResultIsNotEnded() {
-        String streamId = randomAlphaOfLength(12);
+        String streamId = randomIdentifier();
         writeMetadata(running(streamId));
         writePages(streamId, 0, randomBlobs(2));
         refreshPages();
-        assertFalse(resultEnded(Request.fromSeq(streamId, 1)));
-        assertFalse(resultEnded(Request.fromSeq(streamId, 2)));
+        assertFalse(resultEnded(fromSeq(streamId, 1)));
+        assertFalse(resultEnded(fromSeq(streamId, 2)));
+    }
+
+    /**
+     * The stream index is not refreshed while a stream runs. A read that finds nothing and allows a refresh refreshes the shard, so the
+     * pages of a running stream are read without anybody refreshing the index.
+     */
+    public void testReadOfRunningStreamRefreshesToFindPages() {
+        String streamId = randomIdentifier();
+        writeMetadata(running(streamId));
+        int pages = between(1, 4);
+        writePages(streamId, 0, randomBlobs(pages));
+
+        assertThat(seqsOf(fromSeq(streamId, 0)), equalTo(seqs(0, pages)));
+        assertFalse(resultEnded(fromSeq(streamId, pages)));
+        // the metadata was written without a refresh, and the stream is still running
+        writePages(streamId, pages, randomBlobs(1));
+        assertThat(seqsOf(fromSeq(streamId, pages)), equalTo(seqs(pages, pages + 1)));
+    }
+
+    public void testReadWithoutRefreshFindsOnlyVisiblePages() {
+        String streamId = randomIdentifier();
+        writeMetadata(running(streamId));
+        ensureGreen(EsqlStreamResultsIndexDescriptor.INDEX);
+        int pages = between(1, 4);
+        writePages(streamId, 0, randomBlobs(pages));
+        Request request = Request.fromSeq(streamId, 0, DEFAULT_MAX_BATCH_ROWS, DEFAULT_MAX_BATCH_BYTES, TimeValue.ZERO, false);
+
+        assertThat(seqsOf(request), empty());
+        refreshPages();
+        assertThat(seqsOf(request), equalTo(seqs(0, pages)));
+    }
+
+    /**
+     * A read with a wait time waits for a write of its stream, and is not answered by a write of another stream.
+     */
+    public void testReadWaitsForWriteOfItsStream() throws Exception {
+        String streamId = randomIdentifier();
+        writeMetadata(running(streamId));
+        ActionFuture<Response> read = client().execute(
+            TransportReadStreamPagesAction.TYPE,
+            fromRow(streamId, 0, TimeValue.timeValueMinutes(1))
+        );
+        assertBusy(() -> assertThat(waitingReaders(), equalTo(1)));
+
+        writePages(randomValueOtherThan(streamId, () -> randomIdentifier()), 0, randomBlobs(1));
+        assertFalse(read.isDone());
+        assertThat(waitingReaders(), equalTo(1));
+
+        int pages = between(1, 4);
+        writePages(streamId, 0, randomBlobs(pages));
+        assertThat(pagesOf(read).stream().map(PageDocument::seq).toList(), equalTo(seqs(0, pages)));
+        assertThat(waitingReaders(), equalTo(0));
+    }
+
+    /**
+     * The end of a result is a write too: a read waiting for pages is answered with the end when there are none left.
+     */
+    public void testWaitingReadIsAnsweredWhenResultEnds() throws Exception {
+        String streamId = randomIdentifier();
+        StreamMetadata started = running(streamId);
+        writeMetadata(started);
+        writePages(streamId, 0, randomBlobs(2));
+        ActionFuture<Response> read = client().execute(
+            TransportReadStreamPagesAction.TYPE,
+            fromRow(streamId, 20, TimeValue.timeValueMinutes(1))
+        );
+        assertBusy(() -> assertThat(waitingReaders(), equalTo(1)));
+
+        writeMetadata(started.complete(false, 10, 2, 20L));
+        Response response = read.actionGet(TEST_REQUEST_TIMEOUT);
+        try {
+            assertTrue(response.resultEnded());
+            assertThat(response.pages(), empty());
+        } finally {
+            response.decRef();
+        }
+    }
+
+    /**
+     * When the wait time is over, the read answers with what it finds, which may be nothing, and does not end the result.
+     */
+    public void testReadAnswersNothingWhenWaitTimeIsOver() {
+        String streamId = randomIdentifier();
+        writeMetadata(running(streamId));
+        Request request = fromRow(streamId, 0, TimeValue.timeValueMillis(between(1, 200)));
+        assertThat(seqsOf(request), empty());
+        assertFalse(resultEnded(request));
+        assertThat(waitingReaders(), equalTo(0));
     }
 
     /**
      * Reading from a row starts at the page that holds it. The pages written by {@link #writePages} hold 10 rows each.
      */
     public void testReadFromRow() {
-        String streamId = randomAlphaOfLength(12);
+        String streamId = randomIdentifier();
         writePages(streamId, 0, randomBlobs(4));
         refreshPages();
         assertThat(firstSeqFromRow(streamId, 0), equalTo(0));
@@ -192,67 +299,10 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
     }
 
     /**
-     * A row before the first stored page is never stored: its read starts at the first stored page in all segments.
-     */
-    public void testReadFromRowBeforeStoredPages() {
-        String streamId = randomAlphaOfLength(12);
-        writeMetadata(running(streamId));
-        writePages(streamId, 3, randomBlobs(2));
-        refreshPages();
-        assertThat(firstSeqFromRow(streamId, 5), equalTo(3));
-
-        // the later pages in another segment
-        writePages(streamId, 5, randomBlobs(2));
-        refreshPages();
-        assertThat(firstSeqFromRow(streamId, 29), equalTo(3));
-        assertThat(firstSeqFromRow(streamId, 30), equalTo(3));
-    }
-
-    public void testReadFromSeqBeforeStoredPages() {
-        String streamId = randomAlphaOfLength(12);
-        int firstStored = between(1, 2 * TransportReadStreamPagesAction.MAX_BATCH_ROWS);
-        int pages = firstStored + 2;
-        StreamMetadata started = running(streamId);
-        writeMetadata(started);
-        writePages(streamId, firstStored, randomBlobs(2));
-        writeMetadata(
-            randomFrom(
-                started.complete(false, 10, pages, pages * 10L),
-                started.failed(false, 10, new IllegalStateException("boom")),
-                started.canceled()
-            )
-        );
-        refreshPages();
-
-        {
-            Response response = client().execute(
-                TransportReadStreamPagesAction.TYPE,
-                Request.fromSeq(streamId, between(0, firstStored - 1))
-            ).actionGet(TEST_REQUEST_TIMEOUT);
-            try {
-                assertThat(response.pages().stream().map(PageDocument::seq).toList(), equalTo(seqs(firstStored, pages)));
-                assertThat(response.resultEnded(), equalTo(true));
-            } finally {
-                response.decRef();
-            }
-        }
-        {
-            Response response = client().execute(TransportReadStreamPagesAction.TYPE, Request.fromRow(streamId, 0))
-                .actionGet(TEST_REQUEST_TIMEOUT);
-            try {
-                assertThat(response.pages().stream().map(PageDocument::seq).toList(), equalTo(seqs(firstStored, pages)));
-                assertThat(response.resultEnded(), equalTo(true));
-            } finally {
-                response.decRef();
-            }
-        }
-    }
-
-    /**
      * A read of a page that is not visible finds none, so that the pages after it are read once it is.
      */
     public void testReadStopsAtMissingPage() {
-        String streamId = randomAlphaOfLength(12);
+        String streamId = randomIdentifier();
         int before = between(1, 4);
         writePages(streamId, 0, randomBlobs(before));
         writePages(streamId, before + 1, randomBlobs(between(1, 4)));
@@ -260,20 +310,23 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
 
         List<PageDocument> pages = readAll(streamId, 0);
         assertThat(pages.stream().map(PageDocument::seq).toList(), equalTo(IntStream.range(0, before).boxed().toList()));
-        assertThat(read(Request.fromSeq(streamId, before + 1)).seq(), equalTo(before + 1));
+        assertThat(read(fromSeq(streamId, before + 1)).seq(), equalTo(before + 1));
     }
 
     /**
      * The page of a read is charged to the request breaker: a page that trips it fails the read.
      */
     public void testReadChargesRequestBreaker() {
-        String streamId = randomAlphaOfLength(12);
-        int pageBytes = 64 * 1024;
-        writePages(streamId, 0, sameSizeBlobs(2, pageBytes));
+        String streamId = randomIdentifier();
+        int pageBytes = 128 * 1024;
+        writePages(streamId, 0, sameSizeBlobs(3, pageBytes));
         refreshPages();
-        Request request = Request.fromSeq(streamId, 1);
+        // replica recovery replays the pages on a node and charges the request breaker while it does
+        ensureGreen(EsqlStreamResultsIndexDescriptor.INDEX);
+        Request request = Request.fromSeq(streamId, 1, DEFAULT_MAX_BATCH_ROWS, pageBytes + 1, TimeValue.ZERO, true);
+        long baseline = getRequestBreakerUsed();
         try {
-            setRequestBreakerLimit(pageBytes * 3 / 2 + "b");
+            setRequestBreakerLimit(baseline + pageBytes * 2 - 1 + "b");
             assertThat(read(request).seq(), equalTo(1));
 
             setRequestBreakerLimit(pageBytes / 2 + "b");
@@ -291,7 +344,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         String coordinator = internalCluster().startCoordinatingOnlyNode(
             Settings.builder().put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), "16kb").build()
         );
-        String streamId = randomAlphaOfLength(12);
+        String streamId = randomIdentifier();
         writePages(streamId, 0, sameSizeBlobs(1, 64 * 1024));
         refreshPages();
         ensureGreen(EsqlStreamResultsIndexDescriptor.INDEX);
@@ -308,7 +361,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         try {
             expectThrows(
                 CircuitBreakingException.class,
-                () -> pageOf(client(coordinator).execute(TransportReadStreamPagesAction.TYPE, Request.fromSeq(streamId, 0)))
+                () -> pageOf(client(coordinator).execute(TransportReadStreamPagesAction.TYPE, fromSeq(streamId, 0)))
             );
             assertThat(shardReads.get(), equalTo(1));
         } finally {
@@ -324,7 +377,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
      * queries are disabled: the fields of the index have doc values only.
      */
     public void testReadAmongResultsWithExpensiveQueriesDisabled() {
-        List<String> streamIds = IntStream.range(0, between(2, 5)).mapToObj(i -> randomAlphaOfLength(12)).toList();
+        List<String> streamIds = IntStream.range(0, between(2, 5)).mapToObj(i -> randomIdentifier()).toList();
         int batches = between(2, 4);
         int pagesPerBatch = between(1, 5);
         for (int b = 0; b < batches; b++) {
@@ -404,11 +457,11 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         assertThat(copies, greaterThan(0));
         for (int i = 0; i < 20; i++) {
             int fromSeq = between(0, pageCount - 1);
-            assertThat(read(Request.fromSeq(streamId, fromSeq)).seq(), equalTo(fromSeq));
+            assertThat(read(fromSeq(streamId, fromSeq)).seq(), equalTo(fromSeq));
             long row = randomLongBetween(0, pageCount * 10L - 1);
             assertThat(firstSeqFromRow(streamId, row), equalTo((int) (row / 10)));
         }
-        assertThat(read(Request.fromSeq(streamId, pageCount)), nullValue());
+        assertThat(read(fromSeq(streamId, pageCount)), nullValue());
         assertThat(firstSeqFromRow(streamId, pageCount * 10L), equalTo(-1));
     }
 
@@ -476,6 +529,17 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         return new OriginSettingClient(client(), ClientHelper.ESQL_ORIGIN);
     }
 
+    /**
+     * The readers waiting for a write on all nodes.
+     */
+    public static int waitingReaders() {
+        int waiting = 0;
+        for (StreamWriteNotifier notifier : internalCluster().getInstances(StreamWriteNotifier.class)) {
+            waiting += notifier.waiterCount();
+        }
+        return waiting;
+    }
+
     private void refreshPages() {
         esqlClient().admin().indices().prepareRefresh(EsqlStreamResultsIndexDescriptor.INDEX).get();
     }
@@ -497,7 +561,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
     }
 
     private int firstSeqFromRow(String streamId, long row) {
-        PageDocument page = read(Request.fromRow(streamId, row));
+        PageDocument page = read(fromRow(streamId, row, TimeValue.ZERO));
         return page == null ? -1 : page.seq();
     }
 
@@ -551,10 +615,10 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
      */
     private List<PageDocument> readAll(String streamId, int fromSeq) {
         List<PageDocument> pages = new ArrayList<>();
-        List<PageDocument> batch = pagesOf(client().execute(TransportReadStreamPagesAction.TYPE, Request.fromSeq(streamId, fromSeq)));
+        List<PageDocument> batch = pagesOf(client().execute(TransportReadStreamPagesAction.TYPE, fromSeq(streamId, fromSeq)));
         while (batch.isEmpty() == false) {
             pages.addAll(batch);
-            batch = pagesOf(client().execute(TransportReadStreamPagesAction.TYPE, Request.fromSeq(streamId, fromSeq + pages.size())));
+            batch = pagesOf(client().execute(TransportReadStreamPagesAction.TYPE, fromSeq(streamId, fromSeq + pages.size())));
         }
         return pages;
     }

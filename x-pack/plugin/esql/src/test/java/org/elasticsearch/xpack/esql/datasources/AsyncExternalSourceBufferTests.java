@@ -22,8 +22,11 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonReaderStatus;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractMeteredStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStats;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStatsCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
@@ -36,10 +39,13 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -68,6 +74,51 @@ public class AsyncExternalSourceBufferTests extends ESTestCase {
         return new Page(blocks);
     }
 
+    /**
+     * Provenance is stamped on the final snapshot only, the one that reaches the coordinator, and never overrides a
+     * key the producer set itself.
+     */
+    public void testFinalSnapshotCarriesProvenance() {
+        AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+        buffer.statsProvenance(
+            path -> Map.of(ExternalStats.SOURCE_IDENTITY_KEY, "producer", ExternalStats.OBJECT_VERSION_KEY, "v-" + path)
+        );
+        List<Map<String, Object>> contributions = buffer.capturedSourceMetadataSink()
+            .computeIfAbsent("a", k -> Collections.synchronizedList(new ArrayList<>()));
+        contributions.add(Map.of(ExternalStats.MTIME_MILLIS_KEY, 1L));
+        contributions.add(Map.of(ExternalStats.MTIME_MILLIS_KEY, 1L, ExternalStats.OBJECT_VERSION_KEY, "own"));
+
+        assertEquals(
+            "an in-flight snapshot is not stamped",
+            List.of(Map.of(ExternalStats.MTIME_MILLIS_KEY, 1L), contributions.get(1)),
+            buffer.capturedSourceMetadataSnapshot().get("a")
+        );
+
+        buffer.finish(true);
+        assertTrue(buffer.isFinished());
+        assertEquals(
+            List.of(
+                Map.of(
+                    ExternalStats.MTIME_MILLIS_KEY,
+                    1L,
+                    ExternalStats.SOURCE_IDENTITY_KEY,
+                    "producer",
+                    ExternalStats.OBJECT_VERSION_KEY,
+                    "v-a"
+                ),
+                Map.of(
+                    ExternalStats.MTIME_MILLIS_KEY,
+                    1L,
+                    ExternalStats.SOURCE_IDENTITY_KEY,
+                    "producer",
+                    ExternalStats.OBJECT_VERSION_KEY,
+                    "own"
+                )
+            ),
+            buffer.capturedSourceMetadataSnapshot().get("a")
+        );
+    }
+
     public void testWaitForSpaceReturnsCompletedWhenBufferHasRoom() {
         AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
         SubscribableListener<Void> space = buffer.waitForSpace();
@@ -90,6 +141,21 @@ public class AsyncExternalSourceBufferTests extends ESTestCase {
         buffer.pollPage().releaseBlocks();
         assertTrue("waitForSpace should complete after pollPage frees space", space.isDone());
 
+        buffer.finish(true);
+    }
+
+    public void testPollPageCallbackRunsBeforeSizeDrops() {
+        AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+        buffer.addPage(createTestPage(2, 10));
+        assertEquals(1, buffer.size());
+        AtomicBoolean sawPageWhileSized = new AtomicBoolean();
+        Page polled = buffer.pollPage(page -> {
+            assertEquals(1, buffer.size());
+            sawPageWhileSized.set(true);
+        });
+        assertTrue(sawPageWhileSized.get());
+        assertEquals(0, buffer.size());
+        polled.releaseBlocks();
         buffer.finish(true);
     }
 
@@ -141,6 +207,46 @@ public class AsyncExternalSourceBufferTests extends ESTestCase {
         assertSame("STOP keeps the queued page reachable", queued, buffer.pollPage());
         queued.releaseBlocks();
         buffer.finish(true);
+    }
+
+    /** STOP marks a running read partial before the buffer completes, so the driver's final status carries it. */
+    public void testStopMarksPartialBeforeCompletion() {
+        AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+        AtomicBoolean partialAtCompletion = new AtomicBoolean();
+        buffer.addCompletionListener(ActionListener.running(() -> partialAtCompletion.set(buffer.isPartial())));
+
+        assertTrue(buffer.stop());
+        assertTrue(buffer.isFinished());
+        assertTrue(partialAtCompletion.get());
+    }
+
+    /** STOP after the producer finished on its own cuts nothing and leaves the read complete. */
+    public void testStopAfterNaturalFinishIsNotPartial() {
+        AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+        assertTrue(buffer.finish(false));
+
+        assertFalse(buffer.stop());
+        assertFalse(buffer.isPartial());
+    }
+
+    /** STOP racing natural EOF: exactly one wins, and the read is partial only if STOP won. */
+    public void testStopRacingNaturalFinishIsPartialOnlyIfStopWins() throws Exception {
+        for (int i = 0; i < 100; i++) {
+            AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+            CyclicBarrier barrier = new CyclicBarrier(2);
+            AtomicBoolean eofWon = new AtomicBoolean();
+            Thread producer = new Thread(() -> {
+                safeAwait(barrier);
+                eofWon.set(buffer.finish(false));
+            });
+            producer.start();
+            safeAwait(barrier);
+            boolean stopWon = buffer.stop();
+            producer.join();
+
+            assertNotEquals(stopWon, eofWon.get());
+            assertEquals(stopWon, buffer.isPartial());
+        }
     }
 
     public void testWaitForReadyOrFinishedCompletesOnFailure() {
@@ -999,6 +1105,81 @@ public class AsyncExternalSourceBufferTests extends ESTestCase {
         @Override
         public StoragePath path() {
             return StoragePath.of("s3://bucket/test");
+        }
+    }
+
+    public void testLateDiskCacheWriteAndEvictionRetainedAfterObjectTurnover() {
+        AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+        DiskCacheStatsCounters obj1Counters = new DiskCacheStatsCounters();
+        StorageObject obj1 = new AttachableDiskCacheStorageObject(obj1Counters);
+        StorageObject obj2 = new AttachableDiskCacheStorageObject(new DiskCacheStatsCounters());
+
+        buffer.trackStorageObject(obj1);
+        obj1Counters.recordDataMiss();
+        obj1Counters.recordDataBytesFromSource(1024L);
+        // Simulate object close/turnover before queued background cache write completes.
+        buffer.finishInFlightBytes();
+        buffer.trackStorageObject(obj2);
+
+        // Background writer finishes old object's task after turnover.
+        obj1Counters.recordDataWrite(1024L);
+        obj1Counters.recordDataEviction();
+
+        DiskCacheStats stats = buffer.diskCacheStats();
+        assertEquals(1L, stats.dataMisses());
+        assertEquals(1024L, stats.dataBytesFromSource());
+        assertEquals(1L, stats.dataWrites());
+        assertEquals(1024L, stats.dataBytesWritten());
+        assertEquals(1L, stats.dataEvictions());
+        assertTrue(obj1.diskCacheStats().isZero());
+    }
+
+    private static final class AttachableDiskCacheStorageObject extends AbstractTestStorageObject {
+        private final DiskCacheStatsCounters counters;
+
+        AttachableDiskCacheStorageObject(DiskCacheStatsCounters counters) {
+            this.counters = counters;
+        }
+
+        @Override
+        public boolean attachDiskCacheStats(DiskCacheStatsCounters target) {
+            counters.attachSink(target);
+            return true;
+        }
+
+        @Override
+        public DiskCacheStats diskCacheStats() {
+            return counters.snapshot();
+        }
+
+        @Override
+        public StorageIdentity storageIdentity() {
+            return StorageIdentity.unique();
+        }
+
+        @Override
+        public InputStream newStream(long position, long length) {
+            return InputStream.nullInputStream();
+        }
+
+        @Override
+        public long length() {
+            return 0;
+        }
+
+        @Override
+        public Instant lastModified() {
+            return Instant.EPOCH;
+        }
+
+        @Override
+        public boolean exists() {
+            return true;
+        }
+
+        @Override
+        public StoragePath path() {
+            return StoragePath.of("s3://bucket/turnover.parquet");
         }
     }
 

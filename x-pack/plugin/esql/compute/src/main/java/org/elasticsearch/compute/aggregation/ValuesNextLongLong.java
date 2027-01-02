@@ -7,10 +7,12 @@
 
 package org.elasticsearch.compute.aggregation;
 
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.util.LongLongHashTable;
 import org.elasticsearch.compute.aggregation.blockhash.HashImplFactory;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.IntVector;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 
@@ -28,20 +30,46 @@ public class ValuesNextLongLong implements Releasable {
         this.hashes = HashImplFactory.newLongLongHash(blockFactory);
     }
 
-    void add(int groupId, long v) {
-        hashes.add(groupId, v);
+    /**
+     * Records {@code (groupId, v)} and returns {@code true} if the pair was newly inserted.
+     */
+    boolean add(int groupId, long v) {
+        return hashes.add(groupId, v) >= 0;
     }
 
-    void add(int groupId, double v) {
-        add(groupId, Double.doubleToLongBits(v));
+    /**
+     * Adds {@code length} {@code (groupId, v)} pairs in bulk, writing raw signed ids into {@code rawIds}.
+     */
+    void bulkAddRaw(long[] groupIds, long[] values, int[] rawIds, int length) {
+        hashes.bulkAddRaw(groupIds, values, rawIds, length);
+    }
+
+    /**
+     * Records {@code (groupId, v)} using IEEE bit representation and returns {@code true} if the pair was newly inserted.
+     */
+    boolean add(int groupId, double v) {
+        return add(groupId, Double.doubleToLongBits(v));
     }
 
     long getLong(ValuesNextPreparedForEmitting prepared, int index) {
         return hashes.getKey2(prepared.ids[index]);
     }
 
+    long getLongByEntryId(int entryId) {
+        return hashes.getKey2(entryId);
+    }
+
     double getDouble(ValuesNextPreparedForEmitting prepared, int index) {
         return Double.longBitsToDouble(getLong(prepared, index));
+    }
+
+    @Nullable
+    ValuesPartitionedState.NextIndex buildPartitionIndex(CircuitBreaker breaker, int maxGroup) {
+        return ValuesPartitionedState.NextIndex.build(breaker, hashes, maxGroup);
+    }
+
+    long ramBytesUsed() {
+        return hashes.ramBytesUsed();
     }
 
     ValuesNextPreparedForEmitting prepareForEmitting(BlockFactory blockFactory, IntVector selected) {

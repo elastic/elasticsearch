@@ -104,7 +104,7 @@ public abstract class AbstractColumnarArrayOrderSyntheticSourceTestCase extends 
      * A scalar {@code null} (written via {@code b.nullField("field")}) is the field being absent, the same as
      * {@link #testEmptyArray()}. In a strictly columnar index a null counts only where it is an element of the field's own array,
      * which is the position synthetic source has to put it back into; a null standing on its own has no such position and writes
-     * no slot. See {@link MultiValuedBinaryDocValuesField#keepsNullSlot}.
+     * no slot. See {@link ColumnarNullPolicy}.
      */
     public void testScalarNullIsAbsent() throws IOException {
         var mapper = columnarMapper();

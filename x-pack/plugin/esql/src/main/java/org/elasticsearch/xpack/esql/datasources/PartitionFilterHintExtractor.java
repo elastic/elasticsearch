@@ -131,7 +131,22 @@ public final class PartitionFilterHintExtractor {
         }
     }
 
-    public record PartitionFilterHint(String columnName, Operator operator, List<Object> values) {
+    public record PartitionFilterHint(
+        String columnName,
+        Operator operator,
+        List<Object> values,
+        boolean identityBind,
+        boolean specProjected
+    ) {
+        /** A filter written on the named column. {@code identityBind} and {@code specProjected} are false. */
+        public PartitionFilterHint(String columnName, Operator operator, List<Object> values) {
+            this(columnName, operator, values, false, false);
+        }
+
+        public PartitionFilterHint(String columnName, Operator operator, List<Object> values, boolean identityBind) {
+            this(columnName, operator, values, identityBind, false);
+        }
+
         public PartitionFilterHint {
             if (columnName == null) {
                 throw new IllegalArgumentException("columnName cannot be null");
@@ -140,6 +155,23 @@ public final class PartitionFilterHintExtractor {
                 throw new IllegalArgumentException("operator cannot be null");
             }
             values = values != null ? List.copyOf(values) : List.of();
+        }
+
+        /**
+         * An identity projection of a filter on the physical file column. The hint is stored under the path key, but
+         * a declared partition type that cannot hold the folder text must not decide it: that rounding is the virtual
+         * column's value, not the file column's.
+         */
+        public static PartitionFilterHint identityBind(String columnName, Operator operator, List<Object> values) {
+            return new PartitionFilterHint(columnName, operator, values, true, true);
+        }
+
+        /**
+         * A hint projected from a physical file column via {@code partition_spec} (e.g. a temporal grain {@code IN}).
+         * Unlike a direct filter on the partition column, it does not prove the partition column itself is non-null.
+         */
+        public static PartitionFilterHint specProjected(String columnName, Operator operator, List<Object> values) {
+            return new PartitionFilterHint(columnName, operator, values, false, true);
         }
 
         public boolean isSingleValue() {

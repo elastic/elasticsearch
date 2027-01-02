@@ -20,20 +20,22 @@ import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexTemplateMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
-import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.LocalCircuitBreaker;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.test.ComputeTestCase;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexNotFoundException;
@@ -42,6 +44,7 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.indices.CrankyCircuitBreakerService;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.XContentType;
@@ -64,8 +67,11 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Delayed;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.into.IntoPageWriter.Factory.Indexing.INDEX;
@@ -81,6 +87,7 @@ import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.REFUSED_WI
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.REFUSED_WITH_LONG_MESSAGE;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.REJECTED;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.REMOTE_MAPPER_REJECTED;
+import static org.elasticsearch.xpack.esql.into.IntoTestUtils.PAGE_BYTES;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.bulks;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.mockBigArrays;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.noFailures;
@@ -103,7 +110,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
         new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME)
     );
 
-    private ThreadPool threadPool;
+    private ManualTimerThreadPool threadPool;
     private IntoTestUtils.CapturingClient client;
     private BlockFactory factory;
     private DriverContext driverContext;
@@ -112,7 +119,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
 
     @Before
     public void setUpWriter() {
-        threadPool = new TestThreadPool(getTestName());
+        threadPool = new ManualTimerThreadPool(getTestName());
         client = new IntoTestUtils.CapturingClient(threadPool);
         factory = blockFactory();
         driverContext = new DriverContext(mockBigArrays(), factory, null);
@@ -120,11 +127,73 @@ public class IntoPageWriterTests extends ComputeTestCase {
         writer = sink.create(driverContext);
     }
 
+    /** Holds what is scheduled until the test runs it, so that no test waits for a timer. */
+    private static final class ManualTimerThreadPool extends TestThreadPool {
+        private final List<Timer> timers = new ArrayList<>();
+
+        ManualTimerThreadPool(String name) {
+            super(name);
+        }
+
+        @Override
+        public synchronized Scheduler.ScheduledCancellable schedule(Runnable command, TimeValue delay, Executor executor) {
+            Timer timer = new Timer(command);
+            timers.add(timer);
+            return timer;
+        }
+
+        /** Runs the timers that were not cancelled, in the order they were scheduled. */
+        synchronized void runTimers() {
+            List<Timer> due = List.copyOf(timers);
+            timers.clear();
+            for (Timer timer : due) {
+                if (timer.cancelled == false) {
+                    timer.command.run();
+                }
+            }
+        }
+
+        synchronized boolean hasTimers() {
+            return timers.stream().anyMatch(timer -> timer.cancelled == false);
+        }
+
+        private static final class Timer implements Scheduler.ScheduledCancellable {
+            private final Runnable command;
+            private boolean cancelled;
+
+            Timer(Runnable command) {
+                this.command = command;
+            }
+
+            @Override
+            public boolean cancel() {
+                boolean wasCancelled = cancelled;
+                cancelled = true;
+                return wasCancelled == false;
+            }
+
+            @Override
+            public boolean isCancelled() {
+                return cancelled;
+            }
+
+            @Override
+            public long getDelay(TimeUnit unit) {
+                return 0;
+            }
+
+            @Override
+            public int compareTo(Delayed other) {
+                return 0;
+            }
+        }
+    }
+
     @After
     public void stopThreadPool() {
         if (client != null) {
             while (client.listeners.isEmpty() == false) {
-                client.fail(new EsRejectedExecutionException("test cleanup"));
+                client.fail(new IllegalStateException("test cleanup"));
             }
         }
         if (threadPool != null) {
@@ -177,6 +246,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertThat(client.bulks, hasSize(1));
         BulkRequest bulk = client.bulks.getFirst();
         assertTrue(bulk.hasPreBuiltBatches());
+        assertFalse(bulk.autoCreateIndex());
         assertThat(bulk.requests().stream().map(r -> ((IndexRequest) r).indexSource().rowIndex()).toList(), equalTo(List.of(0, 1)));
         assertThat(
             sources(bulk),
@@ -256,9 +326,9 @@ public class IntoPageWriterTests extends ComputeTestCase {
     }
 
     public void testCrankyBreakerReleasesAndStatsMatchWrittenRows() {
-        BlockFactory crankyFactory = crankyBlockFactory();
-        var crankySink = newSink(crankyFactory.breaker());
-        IntoPageWriter crankyWriter = crankySink.create(new DriverContext(mockBigArrays(), crankyFactory, null));
+        CircuitBreaker breaker = new CrankyCircuitBreakerService.CrankyCircuitBreaker(2);
+        var crankySink = newSink(breaker);
+        IntoPageWriter crankyWriter = crankySink.create(new DriverContext(mockBigArrays(), factory, null));
         int written = 0;
         boolean tripped = false;
         for (int i = 0; i < 1000; i++) {
@@ -273,9 +343,9 @@ public class IntoPageWriterTests extends ComputeTestCase {
             client.answer(CREATED);
             written += actions;
         }
-        assertTrue(tripped);
+        assertTrue("cranky breaker did not trip", tripped);
         assertThat(client.bulks, empty());
-        assertThat(crankyFactory.breaker().getUsed(), equalTo(0L));
+        assertThat(breaker.getUsed(), equalTo(0L));
         assertThat(crankyWriter.stats(), equalTo(noFailures(written, written)));
     }
 
@@ -298,6 +368,73 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertThat(writer.stats(), equalTo(noFailures(2, 2)));
     }
 
+    /** An async STOP runs the stop hooks of the driver: the writer drops what it is offered from then on. */
+    public void testStopDropsLaterPagesAndFinishesWithWhatWasTaken() {
+        writer.consume(page("h1"));
+        assertThat(client.bulks, hasSize(1));
+
+        assertTrue("a write was cut", driverContext.runStopHooks());
+        assertFalse("nothing is left to cut", driverContext.runStopHooks());
+        writer.consume(page("h2"));
+        writer.finish();
+        assertThat("no page is written after the stop", client.bulks, hasSize(1));
+        assertFalse("the bulk in flight still settles", writer.isFinished());
+
+        client.answer(CREATED);
+        assertTrue(writer.isFinished());
+        assertThat(client.bulks, empty());
+        assertThat(sink.failure(), nullValue());
+        assertThat(writer.stats(), equalTo(noFailures(1, 1)));
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+    }
+
+    /** A stopped query answers as soon as it can: the rows that were taken but not sent are dropped, not sent after the stop. */
+    public void testStopDropsTheRowsThatWereNotSent() {
+        writer.consume(page("sent"));
+        writer.consume(page("held"));
+        assertThat(client.bulks, hasSize(1));
+
+        assertTrue(driverContext.runStopHooks());
+        assertTrue("a stopped writer does not wait for capacity", writer.isBlocked().listener().isDone());
+        writer.finish();
+        client.answer(CREATED);
+        assertThat("the held rows are not sent", client.bulks, empty());
+        assertTrue(writer.isFinished());
+        assertThat(sink.failure(), nullValue());
+        assertThat(writer.stats(), equalTo(noFailures(1, 1)));
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+        assertFalse(driverContext.hasPendingAsyncActions());
+    }
+
+    /**
+     * A write that took its last page is not done while its bulks are in flight: a stop then still cuts it, so that the query waits
+     * for the statistics of those bulks and does not answer without them.
+     */
+    public void testStopAfterTheLastPageCutsAWriteThatHasNotSettled() {
+        writer.consume(page("h1"));
+        writer.finish();
+        assertThat(client.bulks, hasSize(1));
+
+        assertTrue("the bulk has not settled", driverContext.runStopHooks());
+        assertFalse("nothing is left to cut", driverContext.runStopHooks());
+        assertFalse("the bulk in flight still settles", writer.isFinished());
+        client.answer(CREATED);
+        assertTrue(writer.isFinished());
+        assertThat(sink.failure(), nullValue());
+        assertThat(writer.stats(), equalTo(noFailures(1, 1)));
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+        assertFalse(driverContext.hasPendingAsyncActions());
+    }
+
+    public void testStopAfterTheBulksSettledCutsNothing() {
+        writer.consume(page("h1"));
+        writer.finish();
+        client.answer(CREATED);
+        assertTrue(writer.isFinished());
+        assertFalse("the write is done", driverContext.runStopHooks());
+        assertThat(writer.stats(), equalTo(noFailures(1, 1)));
+    }
+
     public void testCloseAfterFinishKeepsTheAsyncActionUntilBulksSettle() {
         writer.consume(page("h1"));
         writer.finish();
@@ -305,6 +442,18 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertTrue(driverContext.hasPendingAsyncActions());
         client.answer(CREATED);
         assertFalse(driverContext.hasPendingAsyncActions());
+    }
+
+    /** Closing the writer after finish() releases the rows that wait for a retry. */
+    public void testCloseAfterFinishDropsRowsThatWaitToBeSentAgain() {
+        writer.consume(page("ok", "busy"));
+        writer.finish();
+        client.answer(CREATED, REJECTED);
+        assertTrue(threadPool.hasTimers());
+        writer.close();
+        assertFalse(threadPool.hasTimers());
+        assertFalse(driverContext.hasPendingAsyncActions());
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
     }
 
     public void testCloseWithoutFinishDropsRowsThatWereNotSent() {
@@ -428,18 +577,21 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertThat(details.getFirst(), startsWith("[400] xxx"));
     }
 
-    public void testKeepGoingStillFailsOnTransientItemFailure() {
+    /** A row rejected with 429 is sent again under {@code keep_going} and counted once. */
+    public void testKeepGoingSendsATransientItemFailureAgain() {
         keepGoingSink();
         writer.consume(page("ok", "busy"));
         client.answer(CREATED, REJECTED);
+        assertThat(client.bulks, empty());
+        threadPool.runTimers();
+        assertThat(client.bulks, hasSize(1));
+        client.answer(CREATED);
         writer.finish();
 
-        ElasticsearchStatusException failure = asInstanceOf(ElasticsearchStatusException.class, sink.failure());
-        assertThat(failure.status(), equalTo(RestStatus.TOO_MANY_REQUESTS));
+        assertNull(sink.failure());
+        assertThat(writer.stats().total(), equalTo(2L));
+        assertThat(writer.stats().created(), equalTo(2L));
         assertThat(writer.stats().failures(), equalTo(0L));
-
-        writer.consume(page("dropped"));
-        assertThat(client.bulks, empty());
     }
 
     /** A caller who may not write has not sent a row the destination dislikes, so the query fails, whatever {@code keep_going} says. */
@@ -500,7 +652,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
     public void testKeepGoingStillFailsOnWholeBulkFailure() {
         keepGoingSink();
         writer.consume(page("h1"));
-        Exception rejected = new EsRejectedExecutionException("rejected");
+        Exception rejected = new IllegalStateException("rejected");
         client.fail(rejected);
         writer.finish();
 
@@ -509,7 +661,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
 
     public void testWholeBulkFailureIsRecordedAndSettles() {
         writer.consume(page("h1"));
-        Exception rejected = new EsRejectedExecutionException("rejected");
+        Exception rejected = new IllegalStateException("rejected");
         client.fail(rejected);
         writer.finish();
 
@@ -907,7 +1059,17 @@ public class IntoPageWriterTests extends ComputeTestCase {
         IntoOptions options,
         boolean writesToDataStream
     ) {
-        return IntoPageWriter.Factory.createFactory(bulks(), client, breaker, DEST, columns, INDEX, options, writesToDataStream);
+        return IntoPageWriter.Factory.createFactory(
+            bulks(),
+            client,
+            breaker,
+            DEST,
+            columns,
+            INDEX,
+            options,
+            writesToDataStream,
+            PAGE_BYTES
+        );
     }
 
     /** Replaces the default {@link #sink} and {@link #writer} with ones that run under {@code keep_going}. */
@@ -1082,6 +1244,199 @@ public class IntoPageWriterTests extends ComputeTestCase {
         while (client.bulks.isEmpty() == false) {
             client.answer(CREATED);
         }
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+    }
+
+    /** {@code count} host values of {@code width} bytes each, that start with their position. */
+    private static String[] hosts(int count, int width) {
+        String[] hosts = new String[count];
+        for (int i = 0; i < count; i++) {
+            hosts[i] = Strings.format("%08d", i) + "x".repeat(width - 8);
+        }
+        return hosts;
+    }
+
+    /** The hosts of the bulks the writer sent, which are answered as they come, until it has nothing more to send. */
+    private record Delivered(List<String> hosts, long largestBulkHostBytes, int bulks) {}
+
+    private Delivered answerEveryBulk() throws IOException {
+        List<String> hosts = new ArrayList<>();
+        long largest = 0;
+        int bulks = 0;
+        while (client.bulks.isEmpty() == false) {
+            BulkRequest bulk = client.bulks.getFirst();
+            long bulkHostBytes = 0;
+            for (Map<String, Object> source : sources(bulk)) {
+                String host = (String) source.get("host");
+                hosts.add(host);
+                bulkHostBytes += host.length();
+            }
+            largest = Math.max(largest, bulkHostBytes);
+            bulks++;
+            IntoTestUtils.Outcome[] created = new IntoTestUtils.Outcome[bulk.numberOfActions()];
+            Arrays.fill(created, CREATED);
+            client.answer(created);
+            // the driver goes on with the page it holds
+            writer.isBlocked();
+        }
+        return new Delivered(hosts, largest, bulks);
+    }
+
+    /** Rows of {@code width} bytes that make a page of between {@code min} and {@code max} normal pages. */
+    private String[] hostsOfPages(double min, double max, int width) {
+        long pageBytes = sink.pageBytes();
+        return hosts(between((int) (min * pageBytes / width), (int) (max * pageBytes / width)), width);
+    }
+
+    public void testLargePagesAreSplitToAboutAPage() throws IOException {
+        long pageBytes = sink.pageBytes();
+        int width = between(2000, (int) (pageBytes / 10));
+        String[] hosts = hostsOfPages(12, 20, width);
+        Page page = page(hosts);
+        long bytes = page.ramBytesUsedByBlocks();
+        assertThat(bytes, greaterThan(2 * pageBytes));
+        writer.consume(page);
+        // the writer holds the rest of the page until its bulks settle, so it does not queue the whole page
+        assertThat(client.bulks, hasSize(IN_FLIGHT));
+        assertThat(driverContext.breaker().getUsed() - bytes, lessThanOrEqualTo(IN_FLIGHT * 2 * pageBytes));
+        assertFalse(writer.isBlocked().listener().isDone());
+        Delivered delivered = answerEveryBulk();
+        writer.finish();
+        assertTrue(writer.isFinished());
+        assertThat(delivered.hosts(), equalTo(Arrays.asList(hosts)));
+        // A range is about a page of rows and a bulk takes ranges until it holds the target, a page in these tests, so a bulk is
+        // a range or a little more: the slack is the rows that are rounded up to fill a range. Without the split it holds the
+        // whole page.
+        assertThat(delivered.largestBulkHostBytes(), lessThanOrEqualTo(pageBytes * 3 / 2));
+        assertThat(delivered.bulks(), greaterThan(2));
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testAPageNotMuchLargerThanAPageIsNotSplit() throws IOException {
+        long pageBytes = sink.pageBytes();
+        int width = between(2000, (int) (pageBytes / 10));
+        String[] hosts = hostsOfPages(0.1, 1.8, width);
+        Page page = page(hosts);
+        assertThat(page.ramBytesUsedByBlocks(), lessThanOrEqualTo(2 * pageBytes));
+        writer.consume(page);
+        assertThat(client.bulks, hasSize(1));
+        assertThat(client.bulks.getFirst().numberOfActions(), equalTo(hosts.length));
+        Delivered delivered = answerEveryBulk();
+        writer.finish();
+        assertTrue(writer.isFinished());
+        assertThat(delivered.hosts(), equalTo(Arrays.asList(hosts)));
+    }
+
+    public void testARowLargerThanAPageGoesThroughWithItsNeighbours() throws IOException {
+        long pageBytes = sink.pageBytes();
+        String[] hosts = hostsOfPages(3, 6, between(2000, (int) (pageBytes / 20)));
+        int huge = between(0, hosts.length - 1);
+        hosts[huge] = Strings.format("%08d", huge) + "x".repeat((int) (pageBytes * between(2, 4)));
+        writer.consume(page(hosts));
+        Delivered delivered = answerEveryBulk();
+        writer.finish();
+        assertTrue(writer.isFinished());
+        assertThat(delivered.hosts(), equalTo(Arrays.asList(hosts)));
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testFinishingWhileAPageIsSplitWaitsForItsLastRange() throws IOException {
+        String[] hosts = hostsOfPages(12, 20, between(2000, (int) (sink.pageBytes() / 10)));
+        writer.consume(page(hosts));
+        assertThat(client.bulks, hasSize(IN_FLIGHT));
+        // the driver has no more pages, but the writer has not sent the whole of this one
+        writer.finish();
+        assertFalse(writer.isFinished());
+        assertFalse(writer.isBlocked().listener().isDone());
+        Delivered delivered = answerEveryBulk();
+        assertTrue(writer.isFinished());
+        assertThat(writer.isBlocked(), equalTo(Operator.NOT_BLOCKED));
+        assertThat(delivered.hosts(), equalTo(Arrays.asList(hosts)));
+        writer.close();
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testFinishingWhileAPageIsSplitStillEndsWhenTheWriteIsStopped() throws IOException {
+        writer.consume(page(hostsOfPages(12, 20, between(2000, (int) (sink.pageBytes() / 10)))));
+        writer.finish();
+        assertFalse(writer.isFinished());
+        assertTrue(driverContext.runStopHooks());
+        answerEveryBulk();
+        assertTrue(writer.isFinished());
+        writer.close();
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+    }
+
+    /**
+     * The blocks of a page belong to the breaker of its driver, which one thread at a time may use. The bulks settle on other
+     * threads, which must not slice or release what the driver holds.
+     */
+    public void testTheRestOfASplitPageIsSlicedAndReleasedOnTheDriverThread() throws Exception {
+        try (
+            LocalCircuitBreaker local = new LocalCircuitBreaker(
+                factory.breaker(),
+                ByteSizeValue.ofKb(16).getBytes(),
+                ByteSizeValue.ofKb(64).getBytes()
+            )
+        ) {
+            writer.close();
+            CircuitBreaker queryBreaker = factory.breaker();
+            factory = factory.newChildFactory(local);
+            driverContext = new DriverContext(mockBigArrays(), factory, null);
+            // the writer charges the query's breaker, which the bulks release from other threads
+            sink = newSink(queryBreaker);
+            writer = sink.create(driverContext);
+            assertTrue(local.assertBeginRunLoop());
+            String[] hosts = hostsOfPages(12, 20, between(2000, (int) (sink.pageBytes() / 10)));
+            writer.consume(page(hosts));
+            writer.finish();
+            List<String> delivered = new ArrayList<>();
+            while (writer.isFinished() == false) {
+                BulkRequest bulk = client.bulks.getFirst();
+                for (Map<String, Object> source : sources(bulk)) {
+                    delivered.add((String) source.get("host"));
+                }
+                IntoTestUtils.Outcome[] created = new IntoTestUtils.Outcome[bulk.numberOfActions()];
+                Arrays.fill(created, CREATED);
+                onAnotherThread(() -> client.answer(created));
+                writer.isBlocked();
+            }
+            assertThat(delivered, equalTo(Arrays.asList(hosts)));
+            writer.close();
+            assertTrue(local.assertEndRunLoop());
+        }
+    }
+
+    private static void onAnotherThread(Runnable action) throws InterruptedException {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread thread = new Thread(() -> {
+            try {
+                action.run();
+            } catch (Throwable t) {
+                failure.set(t);
+            }
+        });
+        thread.start();
+        thread.join();
+        if (failure.get() != null) {
+            throw new AssertionError("the other thread failed", failure.get());
+        }
+    }
+
+    public void testTheRestOfASplitPageIsReleasedOnceWhateverEndsTheWrite() {
+        writer.consume(page(hostsOfPages(12, 20, between(2000, (int) (sink.pageBytes() / 10)))));
+        assertThat(client.bulks, hasSize(IN_FLIGHT));
+        switch (between(0, 2)) {
+            case 0 -> writer.close();
+            case 1 -> assertTrue(driverContext.runStopHooks());
+            case 2 -> client.fail(new IllegalStateException("boom"));
+            default -> throw new AssertionError();
+        }
+        while (client.bulks.isEmpty() == false) {
+            client.fail(new IllegalStateException("settled"));
+        }
+        writer.close();
+        // the page, its ranges and what the writer held are all given back, once
         assertThat(driverContext.breaker().getUsed(), equalTo(0L));
     }
 

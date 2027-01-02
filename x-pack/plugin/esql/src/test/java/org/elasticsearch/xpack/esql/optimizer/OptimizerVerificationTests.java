@@ -7,9 +7,21 @@
 
 package org.elasticsearch.xpack.esql.optimizer;
 
+import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.lucene.BytesRefs;
+import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.compute.aggregation.CountDistinctExactDoubleAggregatorFunctionSupplier;
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BlockUtils;
+import org.elasticsearch.compute.data.BooleanVector;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.core.Releasables;
+import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
@@ -18,16 +30,22 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.util.Holder;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinctExact;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.RLike;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -36,10 +54,12 @@ import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.TopNPreFilter;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 
@@ -444,6 +464,14 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
             err = error(fullTextAnalyzer().query("FROM test | CHANGE_POINT id ON id" + aggs));
             assertThat(aggs, err, containsString("[MATCH] function cannot be used after CHANGE_POINT when it targets an indexed field"));
         }
+        // a plain WHERE right after CHANGE_POINT is rejected already by the analyzer, and names CHANGE_POINT, not the SORT and
+        // LIMIT of its plan
+        var e = expectThrows(
+            VerificationException.class,
+            () -> fullTextAnalyzer().query("FROM test | CHANGE_POINT id ON id | WHERE match(title, \"Meditation\")")
+        );
+        assertThat(e.getMessage(), containsString("[MATCH] function cannot be used after CHANGE_POINT"));
+        assertThat(e.getMessage(), not(containsString("SORT and LIMIT")));
     }
 
     /**
@@ -475,6 +503,44 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     private TestAnalyzer coordinatorEnrichAnalyzer() {
         return analyzer().addIndex("test", "mapping-full_text_search.json")
             .addEnrichPolicy(Enrich.Mode.COORDINATOR, MATCH_TYPE, "languages", "language_code", "languages_idx", "mapping-languages.json");
+    }
+
+    /**
+     * The subquery is checked on its own, so a full-text filter in it after its {@code LOOKUP JOIN _coordinator:} is rejected.
+     */
+    public void testFullTextAfterCoordinatorLookupJoinInInSubquery() {
+        var err = error(fullTextAnalyzer().addLanguagesLookup().query("""
+            FROM test
+            | WHERE id IN (FROM test | EVAL language_code = id | LOOKUP JOIN _coordinator:languages_lookup ON language_code
+              | WHERE match(title, "Meditation") OR language_name == "English" | KEEP id)
+            """));
+        assertThat(err, containsString("references both data-side and lookup-side fields after LOOKUP JOIN _coordinator:"));
+    }
+
+    /**
+     * A {@code UnionAll} in the subquery makes the analyzer leave the check of the commands before the filter to this pass, on the
+     * plan the filter has been pushed down in, and the filter can't move past the LIMIT.
+     */
+    public void testFullTextAfterLimitWithUnionAllInInSubquery() {
+        var err = error(fullTextAnalyzer().query("""
+            FROM test
+            | LIMIT 5
+            | WHERE id IN (FROM test, (FROM test) | KEEP id)
+            | WHERE match(title, "Meditation")
+            """));
+        assertThat(err, containsString("[MATCH] function cannot be used after LIMIT"));
+    }
+
+    public void testFullTextAfterLimitWithUnionAllInJoinSubquery() {
+        assumeTrue("requires JOIN on subqueries", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
+        var err = error(analyzer().addEmployees("test").addLanguages().query("""
+            FROM test
+            | LIMIT 5
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages, (FROM languages)) ON language_code
+            | WHERE MATCH(first_name, "x")
+            """));
+        assertThat(err, containsString("[MATCH] function cannot be used after LIMIT"));
     }
 
     public void testFullTextInStatsFilterAfterFork() {
@@ -654,6 +720,183 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
             | WHERE MATCH(t, "quick fox")
             """);
         assertThat(findMatch(plan).isRuntimeSearch(), is(true));
+    }
+
+    public void testCountDistinctExactRejectedOnOlderTransportVersion() {
+        assumeTrue("COUNT_DISTINCT_EXACT is snapshot-only", Build.current().isSnapshot());
+        TestAnalyzer analyzer = analyzerWithEnrichPolicies().addIndex("test_all", "mapping-all-types.json");
+        TransportVersion previous = TransportVersionUtils.getPreviousVersion(CountDistinctExact.ESQL_COUNT_DISTINCT_EXACT);
+
+        // Ungrouped single-agg CDE on an allowed type is rewritten to GA operators before LogicalVerifier runs.
+        var ungroupedOnOld = optimizeWithMinimumVersion(analyzer, previous, "FROM test_all | STATS COUNT_DISTINCT_EXACT(long)");
+        assertNotNull(ungroupedOnOld);
+        assertFalse(
+            "expected ungrouped CDE to be rewritten before transport verification:\n" + ungroupedOnOld,
+            ungroupedOnOld.anyMatch(p -> p.expressions().stream().anyMatch(e -> e.anyMatch(CountDistinctExact.class::isInstance)))
+        );
+
+        // Grouped CDE is not rewritten and remains rejected on nodes predating ESQL_COUNT_DISTINCT_EXACT.
+        var groupedError = expectThrows(
+            VerificationException.class,
+            () -> optimizeWithMinimumVersion(analyzer, previous, "FROM test_all | STATS COUNT_DISTINCT_EXACT(long) BY keyword")
+        );
+        assertThat(groupedError.getMessage(), containsString("COUNT_DISTINCT_EXACT is not supported on every participating node"));
+
+        // Ungrouped DOUBLE CDE is skipped by the rewrite and remains rejected on older nodes.
+        var doubleError = expectThrows(
+            VerificationException.class,
+            () -> optimizeWithMinimumVersion(analyzer, previous, "FROM test_all | STATS COUNT_DISTINCT_EXACT(double)")
+        );
+        assertThat(doubleError.getMessage(), containsString("COUNT_DISTINCT_EXACT is not supported on every participating node"));
+
+        var plan = optimizeWithMinimumVersion(
+            analyzer,
+            CountDistinctExact.ESQL_COUNT_DISTINCT_EXACT,
+            "FROM test_all | STATS COUNT_DISTINCT_EXACT(long) BY keyword"
+        );
+        assertNotNull(plan);
+    }
+
+    public void testAddTopNPreFilterKeptForCountDistinctExact() {
+        assumeTrue("COUNT_DISTINCT_EXACT is snapshot-only", Build.current().isSnapshot());
+        TestAnalyzer analyzer = analyzerWithEnrichPolicies().addIndex("test_all", "mapping-all-types.json");
+        LogicalPlan plan = optimizeWithMinimumVersion(
+            analyzer,
+            TransportVersion.current(),
+            "FROM test_all | STATS COUNT_DISTINCT_EXACT(double) BY long, keyword | SORT long | LIMIT 10"
+        );
+        Holder<Aggregate> aggHolder = new Holder<>();
+        plan.forEachDown(Aggregate.class, aggHolder::setIfAbsent);
+        assertNotNull("expected Aggregate in plan: " + plan, aggHolder.get());
+        assertThat("expected TopNPreFilter directly below Aggregate: " + plan, aggHolder.get().child(), instanceOf(TopNPreFilter.class));
+    }
+
+    public void testDoubleLiteralSurrogateMatchesBitEquality() {
+        double nonCanonicalNaN = Double.longBitsToDouble(0x7ff8_0000_0000_0001L);
+        assertDoubleLiteralSurrogate(List.of(-0.0, 0.0), Literal.TRUE, 2L);
+        assertDoubleLiteralSurrogate(List.of(Double.NaN, nonCanonicalNaN), Literal.TRUE, 1L);
+        assertDoubleLiteralSurrogate(Arrays.asList(-0.0, 0.0, 0.0, Double.NaN, nonCanonicalNaN, null), Literal.TRUE, 3L);
+        assertDoubleLiteralSurrogate(List.of(-0.0, 0.0), Literal.FALSE, 2L);
+
+        // Multi-run input with -0.0/0.0/NaN duplicates spread across runs.
+        List<Double> multiRun = new ArrayList<>(206);
+        multiRun.add(-0.0);
+        multiRun.add(Double.NaN);
+        for (int i = 100; i < 200; i++) {
+            multiRun.add((double) i);
+        }
+        multiRun.add(0.0);
+        multiRun.add(null);
+        for (int i = 0; i < 100; i++) {
+            multiRun.add((double) i);
+        }
+        multiRun.add(nonCanonicalNaN);
+        multiRun.add(-0.0);
+        assertDoubleLiteralSurrogate(multiRun, Literal.TRUE, 202L);
+
+        // Strictly descending input with signed-zero/NaN/null duplicates.
+        List<Double> descending = new ArrayList<>(206);
+        descending.add(nonCanonicalNaN);
+        for (int i = 199; i >= 1; i--) {
+            descending.add((double) i);
+        }
+        descending.add(0.0);
+        descending.add(null);
+        descending.add(-0.0);
+        descending.add(Double.NaN);
+        descending.add(0.0);
+        assertDoubleLiteralSurrogate(descending, Literal.TRUE, 202L);
+
+        var allNulls = new CountDistinctExact(Source.EMPTY, new Literal(Source.EMPTY, Arrays.asList((Double) null, null), DataType.DOUBLE));
+        var allNullsCase = as(allNulls.surrogate(), Case.class);
+        assertTrue(allNullsCase.children().get(1).foldable());
+        assertThat(allNullsCase.children().get(1).fold(FoldContext.small()), equalTo(0L));
+    }
+
+    public void testDoubleLiteralSurrogateRespectsFoldLimit() {
+        assumeTrue("COUNT_DISTINCT_EXACT is snapshot-only", Build.current().isSnapshot());
+        // Two ascending runs ([100..199, 0..99]) would trigger JDK DualPivotQuicksort merge-run allocations.
+        List<Double> values = new ArrayList<>(200);
+        for (int i = 100; i < 200; i++) {
+            values.add((double) i);
+        }
+        for (int i = 0; i < 100; i++) {
+            values.add((double) i);
+        }
+        var literal = new Literal(Source.EMPTY, values, DataType.DOUBLE);
+        TestAnalyzer analyzer = analyzerWithEnrichPolicies().addIndex("test_all", "mapping-all-types.json");
+        LogicalPlan analyzed = analyzer.minimumTransportVersion(TransportVersion.current())
+            .query("FROM test_all | STATS c = COUNT_DISTINCT_EXACT(double)")
+            .transformExpressionsUp(CountDistinctExact.class, e -> new CountDistinctExact(e.source(), literal));
+
+        long exactCharge = RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + 200L * Long.BYTES);
+
+        // Limit one byte below the exact long[] charge must fail.
+        LogicalPlanOptimizer tightOptimizer = new LogicalPlanOptimizer(
+            logicalOptimizerContext(TEST_CFG, new FoldContext(exactCharge - 1), TransportVersion.current())
+        );
+        expectThrows(FoldContext.FoldTooMuchMemoryException.class, () -> tightOptimizer.optimize(analyzed));
+
+        // Limit equal to the exact long[] charge must succeed and fold to Literal(200L).
+        LogicalPlanOptimizer exactOptimizer = new LogicalPlanOptimizer(
+            logicalOptimizerContext(TEST_CFG, new FoldContext(exactCharge), TransportVersion.current())
+        );
+        LogicalPlan optimized = exactOptimizer.optimize(analyzed);
+        Eval eval = optimized.collect(Eval.class).getFirst();
+        Case caseExpr = as(eval.fields().getFirst().children().getFirst(), Case.class);
+        assertThat(caseExpr.children().get(1), equalTo(new Literal(Source.EMPTY, 200L, DataType.LONG)));
+    }
+
+    private void assertDoubleLiteralSurrogate(List<Double> values, Literal filter, long expectedWhenNonEmpty) {
+        var literal = new Literal(Source.EMPTY, values, DataType.DOUBLE);
+        var agg = new CountDistinctExact(Source.EMPTY, literal, filter, CountDistinctExact.NO_WINDOW);
+        var caseExpr = as(agg.surrogate(), Case.class);
+        var condition = as(caseExpr.children().get(0), GreaterThan.class);
+        var rowCount = as(condition.left(), Count.class);
+        assertThat(rowCount.filter(), equalTo(filter));
+        assertTrue(caseExpr.children().get(1).foldable());
+        assertThat(caseExpr.children().get(1).fold(FoldContext.small()), equalTo(expectedWhenNonEmpty));
+        assertThat(caseExpr.children().get(2), equalTo(new Literal(Source.EMPTY, 0L, DataType.LONG)));
+
+        // Cross-check against the dedicated double aggregator's SingleState.
+        var aggSupplier = new CountDistinctExactDoubleAggregatorFunctionSupplier();
+        var breakerService = new NoneCircuitBreakerService();
+        var bigArrays = new BigArrays(null, breakerService, "test");
+        var ctx = new DriverContext(bigArrays, new BlockFactory(breakerService.getBreaker("test"), bigArrays), null);
+        Block[] out = new Block[1];
+        try (var single = aggSupplier.aggregator(ctx, List.of(0)); var builder = ctx.blockFactory().newDoubleBlockBuilder(values.size())) {
+            for (Double value : values) {
+                if (value == null) {
+                    builder.appendNull();
+                } else {
+                    builder.appendDouble(value);
+                }
+            }
+            try (
+                var page = new Page(builder.build());
+                BooleanVector noMask = ctx.blockFactory().newConstantBooleanVector(true, values.size())
+            ) {
+                single.addRawInput(page, noMask);
+            }
+            single.evaluateFinal(out, 0, ctx);
+            assertThat(BlockUtils.toJavaObject(out[0], 0), equalTo(expectedWhenNonEmpty));
+        } finally {
+            Releasables.close(out);
+        }
+    }
+
+    public void testCountDistinctExactRejectsUnsupportedGeoPoint() {
+        assumeTrue("COUNT_DISTINCT_EXACT is snapshot-only", Build.current().isSnapshot());
+        TestAnalyzer analyzer = analyzerWithEnrichPolicies().addIndex("test_all", "mapping-all-types.json");
+        var e = expectThrows(
+            VerificationException.class,
+            () -> optimizeWithMinimumVersion(
+                analyzer,
+                TransportVersion.current(),
+                "ROW p = TO_GEOPOINT(\"POINT (0 0)\") | STATS COUNT_DISTINCT_EXACT(p)"
+            )
+        );
+        assertThat(e.getMessage(), containsString("type [geo_point]"));
     }
 
     public void testRuntimeMatchWithOptionsAllowedOnSearchFunctionOptionsVersion() {
@@ -1375,21 +1618,28 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         assertThat(err, containsString("5:3: ENRICH with remote policy can't be executed after [STATS c = COUNT(*) BY languages]@2:3"));
     }
 
-    public void testLookupJoinAfterEqlIsRemoteWhenWhereInSubqueryReadsRemoteIndices() {
-        String err = error(eqlAnalyzer().addIndex("test,remote:test", "mapping-default.json").query("""
-            EQL eql_test "process where true"
-            | EVAL language_code = TO_INT(pid / 100)
-            | WHERE language_code IN (FROM test,remote:test | KEEP languages)
+    /**
+     * A remote index in the query a LOOKUP JOIN reads its rows from makes the join remote, in an IN subquery as in the main query,
+     * so the join can't follow STATS.
+     */
+    public void testRemoteLookupJoinAfterStatsWithWhereInSubquery() {
+        var testAnalyzer = analyzer().addDefaultIndex().addIndex("test,remote:test", "mapping-default.json").addLanguagesLookup();
+        String expected = "LOOKUP JOIN with remote indices can't be executed after [STATS c = COUNT(*) BY languages]";
+        assertThat(error(testAnalyzer.query("""
+            FROM test
+            | WHERE languages IN (FROM test,remote:test | STATS c = COUNT(*) BY languages | EVAL language_code = languages
+              | LOOKUP JOIN languages_lookup ON language_code | KEEP languages)
+            """)), containsString(expected));
+        assertThat(error(testAnalyzer.query("""
+            FROM test,remote:test
+            | WHERE languages IN (FROM test | KEEP languages)
+            | STATS c = COUNT(*) BY languages
+            | EVAL language_code = languages
             | LOOKUP JOIN languages_lookup ON language_code
-            """));
-        assertThat(
-            err,
-            containsString("4:3: LOOKUP JOIN with remote indices can't be executed after [EQL eql_test \"process where true\"]@1:1")
-        );
+            """)), containsString(expected));
     }
 
     private TestAnalyzer eqlAnalyzer() {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         return analyzer().addIndex("eql_test", "mapping-eql_test.json")
             .addLanguagesLookup()
             .addEnrichPolicy(Enrich.Mode.REMOTE, MATCH_TYPE, "languages", "language_code", "languages_idx", "mapping-languages.json");

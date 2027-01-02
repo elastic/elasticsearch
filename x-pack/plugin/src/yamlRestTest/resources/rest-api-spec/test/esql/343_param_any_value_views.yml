@@ -1,0 +1,132 @@
+setup:
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ param_any_value ]
+        - method: GET
+          path: /_query/view
+          capabilities: [ view_index_abstraction ]
+      reason: "requires the param_any_value setting and ES|QL views"
+
+  - do:
+      indices.create:
+        index: any_params_views
+        body:
+          mappings:
+            properties:
+              id:
+                type: long
+              lang:
+                type: long
+              tag:
+                type: keyword
+
+  - do:
+      bulk:
+        index: any_params_views
+        refresh: true
+        body:
+          - { "index": { } }
+          - { "id": 1, "lang": 1, "tag": "a" }
+          - { "index": { } }
+          - { "id": 2, "lang": 2, "tag": "b" }
+          - { "index": { } }
+          - { "id": 3, "lang": 2, "tag": "__ANY__" }
+
+  - do:
+      esql.put_view:
+        name: all_rows_view
+        body:
+          query: 'FROM any_params_views'
+  - do:
+      esql.put_view:
+        name: lang2_view
+        body:
+          query: 'FROM any_params_views | WHERE lang == 2'
+  # the literal is written in the view itself, so it is a normal value and not "Any"
+  - do:
+      esql.put_view:
+        name: literal_any_view
+        body:
+          query: 'FROM any_params_views | WHERE tag == "__ANY__"'
+
+---
+teardown:
+  - do:
+      esql.delete_view:
+        name: all_rows_view,lang2_view,literal_any_view
+
+---
+"an Any parameter in the query over a view matches every row of the view":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM all_rows_view | WHERE id == ?id | STATS c = COUNT(*) | LIMIT 10'
+          params: [ { "id": "__ANY__" } ]
+
+  - match: { values: [ [ 3 ] ] }
+
+---
+"an Any parameter keeps the filters of the view":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM lang2_view | WHERE id == ?id | STATS c = COUNT(*) | LIMIT 10'
+          params: [ { "id": "__ANY__" } ]
+
+  - match: { values: [ [ 2 ] ] }
+
+---
+"an Any parameter and another condition over a view":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM lang2_view | WHERE id == ?id AND tag == ?tag | STATS c = COUNT(*) | LIMIT 10'
+          params: [ { "id": "__ANY__" }, { "tag": "b" } ]
+
+  - match: { values: [ [ 1 ] ] }
+
+---
+"an Any parameter in a subquery over a view":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM (FROM lang2_view | WHERE id == ?id) | STATS c = COUNT(*) | LIMIT 10'
+          params: [ { "id": "__ANY__" } ]
+
+  - match: { values: [ [ 2 ] ] }
+
+---
+"a literal with the reserved value inside a view is a normal value":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM literal_any_view | STATS c = COUNT(*) | LIMIT 10'
+
+  - match: { values: [ [ 1 ] ] }
+
+---
+"an Any parameter in the query keeps the literal filter of a view":
+  # the view still filters on its own literal, which is not "Any", while the parameter of the query is
+  - do:
+      esql.query:
+        body:
+          query: 'FROM literal_any_view | WHERE tag == ?tag | STATS c = COUNT(*) | LIMIT 10'
+          params: [ { "tag": "__ANY__" } ]
+
+  - match: { values: [ [ 1 ] ] }
+
+---
+"param_any_value of the request applies to the query and not to the view":
+  - do:
+      esql.query:
+        body:
+          settings:
+            param_any_value: "*"
+          query: 'FROM lang2_view | WHERE id == ?id | STATS c = COUNT(*) | LIMIT 10'
+          params: [ { "id": "*" } ]
+
+  - match: { values: [ [ 2 ] ] }

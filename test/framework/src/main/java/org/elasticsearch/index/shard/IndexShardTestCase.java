@@ -714,7 +714,6 @@ public abstract class IndexShardTestCase extends ESTestCase {
                 RecoveryState::new,
                 localNode,
                 sourceNode,
-                0,
                 indexSettings,
                 shardPath,
                 store,
@@ -1068,7 +1067,8 @@ public abstract class IndexShardTestCase extends ESTestCase {
             between(1, 8),
             between(1, 8),
             false,
-            recoveryPlannerService
+            recoveryPlannerService,
+            RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
         );
         primary.updateShardState(
             primary.routingEntry(),

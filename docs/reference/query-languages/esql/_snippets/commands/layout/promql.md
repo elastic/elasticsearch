@@ -1,8 +1,3 @@
-```yaml {applies_to}
-serverless: ga
-stack: preview 9.4, ga 9.5
-```
-
 The `PROMQL` source command queries [time series indices](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md) using [**{{prom}} Query Language ({{promql}})**](https://prometheus.io/docs/prometheus/latest/querying/basics/).
 Like [`TS`](/reference/query-languages/esql/commands/ts.md), it enables time series aggregation functions, but accepts {{promql}} syntax instead of {{esql}}.
 
@@ -79,6 +74,9 @@ such as `time=?_tend`.
 The `PROMQL` command takes standard {{promql}} parameters and a {{promql}} expression, runs the query, and returns the
 results as regular {{esql}} columns. You can continue to process the columns with other {{esql}} commands.
 
+As in {{prom}}, a selector that matches no series (for example, a metric name that doesn't exist in the index pattern)
+returns no rows and no error. If a label in `by (...)` isn't in the index mapping, `PROMQL` ignores it and returns the same result as omitting it from the `by` clause. If the label is mapped but absent from the matched series, `PROMQL` still includes its column with `null` values.
+
 ### Time range [esql-promql-time-range]
 
 A range query needs either `step`, or both `start` and `end`, from which the step is derived using `buckets`.
@@ -140,6 +138,20 @@ A fixed window is only useful when you need exactly that window, such as the rat
 
 A duration, such as in a range selector, can be the difference of two RFC 3339 timestamp parameters. For example,
 `[?_tend - ?_tstart]` spans the time range of the date picker in Kibana.
+
+### Label parameters [esql-promql-label-parameters]
+
+{applies_to}`stack: ga 9.6` {applies_to}`serverless: ga`
+
+A label name in a label list, such as `by (...)` or `on (...)`, can be a named or positional
+[identifier parameter](/reference/query-languages/esql/esql-rest.md#esql-rest-identifier-params), such as `??label` or `??1`.
+For example, with `"params": [{"label": "instance"}]`, this query returns request rates per `instance`:
+
+```esql
+PROMQL index=metrics-* step=1m http_rate=(sum by (??label) (rate(http_requests_total[5m])))
+```
+
+Each parameter holds one label name. Anonymous `??` parameters aren't supported in a label list.
 
 ## Best practices [esql-promql-best-practices]
 

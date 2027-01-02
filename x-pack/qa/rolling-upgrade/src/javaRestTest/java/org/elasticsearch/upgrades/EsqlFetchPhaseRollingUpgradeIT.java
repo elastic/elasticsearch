@@ -27,8 +27,8 @@ import static org.hamcrest.Matchers.equalTo;
 
 /**
  * Two queries that the fetch phase plans, at every stage of a rolling upgrade: one with the {@code fetch_phase} pragma on,
- * and one that the cluster setting fetches without the pragma, since the setting is on by default in a build with the fetch
- * phase. The rows stay the same throughout. While an older node is in the cluster nothing is fetched: an older coordinator
+ * and one that the cluster setting fetches without the pragma, since the setting is on by default. The rows stay the same
+ * throughout. While an older node is in the cluster nothing is fetched: an older coordinator
  * doesn't know the fetch phase, and an upgraded one plans eagerly because the older nodes can't read its plans. Once every
  * node is upgraded and has the fetch phase, both queries fetch.
  * <p>
@@ -143,7 +143,8 @@ public class EsqlFetchPhaseRollingUpgradeIT extends AbstractXpackRollingUpgradeT
     }
 
     /**
-     * Whether every node has the fetch phase. Only snapshot builds of a version that carries it do.
+     * Whether every node has the fetch phase. Older versions don't, and neither do release builds of the versions that kept
+     * it behind a feature flag.
      */
     private static boolean everyNodeHasTheFetchPhase() throws IOException {
         Request request = new Request("GET", "_capabilities");

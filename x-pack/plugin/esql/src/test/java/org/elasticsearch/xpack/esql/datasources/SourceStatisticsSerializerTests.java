@@ -8,10 +8,10 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ReadConfigFingerprint;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 
@@ -1393,7 +1393,7 @@ public class SourceStatisticsSerializerTests extends ESTestCase {
         };
         SourceMetadata withTyped = new SourceMetadata() {
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return List.of();
             }
 
@@ -1419,7 +1419,7 @@ public class SourceStatisticsSerializerTests extends ESTestCase {
         cached.put(SourceStatisticsSerializer.STATS_READABLE_UNIT_COUNT, 1L);
         SourceMetadata cacheHit = new SourceMetadata() {
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return List.of();
             }
 
@@ -1458,6 +1458,22 @@ public class SourceStatisticsSerializerTests extends ESTestCase {
             "readable unit count is per-file shape and must not fold into a dataset total",
             merged.containsKey(SourceStatisticsSerializer.STATS_READABLE_UNIT_COUNT)
         );
+    }
+
+    public void testMultivaluedColumnsSurviveReadConfigRestrictionAndRename() {
+        Map<String, Object> base = SourceStatisticsSerializer.stampMultivaluedColumns(
+            statsWithReadConfig("rc-1", 10L, 1L),
+            List.of("raw_tags", "other")
+        );
+        Map<String, Object> restricted = SourceStatisticsSerializer.restrictToReadConfig(base, "rc-2");
+        assertEquals(Set.of("raw_tags", "other"), SourceStatisticsSerializer.multivaluedColumnNames(restricted));
+
+        Map<String, Object> overlaid = SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(
+            restricted,
+            Map.of("raw_tags", "tags"),
+            Set.of()
+        );
+        assertEquals(Set.of("tags", "other"), SourceStatisticsSerializer.multivaluedColumnNames(overlaid));
     }
 
     private static Map<String, Object> statsWithReadConfig(String readConfig, long rowCount, long columnMin) {

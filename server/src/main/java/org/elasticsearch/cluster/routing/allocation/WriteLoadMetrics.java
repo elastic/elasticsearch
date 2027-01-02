@@ -222,7 +222,7 @@ public class WriteLoadMetrics {
                     + e.getMessage()
                     + ")";
                 assert false : message;
-                logger.error(message, e);
+                logger.warn(message, e);
                 continue;
             }
 

@@ -10,21 +10,27 @@ package org.elasticsearch.xpack.esql.plugin;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.Order;
+import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
+import org.elasticsearch.xpack.esql.plan.physical.IntoExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
@@ -104,6 +110,44 @@ public class AdaptiveStrategyTests extends ESTestCase {
         ExternalDistributionPlan plan = strategy.planDistribution(context);
 
         assertFalse(plan.distributed());
+        assertTrue(AdaptiveStrategy.isLimitOnly(planWithLimit));
+        assertFalse(AdaptiveStrategy.isLimitOnly(source));
+        LogicalPlan limitInFragment = new Limit(Source.EMPTY, limitExpr, EsqlTestUtils.emptySource());
+        assertFalse(AdaptiveStrategy.isLimitOnly(new FragmentExec(limitInFragment)));
+        assertFalse(AdaptiveStrategy.isLimitOnly(createPlanWithAggregation()));
+    }
+
+    /** An INTO does not reduce rows, so a few splits stay local like they do for a plain scan. */
+    public void testIntoWithFewSplitsStaysLocal() {
+        int nodes = randomIntBetween(2, 4);
+
+        ExternalDistributionPlan plan = strategy.planDistribution(
+            new ExternalDistributionContext(intoPlan(), createSplits(randomIntBetween(2, nodes)), createNodes(nodes), QueryPragmas.EMPTY)
+        );
+
+        assertFalse(plan.distributed());
+    }
+
+    public void testIntoWithManySplitsDistributes() {
+        int nodes = randomIntBetween(2, 4);
+
+        ExternalDistributionPlan plan = strategy.planDistribution(
+            new ExternalDistributionContext(intoPlan(), createSplits(nodes + 1), createNodes(nodes), QueryPragmas.EMPTY)
+        );
+
+        assertTrue(plan.distributed());
+    }
+
+    private static PhysicalPlan intoPlan() {
+        return new IntoExec(
+            Source.EMPTY,
+            createExternalSourceExec(),
+            "dst",
+            IntoOptions.DEFAULT,
+            List.of(),
+            List.of(),
+            IntoExec.Mode.MERGE_STATS
+        );
     }
 
     public void testTopNWithMultipleSplitsDistributes() {
@@ -519,6 +563,108 @@ public class AdaptiveStrategyTests extends ESTestCase {
         assertTrue(plan.distributed());
         assertFalse(plan.nodeAssignments().containsKey("index-1"));
         assertEquals(Set.of("search-1", "data-1"), plan.nodeAssignments().keySet());
+    }
+
+    public void testSoftAffinityKeepsSiblingStrideWhenSplitsLessThanNodes() {
+        AdaptiveStrategy affinityStrategy = new AdaptiveStrategy(allNodes -> {
+            List<DiscoveryNode> list = NodeEligibilityStrategy.EXTERNAL_WORKER_NODES.eligibleNodes(allNodes);
+            list.sort(Comparator.comparing(DiscoveryNode::getId));
+            return list;
+        }, true);
+        ExternalDistributionContext context = context(
+            createPlanWithAggregation(),
+            createSplits(3),
+            createNodes(10),
+            new SiblingPlacement(1, 2, false)
+        );
+
+        ExternalDistributionPlan plan = affinityStrategy.planDistribution(context);
+
+        assertTrue(plan.distributed());
+        assertEquals(Set.of("node-3", "node-4", "node-5"), assignedNodeIds(plan));
+    }
+
+    public void testSoftAffinityIsCoordinatorOrderIndependent() {
+        AdaptiveStrategy affinityStrategy = new AdaptiveStrategy(true);
+        DiscoveryNodes nodes = createNodes(5);
+        List<ExternalSplit> splits = createSplits(40);
+        ExternalDistributionPlan first = affinityStrategy.planDistribution(
+            new ExternalDistributionContext(createPlanWithAggregation(), splits, nodes, QueryPragmas.EMPTY)
+        );
+
+        AdaptiveStrategy reversedAffinity = new AdaptiveStrategy(allNodes -> {
+            List<DiscoveryNode> list = new ArrayList<>(NodeEligibilityStrategy.EXTERNAL_WORKER_NODES.eligibleNodes(allNodes));
+            list.sort(Comparator.comparing(DiscoveryNode::getId).reversed());
+            return list;
+        }, true);
+        ExternalDistributionPlan second = reversedAffinity.planDistribution(
+            new ExternalDistributionContext(createPlanWithAggregation(), splits, nodes, QueryPragmas.EMPTY)
+        );
+
+        assertEquals(first.nodeAssignments(), second.nodeAssignments());
+    }
+
+    public void testExternalDistributionPragmaResolvesAdaptiveAffinity() {
+        QueryPragmas adaptiveAffinity = new QueryPragmas(
+            Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "adaptive_affinity").build()
+        );
+        assertTrue(ComputeService.useSoftAffinity(adaptiveAffinity, false));
+        AdaptiveStrategy resolved = (AdaptiveStrategy) ComputeService.resolveExternalDistributionStrategy(adaptiveAffinity, false);
+        assertTrue(resolved.softAffinity());
+
+        QueryPragmas rr = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "round_robin").build());
+        assertFalse(ComputeService.useSoftAffinity(rr, true));
+    }
+
+    public void testExternalDistributionAffinityDefaultFollowsDiskCacheSettings() {
+        Settings diskCacheConfigured = Settings.builder()
+            .put(ExternalSourceCacheSettings.DISK_CACHE_ENABLED.getKey(), true)
+            .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_SIZE.getKey(), "1gb")
+            .build();
+        boolean cacheDefault = ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(diskCacheConfigured);
+        assertTrue(ComputeService.useSoftAffinity(QueryPragmas.EMPTY, cacheDefault));
+        AdaptiveStrategy cachedStrategy = (AdaptiveStrategy) ComputeService.resolveExternalDistributionStrategy(
+            QueryPragmas.EMPTY,
+            cacheDefault
+        );
+        assertTrue(cachedStrategy.softAffinity());
+
+        boolean overriddenOff = ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(
+            Settings.builder().put(diskCacheConfigured).put(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.getKey(), false).build()
+        );
+        assertFalse(ComputeService.useSoftAffinity(QueryPragmas.EMPTY, overriddenOff));
+        AdaptiveStrategy overriddenStrategy = (AdaptiveStrategy) ComputeService.resolveExternalDistributionStrategy(
+            QueryPragmas.EMPTY,
+            overriddenOff
+        );
+        assertFalse(overriddenStrategy.softAffinity());
+
+        boolean uncachedDefault = ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(Settings.EMPTY);
+        assertFalse(ComputeService.useSoftAffinity(QueryPragmas.EMPTY, uncachedDefault));
+        AdaptiveStrategy uncachedStrategy = (AdaptiveStrategy) ComputeService.resolveExternalDistributionStrategy(
+            QueryPragmas.EMPTY,
+            uncachedDefault
+        );
+        assertFalse(uncachedStrategy.softAffinity());
+
+        Settings footerOnly = Settings.builder()
+            .put(ExternalSourceCacheSettings.DISK_CACHE_ENABLED.getKey(), true)
+            .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_SIZE.getKey(), "1gb")
+            .put(ExternalSourceCacheSettings.DISK_CACHE_RANGE_READS_ENABLED.getKey(), false)
+            .build();
+        boolean footerOnlyDefault = ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(footerOnly);
+        assertFalse(ComputeService.useSoftAffinity(QueryPragmas.EMPTY, footerOnlyDefault));
+        AdaptiveStrategy footerOnlyStrategy = (AdaptiveStrategy) ComputeService.resolveExternalDistributionStrategy(
+            QueryPragmas.EMPTY,
+            footerOnlyDefault
+        );
+        assertFalse(footerOnlyStrategy.softAffinity());
+
+        // Coordinator with disk cache configured and explicit non-adaptive pragma still disables soft affinity.
+        QueryPragmas coordinatorOnly = new QueryPragmas(
+            Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only").build()
+        );
+        assertFalse(ComputeService.useSoftAffinity(coordinatorOnly, cacheDefault));
     }
 
     private static ExternalSourceExec createExternalSourceExec() {

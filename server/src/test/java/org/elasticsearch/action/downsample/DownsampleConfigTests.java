@@ -185,14 +185,14 @@ public class DownsampleConfigTests extends AbstractXContentSerializingTestCase<D
 
     public void testIsTargetOfSourceWhenTargetIsTheSourceItself() {
         // An index that was already downsampled, is asked to be downsampled with the same interval. The generated target name is the name
-        // of the index itself, and it records the index it was downsampled from.
+        // of the index itself, but it records the index it was downsampled from, so it is not a target of itself.
         IndexMetadata downsampledIndex = downsampleTarget(
             "downsample-5m-origin",
             IndexMetadata.DownsampleTaskStatus.SUCCESS,
             "origin",
             randomUUID()
         );
-        assertTrue(DownsampleConfig.isTargetOfSource(downsampledIndex, downsampledIndex.getIndex()));
+        assertFalse(DownsampleConfig.isTargetOfSource(downsampledIndex, downsampledIndex.getIndex()));
     }
 
     private static IndexMetadata downsampleTarget(

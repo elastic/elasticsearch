@@ -52,9 +52,9 @@ import java.util.List;
  * </pre>
  *
  * <p>Empty parts are kept so that reconstruction matches the source, although normalization drops them before
- * tessellation. An empty line, or an empty line of a multi-line, has zero vertices, and an empty multi-geometry or
- * collection a zero count. Points and rectangles have a fixed number of vertices, so their empty forms have their own
- * types. Empty polygons are not stored, since the indexer rejects them.
+ * tessellation. An empty line, or an empty line of a multi-line, has zero vertices, an empty polygon zero rings, and an
+ * empty multi-geometry or collection a zero count. Points and rectangles have a fixed number of vertices, so their empty
+ * forms have their own types.
  *
  * <p>Polygon rings are stored WITHOUT the closing vertex (which always equals the first vertex)
  * to save space. The closing vertex is restored during reading.
@@ -209,6 +209,11 @@ public class GeometryConnectivityWriter {
         }
 
         private void writePolygon(Polygon polygon) throws IOException {
+            if (polygon.isEmpty()) {
+                // no rings, which a polygon otherwise always has
+                out.writeVInt(0);
+                return;
+            }
             out.writeVInt(1 + polygon.getNumberOfHoles());
             writeRing(polygon.getPolygon());
             for (int i = 0; i < polygon.getNumberOfHoles(); i++) {

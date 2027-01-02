@@ -9,16 +9,18 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
-import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.TransportCancelTasksAction;
+import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksResponse;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.MockSearchService;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.internal.ShardSearchContextId;
+import org.elasticsearch.tasks.TaskCancellationService;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskInfo;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -45,6 +47,7 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcke
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.not;
 
 /**
@@ -61,6 +64,11 @@ import static org.hamcrest.Matchers.not;
 public class EsqlFetchCancellationIT extends AbstractEsqlIntegTestCase {
     private static final String INDEX = "fetch_cancellation";
     private static final int DOCS = 400;
+    /** Two branches that each cut their rows, and a fetch after the cut of the merge. */
+    private static final String FORK = "FROM "
+        + INDEX
+        + " | FORK (WHERE ts % 2 == 0 | SORT ts DESC | LIMIT 20) (WHERE ts % 3 == 0 | SORT ts DESC | LIMIT 20)"
+        + " | SORT ts DESC | LIMIT 10 | KEEP ts, payload";
 
     private final Set<ShardSearchContextId> opened = ConcurrentHashMap.newKeySet();
     private final Set<ShardSearchContextId> closed = ConcurrentHashMap.newKeySet();
@@ -78,7 +86,6 @@ public class EsqlFetchCancellationIT extends AbstractEsqlIntegTestCase {
 
     @Before
     public void setupIndexAndHooks() {
-        assumeTrue("the fetch phase needs its feature flag", EsqlFlags.FETCH_PHASE_FEATURE_FLAG.isEnabled());
         assumeTrue("the fetch_phase pragma needs a snapshot build", canUseQueryPragmas());
         SimplePauseFieldPlugin.resetPlugin();
         assertAcked(indicesAdmin().prepareCreate(INDEX).setSettings(indexSettings(between(1, 4), 0)).setMapping("""
@@ -162,6 +169,78 @@ public class EsqlFetchCancellationIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
+     * A {@code FORK} cancelled once its branches ended and the coordinator sent its fetch. Every branch and the fetch read
+     * the readers of the query's snapshot, which the query frees when it ends.
+     */
+    public void testCancelAForkBetweenItsBranchesAndTheFetch() throws Exception {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        CountDownLatch fetchArrived = new CountDownLatch(1);
+        CountDownLatch cancelled = new CountDownLatch(1);
+        for (TransportService transportService : internalCluster().getInstances(TransportService.class)) {
+            ((MockTransportService) transportService).<TransportRequest>addRequestHandlingBehavior(
+                FetchService.FETCH_ACTION_NAME,
+                (handler, request, channel, task) -> {
+                    fetchArrived.countDown();
+                    safeAwait(cancelled);
+                    handler.messageReceived(request, channel, task);
+                }
+            );
+        }
+        ActionFuture<EsqlQueryResponse> query = start(FORK);
+        try {
+            safeAwait(fetchArrived);
+            cancel();
+        } finally {
+            cancelled.countDown();
+        }
+        assertCancelled(query);
+        assertEveryContextClosedOffTransportThreads();
+    }
+
+    /**
+     * A {@code FORK} cancelled while its fetch waits, and the bans of the cancel reach the data nodes late. The fetch still
+     * finds the snapshot's readers: the query keeps its snapshot until it ends. So the query fails because it was cancelled,
+     * and not because a reader is gone.
+     */
+    public void testCancelAForkWhoseBansArriveLate() throws Exception {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        CountDownLatch fetchArrived = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        for (TransportService transportService : internalCluster().getInstances(TransportService.class)) {
+            ((MockTransportService) transportService).<TransportRequest>addRequestHandlingBehavior(
+                FetchService.FETCH_ACTION_NAME,
+                (handler, request, channel, task) -> {
+                    fetchArrived.countDown();
+                    safeAwait(resume);
+                    handler.messageReceived(request, channel, task);
+                }
+            );
+        }
+        HeldBans bans = holdBans();
+        List<ActionFuture<ListTasksResponse>> cancels = new ArrayList<>();
+        try {
+            ActionFuture<EsqlQueryResponse> query = start(FORK);
+            boolean freedWhileRunning;
+            try {
+                safeAwait(fetchArrived);
+                cancels.addAll(cancelWithoutWaitingForTheBans());
+                // a snapshot closed by the cancel frees its readers well within this
+                freedWhileRunning = waitUntil(() -> opened.size() == closed.size(), 1, TimeUnit.SECONDS);
+            } finally {
+                resume.countDown();
+            }
+            assertCancelled(query);
+            assertFalse("the snapshot's readers were freed while the query ran", freedWhileRunning);
+        } finally {
+            bans.release();
+            for (ActionFuture<ListTasksResponse> cancel : cancels) {
+                cancel.actionGet(30, TimeUnit.SECONDS);
+            }
+        }
+        assertEveryContextClosedOffTransportThreads();
+    }
+
+    /**
      * Cancelled while a node loads the documents of the winners. The coordinator frees the contexts, and the fetch drops
      * its own references once its drivers stop.
      */
@@ -191,17 +270,33 @@ public class EsqlFetchCancellationIT extends AbstractEsqlIntegTestCase {
 
     /**
      * Cancelled at a random moment of a query that runs freely, before the query phase starts, during it, during the
-     * fetch or once the query ended.
+     * fetch or once the query ended. One round waits until its query opened a fetch context before it picks the moment:
+     * a cancel that comes within a few milliseconds of the start can beat every data node of every round to it.
      */
     public void testCancelAtARandomMoment() throws Exception {
         SimplePauseFieldPlugin.release();
-        List<String> queries = List.of(
-            "FROM " + INDEX + " | SORT ts DESC | LIMIT 10 | KEEP ts, payload",
-            "FROM " + INDEX + " | WHERE pause >= 0 | SORT ts DESC | LIMIT 50 | KEEP ts, payload, pause",
-            "FROM " + INDEX + " | KEEP ts, payload"
+        List<String> queriesWithTheFetchPhase = new ArrayList<>(
+            List.of(
+                "FROM " + INDEX + " | SORT ts DESC | LIMIT 10 | KEEP ts, payload",
+                "FROM " + INDEX + " | WHERE pause >= 0 | SORT ts DESC | LIMIT 50 | KEEP ts, payload, pause"
+            )
         );
+        // the fetch of a FORK reads the query snapshot, which exists only behind its feature flag
+        if (EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled()) {
+            queriesWithTheFetchPhase.add(FORK);
+        }
+        // a plain LIMIT loads its columns eagerly and opens no fetch context
+        String queryWithoutTheFetchPhase = "FROM " + INDEX + " | KEEP ts, payload";
+        int roundThatWaitsForAFetchContext = between(0, 9);
         for (int round = 0; round < 10; round++) {
-            ActionFuture<EsqlQueryResponse> query = start(randomFrom(queries));
+            ActionFuture<EsqlQueryResponse> query;
+            if (round == roundThatWaitsForAFetchContext) {
+                int openedBefore = opened.size();
+                query = start(randomFrom(queriesWithTheFetchPhase));
+                assertBusy(() -> assertThat(opened.size(), greaterThan(openedBefore)));
+            } else {
+                query = start(randomBoolean() ? randomFrom(queriesWithTheFetchPhase) : queryWithoutTheFetchPhase);
+            }
             safeSleep(between(0, 20));
             cancel();
             try {
@@ -211,7 +306,6 @@ public class EsqlFetchCancellationIT extends AbstractEsqlIntegTestCase {
             }
             assertEveryContextClosedOffTransportThreads();
         }
-        assertThat("some rounds opened fetch contexts", opened, not(empty()));
     }
 
     private ActionFuture<EsqlQueryResponse> start(String query) {
@@ -239,6 +333,64 @@ public class EsqlFetchCancellationIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
+     * Cancels the query that runs, if it still runs. The cancel answers once the data nodes took its bans, so it isn't waited
+     * for.
+     */
+    private List<ActionFuture<ListTasksResponse>> cancelWithoutWaitingForTheBans() {
+        List<ActionFuture<ListTasksResponse>> cancels = new ArrayList<>();
+        for (TaskInfo task : client().admin().cluster().prepareListTasks().setActions(EsqlQueryAction.NAME).get().getTasks()) {
+            CancelTasksRequest request = new CancelTasksRequest().setTargetTaskId(task.taskId()).setReason("test cancel");
+            request.setWaitForCompletion(false);
+            cancels.add(client().admin().cluster().execute(TransportCancelTasksAction.TYPE, request));
+        }
+        return cancels;
+    }
+
+    /**
+     * Holds the bans of every cancel on every node, so the data nodes don't know about a cancel until {@link HeldBans#release}.
+     */
+    private HeldBans holdBans() {
+        HeldBans bans = new HeldBans();
+        for (TransportService transportService : internalCluster().getInstances(TransportService.class)) {
+            ((MockTransportService) transportService).<TransportRequest>addRequestHandlingBehavior(
+                TaskCancellationService.BAN_PARENT_ACTION_NAME,
+                (handler, request, channel, task) -> bans.handle(() -> handler.messageReceived(request, channel, task))
+            );
+        }
+        return bans;
+    }
+
+    /**
+     * The bans held until released. Bans, and the unbans of the same action, pass once released.
+     */
+    private static final class HeldBans {
+        private final List<CheckedRunnable<Exception>> held = new ArrayList<>();
+        private boolean released;
+
+        void handle(CheckedRunnable<Exception> ban) throws Exception {
+            synchronized (this) {
+                if (released == false) {
+                    held.add(ban);
+                    return;
+                }
+            }
+            ban.run();
+        }
+
+        void release() throws Exception {
+            List<CheckedRunnable<Exception>> bans;
+            synchronized (this) {
+                released = true;
+                bans = new ArrayList<>(held);
+                held.clear();
+            }
+            for (CheckedRunnable<Exception> ban : bans) {
+                ban.run();
+            }
+        }
+    }
+
+    /**
      * The query failed because it was cancelled, after it opened fetch contexts.
      */
     private void assertCancelled(ActionFuture<EsqlQueryResponse> query) {
@@ -248,15 +400,10 @@ public class EsqlFetchCancellationIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * Whether {@code e} is how a cancelled query fails. A query cancelled while the coordinator sends its node requests can
-     * also fail with "no shard copies found", with the fetch phase on or off.
+     * Whether {@code e} is how a cancelled query fails.
      */
     private static boolean failedBecauseCancelled(Exception e) {
-        if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null) {
-            return true;
-        }
-        Throwable noShardCopies = ExceptionsHelper.unwrap(e, NoShardAvailableActionException.class);
-        return noShardCopies != null && noShardCopies.getMessage().contains("no shard copies found");
+        return ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null;
     }
 
     /**

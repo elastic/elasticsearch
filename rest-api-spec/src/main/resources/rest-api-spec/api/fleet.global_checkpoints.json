@@ -1,7 +1,7 @@
 {
   "fleet.global_checkpoints": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-fleet",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/group/endpoint-fleet",
       "description": "Get global checkpoints"
     },
     "stability": "stable",

@@ -34,10 +34,6 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvFormatReader;
@@ -51,6 +47,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.StatsCapturingIterator;
 import org.elasticsearch.xpack.esql.datasources.cache.StripeStatsHarvester;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.CountingMtimeStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
@@ -97,6 +94,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -106,6 +104,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntConsumer;
 import java.util.zip.GZIPOutputStream;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
@@ -255,9 +255,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         int parallelism
     ) throws Exception {
         InputStream stream = new ByteArrayInputStream(buildContent(500).getBytes(StandardCharsets.UTF_8));
-        List<Attribute> pinned = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-        );
+        List<DatasetField> pinned = List.of(datasetColumn("line", DataType.KEYWORD, true));
         ExecutorService executor = Executors.newFixedThreadPool(6);
         try (
             CloseableIterator<Page> iter = StreamingParallelParsingCoordinator.parallelRead(
@@ -2014,9 +2012,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
         private static final long MTIME = 1_700_000_000_000L;
 
-        private static final List<Attribute> SCHEMA = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-        );
+        private static final List<DatasetField> SCHEMA = List.of(datasetColumn("line", DataType.KEYWORD, true));
 
         private final LineFormatReader delegate;
         private final String path;
@@ -2885,6 +2881,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             parserTasks.add(command);
         };
         StreamingParallelParsingCoordinator.StreamingParallelIterator it = null;
+        Future<?> leftoverEmptyPoll = null;
         try {
             it = (StreamingParallelParsingCoordinator.StreamingParallelIterator) StreamingParallelParsingCoordinator.parallelRead(
                 new LineFormatReader(chunkSize),
@@ -2909,20 +2906,33 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
                     }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    throw new AssertionError("interrupted holding leftover empty-poll", e);
+                    // CountDownLatch.await throws on a pre-set interrupt even when the latch is
+                    // already 0. finally's shutdownNow races the parked leftover after release.
+                    if (releaseEmptyPoll.getCount() > 0) {
+                        throw new AssertionError("interrupted holding leftover empty-poll", e);
+                    }
                 }
             };
-            pool.execute(parserTasks.remove(0));
+            leftoverEmptyPoll = pool.submit(parserTasks.remove(0));
             assertTrue("leftover empty-poll never entered consumeChunk", emptyPollReached.await(30, TimeUnit.SECONDS));
             assertTrue("in-flight leftover empty-poll must not flip EOF", iter.isExhausted());
             iter.afterEmptyPoll = null;
             releaseEmptyPoll.countDown();
+            leftoverEmptyPoll.get(30, TimeUnit.SECONDS);
+            leftoverEmptyPoll = null;
             for (Runnable leftover : parserTasks) {
                 leftover.run();
             }
             assertTrue("empty-poll must not revive outstanding work", iter.isExhausted());
         } finally {
             releaseEmptyPoll.countDown();
+            if (leftoverEmptyPoll != null) {
+                try {
+                    leftoverEmptyPoll.get(10, TimeUnit.SECONDS);
+                } catch (Exception ignored) {
+                    // teardown: the hook already failed or the latch timed out
+                }
+            }
             if (it != null) {
                 it.afterEmptyPoll = null;
                 try {
@@ -4291,7 +4301,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Tiny known objects must not reserve {@code minimumSegmentSize} (NDJSON 4 MiB) per pooled fill
+     * Tiny known objects must not reserve {@code minimumSegmentSize} (this test's 4 MiB ceiling) per pooled fill
      * buffer. Peak charge is the object size times the pool depth ({@code parallelism + 1}).
      */
     public void testTinyKnownObjectFillClampsBelowMinimumSegmentSize() throws Exception {
@@ -4315,7 +4325,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
     /**
      * Gzip wrappers leave {@code knownLength()} as {@code READ_TO_END}. Fill still clamps to the
-     * compressed delegate size, not the format 4 MiB ceiling.
+     * compressed delegate size, not the 4 MiB ceiling this test requests.
      */
     public void testGzipFillClampsToCompressedHint() throws Exception {
         int requested = 4 * 1024 * 1024;
@@ -4406,7 +4416,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Unknown object length keeps the format fill size (NDJSON 4 MiB). Regression against clamping
+     * Unknown object length keeps the format fill size (this test requests 4 MiB). Regression against clamping
      * every streaming read to the payload that happens to fit in the first chunk.
      */
     public void testUnknownLengthKeepsMinimumSegmentSize() throws Exception {
@@ -4627,20 +4637,19 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
     /**
      * Production drain: {@code waitForReady} then {@link ExternalSourceDrainUtils#tryAdvanceOrPark}.
      * Does not call {@code hasNext}. Does not close {@code iterator}. {@code onPark} runs on the
-     * consumer thread when the drain parks, with the iterator's chunk cursor after POISON skips.
+     * consumer thread when the drain parks on either wait, with the iterator's chunk cursor after
+     * POISON skips. {@code waitForReady} can skip a POISON and park at the next chunk.
      */
     private static List<String> drainLinesViaTryAdvanceOrPark(CloseableIterator<Page> iterator, @Nullable IntConsumer onPark)
         throws Exception {
         List<String> lines = new ArrayList<>();
         BytesRef scratch = new BytesRef();
         while (true) {
-            awaitReady(iterator);
+            awaitReady(iterator, onPark);
             Holder<SubscribableListener<Void>> blockedOn = new Holder<>();
             Page page = ExternalSourceDrainUtils.tryAdvanceOrPark(iterator, blockedOn);
             if (blockedOn.get() != null) {
-                if (onPark != null && iterator instanceof StreamingParallelParsingCoordinator.StreamingParallelIterator streaming) {
-                    onPark.accept(streaming.consumerChunkIndex());
-                }
+                notifyPark(iterator, onPark);
                 awaitListener(blockedOn.get());
                 continue;
             }
@@ -4655,10 +4664,17 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
     }
 
-    private static void awaitReady(CloseableIterator<Page> pages) throws Exception {
+    private static void awaitReady(CloseableIterator<Page> pages, @Nullable IntConsumer onPark) throws Exception {
         SubscribableListener<Void> ready = pages.waitForReady();
         if (ready.isDone() == false) {
+            notifyPark(pages, onPark);
             awaitListener(ready);
+        }
+    }
+
+    private static void notifyPark(CloseableIterator<Page> pages, @Nullable IntConsumer onPark) {
+        if (onPark != null && pages instanceof StreamingParallelParsingCoordinator.StreamingParallelIterator streaming) {
+            onPark.accept(streaming.consumerChunkIndex());
         }
     }
 
@@ -5017,12 +5033,13 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * A planner-bound read keeps the header names and the schema chunk 0 infers for the rest of the read, and a declared
-     * read is not capped by the file's width, so both stay charged to the breaker until the read closes.
+     * A planner-bound headered read skips per-file schema binding but still keeps the header names chunk 0 captures
+     * for the rest of the read, so those header-name bytes stay charged to the breaker until the read closes.
      */
     public void testPlannerBoundReadChargesTheSchemaChunkZeroKeepsUntilClose() throws Exception {
         int columns = 2_000;
-        long retained = WideHeaderLineFormatReader.retainedBytes(columns);
+        long headerOnly = WideHeaderLineFormatReader.headerNameBytes(columns);
+        long withBoundSchema = headerOnly + columns * HeapEstimates.columnBytes(WideHeaderLineFormatReader.name(0).length());
         byte[] bytes = "a\nb\nc\nd\ne\nf\n".repeat(20).getBytes(StandardCharsets.UTF_8);
         CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(16));
         ExecutorService executor = Executors.newFixedThreadPool(4);
@@ -5039,7 +5056,9 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
                     Page page = it.next();
                     lines += page.getPositionCount();
                     page.releaseBlocks();
-                    assertThat(breaker.getUsed(), Matchers.greaterThanOrEqualTo(retained));
+                    long used = breaker.getUsed();
+                    assertThat(used, Matchers.greaterThanOrEqualTo(headerOnly));
+                    assertThat(used, Matchers.lessThan(withBoundSchema));
                 }
             }
             assertEquals(120, lines);
@@ -5051,9 +5070,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
     /**
      * A schema too wide to keep under the breaker fails the read as a 429 and leaves nothing charged. The limit is
-     * below what capturing chunk 0's header names alone charges, so the trip happens in the capture, and the 429 the
-     * read fails with must be that one. Binding the schema charges more than the capture, so a swallowed capture trip
-     * would still fail the read with a 429, but for the bind's charge rather than the header names'.
+     * below what capturing chunk 0's header names charges, so the trip happens in the capture and reports that size.
      */
     public void testPlannerBoundReadTripsOnTheSchemaChunkZeroKeeps() throws Exception {
         int columns = 2_000;
@@ -5077,6 +5094,52 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
     }
 
+    /**
+     * Non-empty {@code readSchema} skips per-file {@code metadata()} inference completely; {@code null} and empty
+     * {@code readSchema} still invoke {@code metadata()} once on chunk 0.
+     */
+    public void testReadSchemaPinningControlsMetadataCalls() throws Exception {
+        byte[] bytes = "a\nb\nc\n".repeat(20).getBytes(StandardCharsets.UTF_8);
+        List<DatasetField> pinned = List.of(datasetColumn("line", DataType.KEYWORD, true));
+        assertEquals(0, countMetadataCallsForReadSchema(bytes, pinned));
+        assertEquals(1, countMetadataCallsForReadSchema(bytes, null));
+        assertEquals(1, countMetadataCallsForReadSchema(bytes, List.of()));
+    }
+
+    private static int countMetadataCallsForReadSchema(byte[] bytes, @Nullable List<DatasetField> readSchema) throws Exception {
+        LineFormatReader counting = new LineFormatReader(64);
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        try (
+            CloseableIterator<Page> it = StreamingParallelParsingCoordinator.parallelRead(
+                counting,
+                new ByteArrayInputStream(bytes),
+                null,
+                List.of("line"),
+                50,
+                2,
+                executor,
+                ErrorPolicy.STRICT,
+                readSchema,
+                0L,
+                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                null,
+                -1L,
+                StripeColumnScope.PROJECTED,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
+                StreamingParallelParsingCoordinator.WarningSinks.NONE,
+                StreamingSegmentatorAdmission.unbounded(),
+                NoopCircuitBreaker.INSTANCE,
+                ExternalReadCounters.NOOP,
+                null
+            )
+        ) {
+            assertEquals(60, collectLines(it).size());
+        } finally {
+            executor.shutdownNow();
+        }
+        return counting.metadataCalls.get();
+    }
+
     private static CloseableIterator<Page> parallelReadBoundWithBreaker(
         SegmentableFormatReader reader,
         byte[] bytes,
@@ -5092,7 +5155,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             2,
             executor,
             ErrorPolicy.STRICT,
-            List.of(new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)),
+            List.of(datasetColumn("line", DataType.KEYWORD, true)),
             0L,
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
             null,
@@ -6101,7 +6164,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         private final long minSegment;
-        private final List<Attribute> resolvedSchema;
+        private final List<DatasetField> resolvedSchema;
         final AtomicInteger metadataCalls;
         final AtomicInteger boundReadCalls;
         final AtomicInteger unboundReadCalls;
@@ -6124,7 +6187,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
         private LineFormatReader(
             long minSegment,
-            List<Attribute> resolvedSchema,
+            List<DatasetField> resolvedSchema,
             AtomicInteger metadataCalls,
             AtomicInteger boundReadCalls,
             AtomicInteger unboundReadCalls,
@@ -6151,14 +6214,12 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         @Override
         public SourceMetadata metadata(StorageObject object) {
             metadataCalls.incrementAndGet();
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("line", DataType.KEYWORD, true));
             return new SimpleSourceMetadata(schema, formatName(), object.path().toString());
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             LineFormatReader bound = new LineFormatReader(
                 minSegment,
                 schema,
@@ -6315,7 +6376,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             return new GatedLineFormatReader((LineFormatReader) delegate.withSchema(schema), gatedChunkIndex, gate, gatedReached);
         }
 
@@ -6387,7 +6448,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             return new AllChunksGatedLineFormatReader((LineFormatReader) delegate.withSchema(schema), gate, parsersAtGate);
         }
 
@@ -6457,20 +6518,11 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             return bytes;
         }
 
-        /** What the coordinator charges for keeping the header names and the bound schema. */
-        static long retainedBytes(int columns) {
-            long bytes = 0;
-            for (int c = 0; c < columns; c++) {
-                bytes += HeapEstimates.stringBytes(name(c)) + HeapEstimates.columnBytes(name(c).length());
-            }
-            return bytes;
-        }
-
         @Override
         public SourceMetadata metadata(StorageObject object) {
-            List<Attribute> schema = new ArrayList<>(columns);
+            List<DatasetField> schema = new ArrayList<>(columns);
             for (int c = 0; c < columns; c++) {
-                schema.add(new ReferenceAttribute(Source.EMPTY, null, name(c), DataType.KEYWORD, Nullability.TRUE, null, false));
+                schema.add(datasetColumn(name(c), DataType.KEYWORD, true));
             }
             return new SimpleSourceMetadata(schema, formatName(), object.path().toString());
         }
@@ -6490,7 +6542,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             return new WideHeaderLineFormatReader((LineFormatReader) delegate.withSchema(schema), columns);
         }
 
@@ -6559,14 +6611,12 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
         @Override
         public SourceMetadata metadata(StorageObject object) {
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("line", DataType.KEYWORD, true));
             return new SimpleSourceMetadata(schema, formatName(), object.path().toString());
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             return this;
         }
 
@@ -6653,7 +6703,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             // Streaming coordinator swaps `reader` for the result; keep the publishing wrapper so
             // post-inference chunk reads still record under `path`.
             LineFormatReader bound = (LineFormatReader) delegate.withSchema(schema);
@@ -6755,11 +6805,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         public SourceMetadata metadata(StorageObject object) {
             // Return a non-null schema so the coordinator's first-chunk inference does not
             // mask the injected parser failure being tested here.
-            return new SimpleSourceMetadata(
-                List.of(new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)),
-                formatName(),
-                object.path().toString()
-            );
+            return new SimpleSourceMetadata(List.of(datasetColumn("line", DataType.KEYWORD, true)), formatName(), object.path().toString());
         }
 
         @Override
@@ -6825,13 +6871,13 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         private final long minSegment;
-        private final List<Attribute> resolvedSchema;
+        private final List<DatasetField> resolvedSchema;
 
         QuoteAwareLineFormatReader(long minSegment) {
             this(minSegment, null);
         }
 
-        private QuoteAwareLineFormatReader(long minSegment, List<Attribute> resolvedSchema) {
+        private QuoteAwareLineFormatReader(long minSegment, List<DatasetField> resolvedSchema) {
             this.minSegment = minSegment;
             this.resolvedSchema = resolvedSchema;
         }
@@ -6848,14 +6894,12 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
         @Override
         public SourceMetadata metadata(StorageObject object) {
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("line", DataType.KEYWORD, true));
             return new SimpleSourceMetadata(schema, formatName(), object.path().toString());
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             return new QuoteAwareLineFormatReader(minSegment, schema);
         }
 

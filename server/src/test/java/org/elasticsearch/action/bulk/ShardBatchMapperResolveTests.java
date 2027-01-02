@@ -24,6 +24,7 @@ import org.elasticsearch.index.mapper.ColumnGroupResolver;
 import org.elasticsearch.index.mapper.ColumnGroupResolver.ColumnGroupLookup;
 import org.elasticsearch.index.mapper.ColumnGroupResolver.ColumnGroupResolution;
 import org.elasticsearch.index.mapper.DateFieldMapper;
+import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.mapper.GeoPointFieldMapper;
 import org.elasticsearch.index.mapper.IgnoredSourceFieldMapper;
 import org.elasticsearch.index.mapper.IpFieldMapper;
@@ -37,6 +38,7 @@ import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.ShardBatchMapper;
 import org.elasticsearch.index.mapper.ShardBatchMapper.BatchMapperResolution;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
+import org.elasticsearch.index.mapper.StrictDynamicMappingException;
 import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.index.mapper.TextFieldMapper;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
@@ -63,6 +65,11 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
             Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).put(extra).build(),
             mapping
         );
+    }
+
+    /** A strict columnar index created before {@code enabled: false} was ignored there, so it can still hold a disabled object. */
+    private MapperService columnarMapperServiceAcceptingEnabledFalse(Settings extra, XContentBuilder mapping) throws IOException {
+        return columnarMapperServiceAcceptingDynamicFalse(extra, mapping);
     }
 
     /** A mapping whose root sets {@code dynamic: flattened}, so unmapped leaves are absorbed by the {@code _unmapped} sink. */
@@ -236,7 +243,8 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
 
     /**
      * An {@code enabled: false} object resolves to {@code dynamic: false}, so its unmapped leaves fall back too, whatever their shape and
-     * whatever the root {@code dynamic}: the sequential path can still map them through an object-matching dynamic template.
+     * whatever the root {@code dynamic}: the sequential path can still map them through an object-matching dynamic template. Only
+     * indices created before {@code enabled: false} was ignored in strict columnar modes can have one.
      */
     @TestLogging(reason = "asserts the fallback reason", value = "org.elasticsearch.index.mapper.ShardBatchMapper:DEBUG")
     public void testUnmappedLeafUnderEnabledFalseFallsBack() throws IOException {
@@ -250,9 +258,7 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
             b.startObject("off").field("type", "object").field("enabled", false).endObject();
             b.endObject();
         });
-        final MapperService ms = rootFalse
-            ? columnarMapperServiceAcceptingDynamicFalse(Settings.EMPTY, mapping)
-            : columnarMapperService(mapping);
+        final MapperService ms = columnarMapperServiceAcceptingEnabledFalse(Settings.EMPTY, mapping);
         final String value = randomAlphanumericOfLength(5);
         for (String json : List.of(
             "{\"known\":\"" + value + "\",\"off\":{\"x\":\"" + value + "\",\"y\":{\"z\":\"" + value + "\"}}}",
@@ -773,25 +779,20 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
     }
 
     /**
-     * A field with a literal dot in the source key (e.g. {@code {"flat.k":"v"}}) is treated by the
-     * ESCF encoder as a leaf directly under root with the dotted name. The dotted-path walk must still
-     * find the {@code flat} group mapper and produce relative path {@code [k]}: flattened accepts any
-     * shape of its column group, so it is not held to a single object at its path.
-     *
-     * <p>A tree-pointer walk would miss this case: the leaf's schema parent is root (not {@code flat}).
+     * A source name that spans a flattened field's path, like {@code {"flat.a.b":"v"}} or {@code {"flat.a":{"b":"v"}}}, stays one
+     * field name below the root when subobjects are disabled there, as in strict columnar modes. The row path never hands it to the
+     * flattened field and rejects the document, so the batch path must fall back rather than index it as the key {@code a.b}.
      */
-    public void testDottedKeyAtRootResolvesToGroup() throws IOException {
+    public void testDottedNameSpanningFlattenedPathFallsBack() throws IOException {
         MapperService ms = columnarMapperService(mapping(b -> b.startObject("flat").field("type", "flattened").endObject()));
-        // Literal dot in the source field name: encoded as a leaf "flat.k" under root.
-        SourceSchema schema = schemaOfJson("{\"flat.k\":\"v\"}");
-        BatchMapperResolution resolution = ShardBatchMapper.resolveMappers(schema, ms.mappingLookup(), indexSettings);
-        assertNotNull("dotted source key should resolve to the flattened group", resolution);
-        assertEquals(1, resolution.columnGroups().length);
-        assertArrayEquals(
-            "relative path should be [k] (strip 'flat.' prefix)",
-            new SubFieldPath[] { SubFieldPath.of("k") },
-            resolution.columnGroups()[0].relativePaths()
-        );
+        for (String json : List.of("{\"flat.k\":\"v\"}", "{\"flat.a.b\":\"v\"}", "{\"flat.a\":{\"b\":\"v\"}}")) {
+            DocumentParsingException e = expectThrows(DocumentParsingException.class, () -> ms.documentMapper().parse(source(json)));
+            assertThat(json, e.getMessage(), containsString("it is mapped as part of a nested or flattened object"));
+            assertNull(
+                "batch path accepts " + json + " which the row path rejects",
+                ShardBatchMapper.resolveMappers(schemaOfJson(json), ms.mappingLookup(), indexSettings)
+            );
+        }
     }
 
     /**
@@ -1177,7 +1178,8 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
     /**
      * With subobjects disabled the sequential path still applies object-matching dynamic templates to an unmapped object under
      * {@code dynamic: false} or an {@code enabled: false} prefix ({@code DocumentParser#parseObjectDynamic}), so a template can map and
-     * index a value there. The batch path cannot evaluate templates, and falls back for every unmapped leaf under {@code dynamic: false}.
+     * index a value there.
+     * The batch path cannot evaluate templates, and falls back for every unmapped leaf under {@code dynamic: false}.
      */
     @TestLogging(reason = "asserts the fallback reason", value = "org.elasticsearch.index.mapper.ShardBatchMapper:DEBUG")
     public void testUnmappedObjectMatchingDynamicTemplateFallsBack() throws IOException {
@@ -1199,9 +1201,7 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
                 }
                 b.endObject();
             });
-            final MapperService ms = disabledObject
-                ? columnarMapperService(logsdbColumnar, mapping)
-                : columnarMapperServiceAcceptingDynamicFalse(logsdbColumnar, mapping);
+            final MapperService ms = columnarMapperServiceAcceptingEnabledFalse(logsdbColumnar, mapping);
             assertTrue(ms.getIndexSettings().getMode().isStrictColumnar());
             final String object = randomAlphaOfLength(5);
             final String json = "{\"@timestamp\":"
@@ -1368,6 +1368,37 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
                 "empty-object skip must not apply outside strict-columnar mode",
                 ShardBatchMapper.resolveMappers(batch, ms.mappingLookup(), standardSettings)
             );
+        }
+    }
+
+    /**
+     * Under {@code dynamic: strict} the sequential path rejects an unmapped empty object or null, so the empty-object skip must not
+     * apply: the batch falls back and the sequential path raises the error. Covers a root {@code dynamic: strict} and a strict object
+     * prefix, which strict columnar modes keep in {@code prefix_properties}.
+     */
+    public void testEmptyObjectColumnUnderDynamicStrictFallsBack() throws IOException {
+        MapperService rootStrict = columnarMapperService(topMapping(b -> {
+            b.field("dynamic", "strict");
+            b.startObject("properties");
+            b.startObject("host").field("type", "keyword").endObject();
+            b.endObject();
+        }));
+        MapperService objectStrict = columnarMapperService(mapping(b -> {
+            b.startObject("host").field("type", "keyword").endObject();
+            b.startObject("obj").field("dynamic", "strict");
+            b.startObject("properties").startObject("field").field("type", "long").endObject().endObject();
+            b.endObject();
+        }));
+        assertStrictEmptyValueFallsBack(rootStrict, "{\"host\":\"srv\",\"sibling\":{}}");
+        assertStrictEmptyValueFallsBack(rootStrict, "{\"host\":\"srv\",\"sibling\":null}");
+        assertStrictEmptyValueFallsBack(objectStrict, "{\"host\":\"srv\",\"obj\":{\"sibling\":{}}}");
+        assertStrictEmptyValueFallsBack(objectStrict, "{\"host\":\"srv\",\"obj\":{\"sibling\":null}}");
+    }
+
+    private void assertStrictEmptyValueFallsBack(MapperService ms, String json) throws IOException {
+        expectThrows(StrictDynamicMappingException.class, () -> ms.documentMapper().parse(source(json)));
+        try (EscfBatch batch = batchOfJson(json)) {
+            assertNull(json, ShardBatchMapper.resolveMappers(batch, ms.mappingLookup(), ms.getIndexSettings()));
         }
     }
 

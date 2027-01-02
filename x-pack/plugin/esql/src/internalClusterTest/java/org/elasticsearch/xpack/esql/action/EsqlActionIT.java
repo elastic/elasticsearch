@@ -2022,6 +2022,63 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    public void testLateMaterializeLastWithLocallyMissingFields() throws Exception {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        String node1 = randomDataNode().getName();
+        String node2 = randomValueOtherThan(node1, () -> randomDataNode().getName());
+
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate("idx_a")
+                .setSettings(Settings.builder().put("index.number_of_replicas", 0).put("index.routing.allocation.require._name", node1))
+                .setMapping("g", "type=keyword", "ts", "type=date", "a", "type=keyword")
+        );
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate("idx_bc")
+                .setSettings(Settings.builder().put("index.number_of_replicas", 0).put("index.routing.allocation.require._name", node2))
+                .setMapping("g", "type=keyword", "ts", "type=date", "b", "type=keyword", "c", "type=keyword")
+        );
+
+        client().prepareIndex("idx_a").setSource("g", "g1", "ts", "2026-01-01T00:00:01Z", "a", "a_old").get();
+        client().prepareIndex("idx_a").setSource("g", "g1", "ts", "2026-01-01T00:00:03Z", "a", "a_new").get();
+        client().prepareIndex("idx_a").setSource("g", "g2", "ts", "2026-01-01T00:00:02Z", "a", "a_only").get();
+        client().prepareIndex("idx_bc").setSource("g", "g1", "ts", "2026-01-01T00:00:02Z", "b", "b_mid", "c", "c_mid").get();
+        client().prepareIndex("idx_bc").setSource("g", "g3", "ts", "2026-01-01T00:00:04Z", "b", "b_only", "c", "c_only").get();
+        client().prepareIndex("idx_a").setSource("g", "g4", "ts", "2026-01-01T00:00:01Z", "a", "a_early").get();
+        client().prepareIndex("idx_bc").setSource("g", "g4", "ts", "2026-01-01T00:00:05Z", "b", "b_late", "c", "c_late").get();
+        refresh("idx_a", "idx_bc");
+
+        try (var resp = run("""
+            FROM idx_a, idx_bc
+            | EVAL s = CASE(a IS NOT NULL OR b IS NOT NULL OR c IS NOT NULL, ts, null)
+            | STATS f0 = LAST(a, s), f1 = LAST(b, s), f2 = LAST(c, s) BY g
+            | SORT g
+            """)) {
+            var rows = getValuesList(resp);
+            assertThat(rows, hasSize(4));
+            assertThat(rows.get(0), contains("a_new", null, null, "g1"));
+            assertThat(rows.get(1), contains("a_only", null, null, "g2"));
+            assertThat(rows.get(2), contains(null, "b_only", "c_only", "g3"));
+            assertThat(rows.get(3), contains(null, "b_late", "c_late", "g4"));
+        }
+
+        try (var resp = run("""
+            FROM idx_a, idx_bc
+            | STATS f1 = LAST(b, ts), f2 = LAST(c, ts) BY g
+            | SORT g
+            """)) {
+            var rows = getValuesList(resp);
+            assertThat(rows, hasSize(4));
+            assertThat(rows.get(0), contains(null, null, "g1"));
+            assertThat(rows.get(1), contains(null, null, "g2"));
+            assertThat(rows.get(2), contains("b_only", "c_only", "g3"));
+            assertThat(rows.get(3), contains("b_late", "c_late", "g4"));
+        }
+    }
+
     public void testStatsMissingFieldWithStats() {
         final String node1, node2;
         if (randomBoolean()) {

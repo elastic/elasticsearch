@@ -357,6 +357,18 @@ public class DriverContext {
     }
 
     /**
+     * Adds thread CPU time that was measured elsewhere on behalf of this driver, such as the lookup driver of a
+     * {@code LOOKUP JOIN} on another node and the handlers around it, to {@link #cpuNanos()}. {@code cpuNanos} must be thread CPU
+     * time, never wall time. Nothing is measured here, so it is counted once and cannot overlap a measurement on this thread.
+     * <p>
+     * Call it before the {@link #removeAsyncAction()} that can let the driver finish: the driver publishes its final status
+     * once the async actions are done, and CPU time added after that is not counted.
+     */
+    public void addRemoteCpuNanos(long cpuNanos) {
+        cpuTracker.add(cpuNanos);
+    }
+
+    /**
      * Thread CPU time this driver has used on any thread, counting each measurement up to when it was closed or last
      * {@link CpuTracker#checkpoint() checkpointed}. {@link Driver} reports it as {@link DriverStatus#cpuNanos()}.
      */

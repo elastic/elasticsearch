@@ -459,6 +459,28 @@ When running an {{esql}} query through the [ES|QL query API](https://www.elastic
 
 {applies_to}`stack: preview 9.6` Bytes read from indices are only measured on nodes where the `indices.store.metrics.enabled` node setting is `true`. It's `false` by default, and the bytes that aren't measured are reported as `0`. To get complete totals, enable it on every node that holds the data. This setting applies to all searches on the node, not only profiled queries.
 
+### Cost of an external-source query
+
+```{applies_to}
+stack: preview 9.7+
+serverless: preview
+```
+
+When a query reads an external source, the `profile` object has a `cost` object. It reports the CPU time that the query used, in federated query seconds (`fqs`), next to the four counted components, in nanoseconds:
+
+- `planning_cpu_nanos`: CPU time spent planning the query, such as parsing, analyzing, resolving the source, and optimizing the plan.
+- `split_discovery_cpu_nanos`: CPU time spent discovering the splits of the source, such as listing files and pruning the ones the query doesn't need.
+- `cpu_nanos`: CPU time spent by the compute drivers that run the query.
+- `read_cpu_nanos`: CPU time spent reading the data of the source, including decompressing and decoding it.
+
+The time a query waits for I/O isn't counted.
+
+Use the sum, not `cpu_nanos` alone, as the cost. Reading, decompressing, and decoding external files run on I/O threads that are counted in `read_cpu_nanos`, so for a Parquet query `cpu_nanos` can be a small fraction of the total.
+
+The bill adds up the CPU time of all queries in a reporting period and truncates the total to whole milliseconds. The cost of a single query is therefore its share of that total, not a separate charge.
+
+A query that fails or is cancelled returns an error and no `profile`, so it has no `cost`.
+
 ### Query logging
 
 ```{applies_to}

@@ -30,6 +30,9 @@ dependencies {
   implementation "net.sf.supercsv:super-csv:${versions.supercsv}"
   implementation "com.fasterxml.jackson.core:jackson-core:${versions.jackson}"
   implementation "com.fasterxml.jackson.core:jackson-databind:${versions.jackson}"
+  // Parsing an EQL command parses its query with the EQL plugin, which esql declares compileOnly.
+  testImplementation project(path: xpackModule('eql'))
+  testImplementation project(path: xpackModule('ql'))
 }
 
 /**

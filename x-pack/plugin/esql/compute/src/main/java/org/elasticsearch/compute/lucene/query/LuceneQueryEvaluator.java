@@ -122,7 +122,8 @@ public abstract class LuceneQueryEvaluator<T extends Block.Builder> implements R
         int max = docs.docs().getInt(docs.getPositionCount() - 1);
         int length = max - min + 1;
         try (T scoreBuilder = createBlockBuilder(blockFactory, docs.getPositionCount())) {
-            if (length == docs.getPositionCount() && length > 1) {
+            // A repeated doc can fill the place of a doc the range skips, so only a vector without repeats is the whole range.
+            if (docs.mayContainDuplicates() == false && length == docs.getPositionCount() && length > 1) {
                 return segmentState.scoreDense(scoreBuilder, min, max, docs.getPositionCount());
             }
             return segmentState.scoreSparse(scoreBuilder, docs.docs());

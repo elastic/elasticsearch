@@ -15,12 +15,10 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ParallelParsingCoordinator;
 import org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinator;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
@@ -33,6 +31,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 /**
  * Every chunk of one file must decode a dotted column against the same schema.
@@ -96,7 +96,7 @@ public class NdJsonDottedPrefixChunkConsistencyTests extends ESTestCase {
         }
         assertTrue("fixture must span several chunks", ndjson.length() > chunkSize * 2);
 
-        List<Attribute> bound = List.of(new ReferenceAttribute(Source.EMPTY, "languages.long", DataType.LONG));
+        List<DatasetField> bound = List.of(datasetColumn("languages.long", DataType.LONG, false));
         NdJsonFormatReader reader = new NdJsonFormatReader(settings, blockFactory).withSchema(bound);
 
         InputStream stream = new ByteArrayInputStream(ndjson.toString().getBytes(StandardCharsets.UTF_8));
@@ -170,7 +170,7 @@ public class NdJsonDottedPrefixChunkConsistencyTests extends ESTestCase {
         }
         byte[] tailBytes = tail.toString().getBytes(StandardCharsets.UTF_8);
 
-        List<Attribute> bound = List.of(new ReferenceAttribute(Source.EMPTY, "languages.long", DataType.LONG));
+        List<DatasetField> bound = List.of(datasetColumn("languages.long", DataType.LONG, false));
         reader = reader.withSchema(bound);
         BytesStorageObject tailObject = new BytesStorageObject("mem://tail.ndjson", tailBytes);
         int segmentCount = ParallelParsingCoordinator.computeSegments(reader, tailObject, tailBytes.length, 4, reader.minimumSegmentSize())

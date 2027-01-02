@@ -524,6 +524,23 @@ public class DataSourceCrudRestIT extends ESRestTestCase {
         assertThat(ex.getResponse().getStatusLine().getStatusCode(), equalTo(400));
     }
 
+    public void testValidatorRejectsS3WithoutSettings() throws IOException {
+        ResponseException missing = expectThrows(ResponseException.class, () -> putDataSource("no_settings", "s3", Map.of()));
+        assertThat(missing.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+        assertThat(EntityUtils.toString(missing.getResponse().getEntity()), containsString("S3 data source requires credentials"));
+
+        Request req = new Request("PUT", "/_query/data_source/empty_settings");
+        req.setJsonEntity("{\"type\": \"s3\", \"settings\": {}}");
+        ResponseException empty = expectThrows(ResponseException.class, () -> client().performRequest(req));
+        assertThat(empty.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+        assertThat(EntityUtils.toString(empty.getResponse().getEntity()), containsString("S3 data source requires credentials"));
+
+        Request nullSettings = new Request("PUT", "/_query/data_source/null_settings");
+        nullSettings.setJsonEntity("{\"type\": \"s3\", \"settings\": null}");
+        ResponseException nullResponse = expectThrows(ResponseException.class, () -> client().performRequest(nullSettings));
+        assertThat(nullResponse.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+    }
+
     public void testValidatorRejectsInvalidName() {
         ResponseException ex = expectThrows(ResponseException.class, () -> putDataSource("BadName", "s3", Map.of()));
         assertThat(ex.getResponse().getStatusLine().getStatusCode(), equalTo(400));

@@ -4,9 +4,10 @@
 FROM books
 | WHERE MATCH(title, "return")
 | RERANK "Tolkien" ON TOP_SNIPPETS(description, "Tolkien", { "num_snippets": 3, "num_words": 25 }) WITH { "inference_id" : "test_reranker" }
+| SORT _score DESC
 ```
 
 | book_no:keyword | title:text | _score:double |
 | --- | --- | --- |
-| 2714 | Return of the King Being the Third Part of The Lord of the Rings | 0.007092198356986046 |
 | 7350 | Return of the Shadow | 0.012500000186264515 |
+| 2714 | Return of the King Being the Third Part of The Lord of the Rings | 0.007092198356986046 |

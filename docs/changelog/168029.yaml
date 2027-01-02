@@ -1,5 +1,0 @@
-area: Codec
-issues: []
-pr: 168029
-summary: Memory-map the doc values skip files
-type: bug

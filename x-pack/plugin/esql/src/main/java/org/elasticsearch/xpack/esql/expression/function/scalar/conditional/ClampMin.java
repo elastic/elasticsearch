@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.expression.function.FunctionAppliesToLifecyc
 import org.elasticsearch.xpack.esql.expression.function.FunctionDefinition;
 import org.elasticsearch.xpack.esql.expression.function.FunctionInfo;
 import org.elasticsearch.xpack.esql.expression.function.Param;
+import org.elasticsearch.xpack.esql.expression.function.scalar.Clamp;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Cast;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDefinition;
@@ -45,7 +46,10 @@ public class ClampMin extends EsqlScalarFunction implements AnyNullIsNull {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(Expression.class, "ClampMin", ClampMin::new);
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(ClampMin.class).binary(ClampMin::new).name("clamp_min");
     public static final PromqlFunctionDefinition PROMQL_DEFINITION = PromqlFunctionDefinition.def()
-        .binaryValueTransformation(PromqlFunctionDefinition.MIN_SCALAR, ClampMin::new)
+        .binaryValueTransformation(
+            PromqlFunctionDefinition.MIN_SCALAR,
+            (source, field, bound) -> new ClampMin(source, Clamp.promqlField(source, field), bound)
+        )
         .description("Clamps the sample values of all elements to have a lower limit of min.")
         .example("clamp_min(http_requests_total, 0)")
         .stack(PromqlFunctionDefinition.STACK_PREVIEW_9_4_GA_9_5)

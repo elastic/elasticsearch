@@ -1,0 +1,5 @@
+area: Snapshot/Restore
+issues: []
+pr: 169426
+summary: Drop shard gens from exposed legacy `RepositoryData`
+type: bug

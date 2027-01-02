@@ -239,12 +239,14 @@ public interface GroupingAggregatorFunction extends Releasable {
      * This method is optional and a grouping aggregation function can freely return the input {@code selected}.
      * The caller needs to release the returned selected in either case.
      *
-     * @param selected the groupIds that have been selected to be included in the results
-     * @param limit    the N top values
-     * @param asc      sorted ascending or descending?
+     * @param selected      the groupIds that have been selected to be included in the results
+     * @param limit         the N top values
+     * @param asc           sorted ascending or descending?
+     * @param hasTieBreaker when {@code true}, retain all groups tied at the rank-{@code limit} boundary
+     *                      so downstream tie-breaker sort keys remain exact
      * @return a subset of {@code selected}
      */
-    default IntVector selectTopN(IntVector selected, int limit, boolean asc) {
+    default IntVector selectTopN(IntVector selected, int limit, boolean asc, boolean hasTieBreaker) {
         selected.incRef();
         return selected;
     }
@@ -273,6 +275,14 @@ public interface GroupingAggregatorFunction extends Releasable {
      */
     default boolean supportPartitioning(AggregatorMode mode) {
         return false;
+    }
+
+    /**
+     * Estimates memory held by this aggregator's grouping state for partitioning decisions.
+     * Operators with low key counts and large per-group states include this alongside key memory.
+     */
+    default long estimatedStateBytesForPartitioning() {
+        return 0L;
     }
 
     interface PartitionedState {

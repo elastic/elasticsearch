@@ -15,7 +15,6 @@ import org.elasticsearch.inference.ModelSecrets;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.xpack.inference.external.action.ExecutableAction;
 import org.elasticsearch.xpack.inference.services.ConfigurationParseContext;
-import org.elasticsearch.xpack.inference.services.ServiceUtils;
 import org.elasticsearch.xpack.inference.services.jinaai.JinaAIModel;
 import org.elasticsearch.xpack.inference.services.jinaai.JinaAIService;
 import org.elasticsearch.xpack.inference.services.jinaai.action.JinaAIActionVisitor;
@@ -23,9 +22,6 @@ import org.elasticsearch.xpack.inference.services.jinaai.request.JinaAIUtils;
 import org.elasticsearch.xpack.inference.services.settings.DefaultSecretSettings;
 
 import java.util.Map;
-import java.util.Objects;
-
-import static org.elasticsearch.xpack.inference.external.request.RequestUtils.buildUri;
 
 public class JinaAIEmbeddingsModel extends JinaAIModel {
 
@@ -73,7 +69,7 @@ public class JinaAIEmbeddingsModel extends JinaAIModel {
         super(
             new ModelConfigurations(inferenceId, taskType, JinaAIService.NAME, serviceSettings, taskSettings, chunkingSettings),
             new ModelSecrets(secretSettings),
-            Objects.requireNonNullElse(ServiceUtils.createOptionalUri(uri), buildUri(JinaAIService.NAME, DEFAULT_URI_BUILDER::build))
+            resolveUri(uri, serviceSettings, DEFAULT_URI_BUILDER)
         );
     }
 
@@ -84,7 +80,7 @@ public class JinaAIEmbeddingsModel extends JinaAIModel {
      * @param secrets a model secrets object
      */
     public JinaAIEmbeddingsModel(ModelConfigurations config, ModelSecrets secrets) {
-        super(config, secrets, buildUri(JinaAIService.NAME, DEFAULT_URI_BUILDER::build));
+        super(config, secrets, resolveUri(null, (BaseJinaAIEmbeddingsServiceSettings) config.getServiceSettings(), DEFAULT_URI_BUILDER));
     }
 
     private JinaAIEmbeddingsModel(JinaAIEmbeddingsModel model, JinaAIEmbeddingsTaskSettings taskSettings) {

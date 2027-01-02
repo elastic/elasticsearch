@@ -1,0 +1,6 @@
+area: Data streams
+issues:
+ - 137814
+pr: 170820
+summary: Pass index mode filter to remote cluster resolve index requests
+type: bug

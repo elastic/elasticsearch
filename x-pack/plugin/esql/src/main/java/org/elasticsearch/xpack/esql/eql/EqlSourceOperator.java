@@ -15,11 +15,13 @@ import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.compute.operator.DriverEarlyTerminationException;
 import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.eql.EqlClientException;
 import org.elasticsearch.xpack.eql.action.EqlClusterShards;
@@ -50,13 +52,13 @@ import java.util.stream.Collectors;
 
 /**
  * Coordinator-local source operator that delegates to the EQL engine: on first poll it issues a single
- * {@code EqlSearchAction} asynchronously, and once the (bounded) response arrives it converts it to one
- * {@link Page} under the {@code EQL} command's fixed schema. The request runs in the caller's security
- * context, so the user's privileges on the EQL target indices apply.
+ * {@code EqlSearchAction} asynchronously, and once the (bounded) response arrives it holds it and converts its rows
+ * into {@link Page}s under the {@code EQL} command's fixed schema, one page per poll. The request runs in the caller's
+ * security context, so the user's privileges on the EQL target indices apply.
  *
- * <p>The operator is single-shot: it emits at most one page. It never blocks a compute thread — while the
- * search is in flight {@link #isBlocked()} returns a listener the driver waits on, and the async action is
- * tracked on the {@link DriverContext} so the driver is not considered finished prematurely.
+ * <p>It never blocks a compute thread — while the search is in flight {@link #isBlocked()} returns a listener the
+ * driver waits on, and the async action is tracked on the {@link DriverContext} so the driver is not considered
+ * finished prematurely.
  */
 public class EqlSourceOperator extends SourceOperator {
 
@@ -66,15 +68,48 @@ public class EqlSourceOperator extends SourceOperator {
         Set<String> searchedClusters,
         EqlRelation.Mode mode,
         List<Attribute> schema,
+        int maxPageRows,
+        long maxPageBytes,
         Source source,
         boolean warnOnDefaultSize,
         boolean accumulateShardCounts,
-        EsqlExecutionInfo executionInfo
+        EsqlExecutionInfo executionInfo,
+        String description
     ) implements SourceOperatorFactory {
+        // The description is taken at planning time: security rewrites the request's indices in place once the search runs
+        // (IndicesRequest.Replaceable), while _tasks and the profile keep reading the description.
+        public Factory(
+            Client client,
+            @Nullable EqlSearchRequest request,
+            Set<String> searchedClusters,
+            EqlRelation.Mode mode,
+            List<Attribute> schema,
+            int maxPageRows,
+            long maxPageBytes,
+            Source source,
+            boolean warnOnDefaultSize,
+            boolean accumulateShardCounts,
+            EsqlExecutionInfo executionInfo
+        ) {
+            this(
+                client,
+                request,
+                searchedClusters,
+                mode,
+                schema,
+                maxPageRows,
+                maxPageBytes,
+                source,
+                warnOnDefaultSize,
+                accumulateShardCounts,
+                executionInfo,
+                EqlSourceOperator.describe(mode, request)
+            );
+        }
+
         @Override
         public String describe() {
-            String indices = request == null ? "" : String.join(",", request.indices());
-            return "EqlSourceOperator[mode=" + mode + ", indices=" + indices + "]";
+            return description;
         }
 
         @Override
@@ -86,10 +121,13 @@ public class EqlSourceOperator extends SourceOperator {
                 searchedClusters,
                 mode,
                 schema,
+                maxPageRows,
+                maxPageBytes,
                 source,
                 warnOnDefaultSize,
                 accumulateShardCounts,
-                executionInfo
+                executionInfo,
+                description
             );
         }
     }
@@ -107,18 +145,32 @@ public class EqlSourceOperator extends SourceOperator {
     private final Set<String> searchedClusters;
     private final EqlRelation.Mode mode;
     private final List<Attribute> schema;
+    private final int maxPageRows;
+    private final long maxPageBytes;
     private final Source source;
     private final boolean warnOnDefaultSize;
     private final boolean accumulateShardCounts;
     private final EsqlExecutionInfo executionInfo;
+    private final String description;
+    private final List<String> indices;
+    private final int size;
+    private final boolean fieldCapsReused;
+
+    private volatile EqlSourceOperatorStatus.Search search;
+    private volatile long processNanos;
+    private volatile int pagesEmitted;
+    private volatile long rowsEmitted;
+    private volatile String failureMessage;
 
     private boolean requested;
-    private boolean emitted;
+    private boolean finished;
     private SubscribableListener<Void> blocked;
-    private volatile Page page;
+    // The held response keeps its fetch charge on the request breaker until the last page is built or the operator stops.
+    private EqlSearchResponse response;
+    private volatile EqlPageConverter converter;
     private volatile Exception failure;
     // Guards the close()-vs-response-callback race: Driver.drainAndCloseOperators runs before waitForAsyncActions,
-    // so close() can fire while the EQL search is still in flight. Mutations of page/closed are synchronized(this).
+    // so close() can fire while the EQL search is still in flight. Mutations of response/converter/closed are synchronized(this).
     private boolean closed;
     private final Set<String> recordedClusters = ConcurrentHashMap.newKeySet();
 
@@ -129,10 +181,13 @@ public class EqlSourceOperator extends SourceOperator {
         Set<String> searchedClusters,
         EqlRelation.Mode mode,
         List<Attribute> schema,
+        int maxPageRows,
+        long maxPageBytes,
         Source source,
         boolean warnOnDefaultSize,
         boolean accumulateShardCounts,
-        EsqlExecutionInfo executionInfo
+        EsqlExecutionInfo executionInfo,
+        String description
     ) {
         this.driverContext = driverContext;
         this.client = client;
@@ -140,10 +195,16 @@ public class EqlSourceOperator extends SourceOperator {
         this.searchedClusters = searchedClusters;
         this.mode = mode;
         this.schema = schema;
+        this.maxPageRows = maxPageRows;
+        this.maxPageBytes = maxPageBytes;
         this.source = source;
         this.warnOnDefaultSize = warnOnDefaultSize;
         this.accumulateShardCounts = accumulateShardCounts;
         this.executionInfo = executionInfo;
+        this.description = description;
+        this.indices = request == null ? List.of() : List.of(request.indices());
+        this.size = request == null ? 0 : request.size();
+        this.fieldCapsReused = request != null && request.reusesPreResolvedFieldCaps();
     }
 
     private void ensureRequested() {
@@ -160,28 +221,30 @@ public class EqlSourceOperator extends SourceOperator {
         // client.execute delivers every outcome — including a synchronous registration failure such as a
         // TaskCancelledException when the parent task is already banned — through the listener, never by throwing
         // (NodeClient.doExecute forwards those to onFailure), so the async action is always released below.
-        client.execute(EqlSearchAction.INSTANCE, request, ActionListener.wrap(response -> {
+        client.execute(EqlSearchAction.INSTANCE, request, ActionListener.wrap(eqlResponse -> {
             try {
-                // Convert synchronously inside the callback and copy the bytes we need out of the (ref-counted)
-                // response into blocks. We do not own a reference here — the EQL transport action delivers the
-                // response via respondAndRelease and releases it once this listener returns — so we must not
-                // decRef it ourselves (doing so over-releases).
-                // This callback runs on the EQL response thread, outside the driver run loop, so the blocks must come from
-                // the root factory: the driver's local breaker may only be touched by the driver thread.
+                search = new EqlSourceOperatorStatus.Search(
+                    matches(eqlResponse),
+                    eqlResponse.took(),
+                    eqlResponse.isTimeout(),
+                    eqlResponse.shardFailures().size()
+                );
                 // isPartial() only flags a still-running async response; a completed one reports lost shards in shardFailures().
-                recordPartialResults(response);
-                recordClusterResults(response);
-                Page built = EqlPageConverter.toPage(response, mode, schema, driverContext.blockFactory().parent());
+                recordPartialResults(eqlResponse);
+                recordClusterResults(eqlResponse);
+                EqlPageConverter pageConverter = new EqlPageConverter(eqlResponse, mode, schema);
                 boolean lostRows;
                 synchronized (this) {
                     if (closed) {
-                        // The operator was closed (cancellation / sibling-operator failure) before the response
-                        // arrived; release the freshly-built page here or its breaker-accounted blocks leak.
-                        lostRows = built.getPositionCount() > 0 && executionInfo.isStopped();
-                        built.releaseBlocks();
+                        lostRows = pageConverter.remainingRows() > 0 && executionInfo.isStopped();
                     } else {
-                        page = built;
                         lostRows = false;
+                        if (pageConverter.remainingRows() > 0) {
+                            // The EQL transport action releases its own reference once this listener returns.
+                            eqlResponse.mustIncRef();
+                            response = eqlResponse;
+                            converter = pageConverter;
+                        }
                     }
                 }
                 if (lostRows) {
@@ -189,6 +252,7 @@ public class EqlSourceOperator extends SourceOperator {
                 }
             } catch (Exception e) {
                 failure = e;
+                failureMessage = message(e);
             } finally {
                 driverContext.removeAsyncAction();
                 blocked.onResponse(null);
@@ -197,10 +261,12 @@ public class EqlSourceOperator extends SourceOperator {
             try {
                 if (skipUnavailableClusters(e) == false) {
                     failure = located(e);
+                    failureMessage = message(failure);
                 }
             } catch (Exception skipFailure) {
                 e.addSuppressed(skipFailure);
                 failure = e;
+                failureMessage = message(e);
             } finally {
                 driverContext.removeAsyncAction();
                 blocked.onResponse(null);
@@ -226,10 +292,46 @@ public class EqlSourceOperator extends SourceOperator {
             failure = null;
             throw ExceptionsHelper.convertToRuntime(e);
         }
-        Page result = page;
-        page = null;
-        emitted = true;
-        return result;
+        EqlPageConverter pageConverter = converter;
+        if (finished || pageConverter == null) {
+            finished = true;
+            releaseResponse();
+            return null;
+        }
+        long start = System.nanoTime();
+        Page page;
+        try {
+            page = pageConverter.nextPage(driverContext.blockFactory(), maxPageRows, maxPageBytes);
+        } catch (Exception e) {
+            failureMessage = message(e);
+            throw e;
+        } finally {
+            processNanos += System.nanoTime() - start;
+        }
+        pagesEmitted++;
+        rowsEmitted += page.getPositionCount();
+        if (pageConverter.remainingRows() == 0) {
+            finished = true;
+            releaseResponse();
+        }
+        return page;
+    }
+
+    private synchronized void releaseResponse() {
+        converter = null;
+        if (response != null) {
+            response.decRef();
+            response = null;
+        }
+    }
+
+    private static String message(Exception e) {
+        return Objects.requireNonNullElse(e.getMessage(), e.getClass().getSimpleName());
+    }
+
+    private long matches(EqlSearchResponse response) {
+        List<?> found = mode == EqlRelation.Mode.EVENT ? response.hits().events() : response.hits().sequences();
+        return found == null ? 0 : found.size();
     }
 
     private Exception located(Exception e) {
@@ -534,12 +636,42 @@ public class EqlSourceOperator extends SourceOperator {
     @Override
     public boolean isFinished() {
         // Stay "not finished" while a failure is pending so the driver calls getOutput() and the exception propagates.
-        return emitted && failure == null;
+        return finished && failure == null;
     }
 
     @Override
     public void finish() {
-        emitted = true;
+        finished = true;
+    }
+
+    @Override
+    public String toString() {
+        return description;
+    }
+
+    @Override
+    public EqlSourceOperatorStatus status() {
+        return new EqlSourceOperatorStatus(
+            EqlSourceOperatorStatus.modeName(mode),
+            indices,
+            size,
+            fieldCapsReused,
+            search,
+            processNanos,
+            pagesEmitted,
+            rowsEmitted,
+            failureMessage
+        );
+    }
+
+    private static String describe(EqlRelation.Mode mode, @Nullable EqlSearchRequest request) {
+        String indices = request == null ? "" : String.join(",", request.indices());
+        return "EqlSourceOperator[mode=" + mode + ", indices=" + indices + "]";
+    }
+
+    @Override
+    public boolean finalStatusAfterAsyncActions() {
+        return true;
     }
 
     @Override
@@ -547,14 +679,21 @@ public class EqlSourceOperator extends SourceOperator {
         boolean lostRows;
         synchronized (this) {
             closed = true;
-            lostRows = page != null && page.getPositionCount() > 0 && executionInfo.isStopped();
-            if (page != null) {
-                page.releaseBlocks();
-                page = null;
-            }
+            lostRows = converter != null && converter.remainingRows() > 0 && executionInfo.isStopped() && driverEndedEarly();
+            releaseResponse();
         }
         if (lostRows) {
             markUndeliveredStopPartial();
+        }
+    }
+
+    // The driver also closes this source with rows left once a later operator in it finishes, which drops nothing STOP cut.
+    private boolean driverEndedEarly() {
+        try {
+            driverContext.checkForEarlyTermination();
+            return false;
+        } catch (DriverEarlyTerminationException | TaskCancelledException e) {
+            return true;
         }
     }
 

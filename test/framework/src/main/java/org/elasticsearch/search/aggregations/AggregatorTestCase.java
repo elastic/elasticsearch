@@ -617,7 +617,7 @@ public abstract class AggregatorTestCase extends ESTestCase {
     protected <A extends InternalAggregation> A searchAndReduce(IndexReader reader, AggTestConfig aggTestConfig) throws IOException {
         IndexSearcher searcher = newIndexSearcher(
             reader,
-            aggTestConfig.builder.supportsParallelCollection(field -> getCardinality(reader, field))
+            aggTestConfig.builder.supportsParallelCollection((field, limit) -> getCardinality(reader, field))
         );
         IndexSettings indexSettings = createIndexSettings();
         // First run it to find circuit breaker leaks on the aggregator

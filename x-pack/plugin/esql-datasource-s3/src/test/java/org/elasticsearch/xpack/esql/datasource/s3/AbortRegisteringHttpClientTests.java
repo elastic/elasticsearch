@@ -16,12 +16,17 @@ import software.amazon.awssdk.http.SdkHttpClient;
 import software.amazon.awssdk.http.SdkHttpMethod;
 import software.amazon.awssdk.http.SdkHttpRequest;
 
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 
 import java.io.IOException;
 import java.net.URI;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -123,6 +128,34 @@ public class AbortRegisteringHttpClientTests extends ESTestCase {
         } finally {
             S3StorageObject.HTTP_ABORT_SINK.remove();
         }
+    }
+
+    public void testStorageRetryCancellationAbortsInFlightExecute() throws IOException {
+        AtomicBoolean aborted = new AtomicBoolean();
+        List<Releasable> hooks = new CopyOnWriteArrayList<>();
+        ExecutableHttpRequest inner = new ExecutableHttpRequest() {
+            @Override
+            public HttpExecuteResponse call() {
+                hooks.forEach(Releasables::closeExpectNoException);
+                return mock(HttpExecuteResponse.class);
+            }
+
+            @Override
+            public void abort() {
+                aborted.set(true);
+            }
+        };
+        SdkHttpClient delegate = mock(SdkHttpClient.class);
+        when(delegate.prepareRequest(any(HttpExecuteRequest.class))).thenReturn(inner);
+        AbortRegisteringHttpClient client = new AbortRegisteringHttpClient(delegate);
+        StorageRetryCancellation.callWithCancelHooks(hooks, () -> client.prepareRequest(executeRequest()).call());
+        assertTrue(aborted.get());
+        aborted.set(false);
+        expectThrows(
+            AbortedException.class,
+            () -> StorageRetryCancellation.runWithCancellation(() -> true, () -> client.prepareRequest(executeRequest()).call())
+        );
+        assertTrue(aborted.get());
     }
 
     private static HttpExecuteRequest executeRequest() {

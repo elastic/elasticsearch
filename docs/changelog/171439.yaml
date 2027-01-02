@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171439
+summary: Add key-range and GCS paged listing support
+type: enhancement

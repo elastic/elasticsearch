@@ -1,0 +1,5 @@
+area: Mapping
+issues: []
+pr: 169582
+summary: Reject immense terms in version, counted_keyword and icu_collation_keyword fields at parse time
+type: bug

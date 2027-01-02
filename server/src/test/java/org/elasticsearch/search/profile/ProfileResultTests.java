@@ -14,6 +14,7 @@ import org.elasticsearch.common.io.stream.Writeable.Reader;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.search.SearchResponseUtils;
 import org.elasticsearch.test.AbstractXContentSerializingTestCase;
+import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
@@ -21,6 +22,7 @@ import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -63,7 +65,31 @@ public class ProfileResultTests extends AbstractXContentSerializingTestCase<Prof
 
     @Override
     protected ProfileResult mutateInstance(ProfileResult instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        String type = instance.getQueryName();
+        String description = instance.getLuceneDescription();
+        Map<String, Long> breakdown = new HashMap<>(instance.getTimeBreakdown());
+        Map<String, Object> debug = new HashMap<>(instance.getDebugInfo());
+        long nodeTime = instance.getTime();
+        List<ProfileResult> children = new ArrayList<>(instance.getProfiledChildren());
+        switch (between(0, 5)) {
+            case 0 -> type = randomValueOtherThan(type, () -> randomAlphaOfLengthBetween(5, 10));
+            case 1 -> description = randomValueOtherThan(description, () -> randomAlphaOfLengthBetween(5, 10));
+            case 2 -> breakdown.put(
+                randomValueOtherThanMany(breakdown::containsKey, () -> randomAlphaOfLengthBetween(5, 10)),
+                randomNonNegativeLong()
+            );
+            case 3 -> debug.put(randomValueOtherThanMany(debug::containsKey, () -> randomAlphaOfLength(5)), randomAlphaOfLength(4));
+            case 4 -> nodeTime = randomValueOtherThan(nodeTime, ESTestCase::randomNonNegativeLong);
+            case 5 -> {
+                if (children.isEmpty() || randomBoolean()) {
+                    children.add(createTestItem(0));
+                } else {
+                    children.remove(randomIntBetween(0, children.size() - 1));
+                }
+            }
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return new ProfileResult(type, description, breakdown, debug, nodeTime, children);
     }
 
     @Override

@@ -38,6 +38,8 @@ public class ShardLockFailureIT extends ESIntegTestCase {
             Settings.builder()
                 .put(IndicesClusterStateService.SHARD_LOCK_RETRY_INTERVAL_SETTING.getKey(), TimeValue.timeValueMillis(10))
                 .put(IndicesClusterStateService.SHARD_LOCK_RETRY_TIMEOUT_SETTING.getKey(), TimeValue.timeValueDays(10))
+                // warn at every tenth retry
+                .put(IndicesClusterStateService.SHARD_LOCK_RETRY_WARN_INTERVAL_SETTING.getKey(), TimeValue.timeValueMillis(100))
                 .build()
         );
 
@@ -92,7 +94,8 @@ public class ShardLockFailureIT extends ESIntegTestCase {
                         if (event.getMessage().getFormattedMessage().matches("shard lock for .* has been unavailable for at least .*")) {
                             if (event.getLevel() == Level.WARN) {
                                 warnMessagesSeen += 1;
-                                assertEquals(29L * warnMessagesSeen - 24, debugMessagesSeen);
+                                // the first retry is iteration 0, and then every tenth iteration warns
+                                assertEquals(9L * warnMessagesSeen + 1, debugMessagesSeen);
                                 if (warnMessagesSeen == 3) {
                                     countDownLatch.countDown();
                                 }
@@ -170,6 +173,17 @@ public class ShardLockFailureIT extends ESIntegTestCase {
                     """
                         timed out after [indices.store.shard_lock_retry.timeout=100ms/100ms] \
                         while waiting to acquire shard lock for [testindex][0]"""
+                )
+            );
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "timeout message says what holds the lock",
+                    "org.elasticsearch.indices.cluster.IndicesClusterStateService",
+                    Level.WARN,
+                    """
+                        the last attempt failed with: [[testindex][0]: obtaining shard lock for [starting shard] \
+                        timed out after [0ms]; this shard lock is still held by a different instance of the shard \
+                        and has been in state [blocked for test] for"""
                 )
             );
 

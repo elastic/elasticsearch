@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 165894
-summary: Make MIN and MAX skip NaN on statistics and scan paths
-type: bug

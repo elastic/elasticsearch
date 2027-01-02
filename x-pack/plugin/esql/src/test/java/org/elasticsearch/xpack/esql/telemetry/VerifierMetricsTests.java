@@ -11,14 +11,18 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.license.XPackLicenseState;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.watcher.common.stats.Counters;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.FillNullLimitFailure;
 import org.elasticsearch.xpack.esql.analysis.InSubqueryResolver;
 import org.elasticsearch.xpack.esql.analysis.LetResolver;
 import org.elasticsearch.xpack.esql.analysis.Verifier;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
@@ -50,6 +54,7 @@ import static org.elasticsearch.xpack.esql.telemetry.FeatureMetric.SUBQUERY;
 import static org.elasticsearch.xpack.esql.telemetry.FeatureMetric.TS;
 import static org.elasticsearch.xpack.esql.telemetry.FeatureMetric.WHERE;
 import static org.elasticsearch.xpack.esql.telemetry.Metrics.FEATURES_PREFIX;
+import static org.elasticsearch.xpack.esql.telemetry.Metrics.FILLNULL_PREFIX;
 
 public class VerifierMetricsTests extends ESTestCase {
 
@@ -434,6 +439,120 @@ public class VerifierMetricsTests extends ESTestCase {
             from top, (from bottom)
             """);
         assertMetrics(c, Map.of(LET, 1L, SORT, 1L, LIMIT, 1L, FROM, 1L, SUBQUERY, 1L));
+    }
+
+    public void testFillNullAllColumnsLiteral() {
+        Counters c = esql("row a = 1, b = 2 | fillnull 0 ON *");
+        assertFillNull(c, FillNullMetric.TARGET_ALL_COLUMNS, FillNullMetric.VALUE_LITERAL);
+        assertEquals("the coarse feature counts the query once too", 1L, c.get(FEATURES_PREFIX + FeatureMetric.FILLNULL));
+    }
+
+    public void testFillNullNamesLiteral() {
+        Counters c = esql("row a = 1, b = 2 | fillnull 0 ON a, b");
+        assertFillNull(c, FillNullMetric.TARGET_NAMES, FillNullMetric.VALUE_LITERAL);
+    }
+
+    public void testFillNullPatternLiteral() {
+        Counters c = esql("row a1 = 1, a2 = 2 | fillnull 0 ON a*");
+        assertFillNull(c, FillNullMetric.TARGET_PATTERN, FillNullMetric.VALUE_LITERAL);
+    }
+
+    public void testFillNullAllColumnsDefault() {
+        Counters c = esql("row a = 1 | fillnull DEFAULT ON *");
+        assertFillNull(c, FillNullMetric.TARGET_ALL_COLUMNS, FillNullMetric.VALUE_DEFAULT);
+    }
+
+    public void testFillNullNamesExplicitNull() {
+        Counters c = esql("row a = 1 | fillnull NULL ON a");
+        assertFillNull(c, FillNullMetric.TARGET_NAMES, FillNullMetric.VALUE_NULL);
+    }
+
+    public void testFillNullMixedTargets() {
+        Counters c = esql("row a1 = 1, a2 = 2, b = 3 | fillnull 0 ON *, a*, b");
+        assertFillNull(
+            c,
+            FillNullMetric.TARGET_ALL_COLUMNS,
+            FillNullMetric.TARGET_PATTERN,
+            FillNullMetric.TARGET_NAMES,
+            FillNullMetric.VALUE_LITERAL
+        );
+    }
+
+    public void testFillNullDedupsAcrossCommands() {
+        // Two FILLNULLs, both naming columns with a literal value: each label is counted once for the query, not once per command.
+        Counters c = esql("row a = 1, b = 2 | fillnull 0 ON a | fillnull 0 ON b");
+        assertFillNull(c, FillNullMetric.TARGET_NAMES, FillNullMetric.VALUE_LITERAL);
+    }
+
+    public void testFillNullInForkBranches() {
+        // Both FORK branches name the same column with a literal; each label is counted once for the query, not once per branch.
+        Counters c = esql("row a = 1 | fork (fillnull 0 ON a) (fillnull 1 ON a)");
+        assertFillNull(c, FillNullMetric.TARGET_NAMES, FillNullMetric.VALUE_LITERAL);
+    }
+
+    public void testFillNullMultipleCommandsDifferentValues() {
+        // Two commands over different columns: the target is names for both, and both fill values are counted once.
+        Counters c = esql("row a = 1, b = 2 | fillnull DEFAULT ON a | fillnull 0 ON b");
+        assertFillNull(c, FillNullMetric.TARGET_NAMES, FillNullMetric.VALUE_DEFAULT, FillNullMetric.VALUE_LITERAL);
+    }
+
+    public void testFillNullInInSubquery() {
+        // The pre-analysis walk descends into the IN subquery, so both FILLNULLs count: the outer one (a pattern target, DEFAULT value)
+        // and the one in the subquery (a names target, literal value). Each label is still counted at most once for the whole query.
+        Counters c = esql(
+            "from employees | where emp_no in (from employees | fillnull 0 ON emp_no | keep emp_no) "
+                + "| fillnull DEFAULT ON first_name* | keep emp_no"
+        );
+        assertFillNull(
+            c,
+            FillNullMetric.TARGET_PATTERN,
+            FillNullMetric.TARGET_NAMES,
+            FillNullMetric.VALUE_DEFAULT,
+            FillNullMetric.VALUE_LITERAL
+        );
+    }
+
+    public void testFillNullNotUsed() {
+        Counters c = esql("row a = 1 | eval b = a + 1");
+        assertFillNull(c);
+        assertEquals(0L, c.get(FEATURES_PREFIX + FeatureMetric.FILLNULL));
+    }
+
+    public void testFillNullFieldCountCapIsMarkedAndNotCountedByTheVerifier() {
+        Metrics metrics = new Metrics(TEST_FUNCTION_REGISTRY, true, true);
+        Verifier verifier = new Verifier(metrics, new XPackLicenseState(() -> 0L));
+        var analyzer = analyzer().flags(EsqlFlags.withMaxFillNullFields(2)).addEmployees().buildAnalyzer(verifier);
+        // A string fills these keyword columns, so all three count against the cap; an int fill would apply to none and never overflow.
+        var parsed = TEST_PARSER.createStatement("from employees | fillnull \"x\" ON first_name, last_name, gender").plan();
+        var e = expectThrows(VerificationException.class, () -> analyzer.analyze(parsed));
+        assertTrue(
+            "the failure marks the query as one the cap rejected",
+            e.failures().stream().anyMatch(FillNullLimitFailure.class::isInstance)
+        );
+
+        // The verifier runs once for each analysis attempt of a query, so the session counts the rejection as the query fails for good,
+        // see AnalyzeRetryRequestFilterIT. Here nothing is counted, and a rejected query records no usage detail and not even the coarse
+        // feature, since both are gathered only on a plan that verifies.
+        assertFillNull(metrics.stats());
+        assertEquals(0L, metrics.stats().get(FEATURES_PREFIX + FeatureMetric.FILLNULL));
+
+        // The session counts the marked rejection once, as the query fails for good.
+        verifier.recordFillNullRejection(e);
+        assertFillNull(metrics.stats(), FillNullMetric.REJECTED);
+
+        // An analyze-only request validates a view definition with a metrics-less verifier, which must not count the rejection as usage:
+        // the shared Metrics instance is still non-null, so the exclusion has to ride on the verifier, as recordFillNullUsage does.
+        verifier.withoutMetrics().recordFillNullRejection(e);
+        assertFillNull(metrics.stats(), FillNullMetric.REJECTED);
+    }
+
+    /** Asserts that exactly the given {@link FillNullMetric} counters are {@code 1} and every other is {@code 0}. */
+    private void assertFillNull(Counters c, FillNullMetric... expectedOne) {
+        Set<FillNullMetric> expected = Set.of(expectedOne);
+        for (FillNullMetric metric : FillNullMetric.values()) {
+            long expectedValue = expected.contains(metric) ? 1L : 0L;
+            assertEquals("FILLNULL counter [" + metric.label() + "]", expectedValue, c.get(FILLNULL_PREFIX + metric.label()));
+        }
     }
 
     private void assertMetrics(Counters c, Map<FeatureMetric, Long> expectedFeatures) {

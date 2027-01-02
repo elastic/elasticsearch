@@ -102,7 +102,7 @@ A regex is matched with an automaton, within the limits listed in **Not supporte
 
 | # | Construct | Example | {{es}} | {{prom}} | Issue |
 |---|---|---|---|---|---|
-| 8 | Negative matcher on `__name__` | `{__name__!="up", job="node"}` | {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` The series of the excluded metric, `up{job="node"}`<br>{applies_to}`stack: ga =9.5` No results | Every other matching metric | [#168132]({{es-issue}}168132) |
+| 8 | Negative matcher on `__name__` | `{__name__!="up", job="node"}` | {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` A client error (`400`)<br>{applies_to}`stack: ga =9.6` The series of the excluded metric, `up{job="node"}`<br>{applies_to}`stack: ga =9.5` No results | Every other matching metric | [#168132]({{es-issue}}168132) |
 | 9 | Regex matcher syntax {applies_to}`stack: preview =9.4, ga 9.5-9.6` | `http_requests_total{path=~".*a~b.*"}`, `up{v=~".*<1-5>.*"}` | Lucene regexp syntax, where `~`, `&`, `@`, `"`, and `<1-5>` are operators, in a regex that is not rewritten to an exact, prefix, or suffix match | RE2 syntax, where they are literals | - |
 | 10 | Unicode classes in a regex matcher {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` | `up{l=~"\\pL+"}` | The classes of Unicode 6.0 | The classes of Unicode 15.0, which hold characters added since | - |
 | 11 | A backslash before a non-ASCII character in a regex matcher {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` | `up{l=~"\\é"}` | Matches `é` | Rejected | - |

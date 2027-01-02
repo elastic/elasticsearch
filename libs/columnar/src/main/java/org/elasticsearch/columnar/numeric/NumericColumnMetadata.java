@@ -15,6 +15,7 @@ import org.elasticsearch.columnar.ColumnMetadata;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
 import org.elasticsearch.columnar.substrate.ColumnIteratorMetadata;
+import org.elasticsearch.columnar.substrate.DiskSpans;
 
 import java.io.IOException;
 
@@ -42,6 +43,7 @@ public record NumericColumnMetadata(
     byte terminalId,
     byte[] transformIds,
     long valuesOffset,
+    long valuesLength,
     long blockOffsetsDataOffset,
     long blockOffsetsDataLength,
     byte[] blockOffsetsMeta,
@@ -117,6 +119,7 @@ public record NumericColumnMetadata(
             0,
             0,
             0,
+            0,
             NONE,
             0,
             0,
@@ -136,6 +139,7 @@ public record NumericColumnMetadata(
             terminalId,
             transformIds,
             valuesOffset,
+            valuesLength,
             blockOffsetsDataOffset,
             blockOffsetsDataLength,
             blockOffsetsMeta,
@@ -155,6 +159,20 @@ public record NumericColumnMetadata(
     }
 
     @Override
+    public void addSpans(DiskSpans spans) {
+        iterator.addSpans(spans);
+        if (numDocsWithField == 0) {
+            return;
+        }
+        spans.add(DiskSpans.File.DATA, valuesOffset, valuesLength);
+        spans.add(DiskSpans.File.NAVIGATION, blockOffsetsDataOffset, blockOffsetsDataLength);
+        spans.add(DiskSpans.File.ADDRESSING, valueAddressesDataOffset, valueAddressesDataLength);
+        if (skipper != null) {
+            spans.add(DiskSpans.File.SKIP, skipper.dataOffset(), skipper.dataLength());
+        }
+    }
+
+    @Override
     public void writeTo(DataOutput out, FormatVersion formatVersion) throws IOException {
         iterator.writeTo(out);
         out.writeVInt(numDocsWithField);
@@ -168,6 +186,9 @@ public record NumericColumnMetadata(
         out.writeVInt(transformIds.length);
         out.writeBytes(transformIds, 0, transformIds.length);
         out.writeVLong(valuesOffset);
+        if (formatVersion.onOrAfter(FormatVersion.VERSION_VALUES_LENGTH)) {
+            out.writeVLong(valuesLength);
+        }
         writeTable(out, blockOffsetsDataOffset, blockOffsetsDataLength, blockOffsetsMeta);
         writePresence(out, hasValueAddresses());
         if (hasValueAddresses()) {
@@ -208,6 +229,7 @@ public record NumericColumnMetadata(
         byte terminalId = in.readByte();
         byte[] transformIds = readBytes(in);
         long valuesOffset = in.readVLong();
+        long valuesLength = formatVersion.onOrAfter(FormatVersion.VERSION_VALUES_LENGTH) ? in.readVLong() : FormatVersion.UNKNOWN_LENGTH;
         long blockOffsetsDataOffset = in.readVLong();
         long blockOffsetsDataLength = in.readVLong();
         byte[] blockOffsetsMeta = readBytes(in);
@@ -229,6 +251,7 @@ public record NumericColumnMetadata(
             terminalId,
             transformIds,
             valuesOffset,
+            valuesLength,
             blockOffsetsDataOffset,
             blockOffsetsDataLength,
             blockOffsetsMeta,

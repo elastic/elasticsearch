@@ -151,15 +151,8 @@ public record DockerVariant(Architecture architecture, DockerBase base) {
      * @param buildDate the build date, see {@link #buildDate(ZonedDateTime, boolean)}
      * @param gitRevision the git revision the image is built from
      * @param bcFipsVersion the version of the bundled BouncyCastle FIPS provider
-     * @param publicationContext the publication context the image is built for, may be empty
      */
-    public Map<String, Object> templateExpansions(
-        String version,
-        String buildDate,
-        String gitRevision,
-        String bcFipsVersion,
-        String publicationContext
-    ) {
+    public Map<String, Object> templateExpansions(String version, String buildDate, String gitRevision, String bcFipsVersion) {
         String[] versionParts = version.split("\\.");
         // LinkedHashMap rather than Map.of(): the base image is null for bases that are built programmatically
         Map<String, Object> expansions = new LinkedHashMap<>();
@@ -172,7 +165,6 @@ public record DockerVariant(Architecture architecture, DockerBase base) {
         expansions.put("license", base == DockerBase.IRON_BANK ? "Elastic License 2.0" : "Elastic-License-2.0");
         expansions.put("package_manager", base.getPackageManager());
         expansions.put("docker_base", dockerBaseName());
-        expansions.put("docker_context", publicationContext);
         expansions.put("version", version);
         expansions.put("major_minor_version", versionParts[0] + "." + versionParts[1]);
         expansions.put("retry", ShellRetry.class);

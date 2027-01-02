@@ -41,7 +41,14 @@ public class ESNextDiskASHVectorsWriterTests extends ESTestCase {
     }
 
     private static AshProjectionMatrix.Header learnedHeader(int originalDim, int nDims, int trainingSampleSize) {
-        return new AshProjectionMatrix.Header(originalDim, nDims, AshProjectionMatrix.Kind.LEARNED, UUID.randomUUID(), trainingSampleSize);
+        return new AshProjectionMatrix.Header(
+            originalDim,
+            nDims,
+            AshProjectionMatrix.Kind.LEARNED,
+            UUID.randomUUID(),
+            trainingSampleSize,
+            0f
+        );
     }
 
     /** A training sample a learned matrix can have: at least twice as many vectors as projected dimensions. */
@@ -50,7 +57,7 @@ public class ESNextDiskASHVectorsWriterTests extends ESTestCase {
     }
 
     private static AshProjectionMatrix.Header seededHeader(int originalDim, int nDims) {
-        return new AshProjectionMatrix.Header(originalDim, nDims, AshProjectionMatrix.Kind.SEEDED, UUID.randomUUID(), 0);
+        return new AshProjectionMatrix.Header(originalDim, nDims, AshProjectionMatrix.Kind.SEEDED, UUID.randomUUID(), 0, 0f);
     }
 
     public void testInheritableOnlyForLearnedMatricesOfTheExpectedShape() {
@@ -77,15 +84,15 @@ public class ESNextDiskASHVectorsWriterTests extends ESTestCase {
     public void testInheritsProjectionOnlyWhenThereIsSomethingToInherit() {
         // without reduction and without Procrustes iterations the projection is the same seeded rotation everywhere
         int dims = randomIntBetween(2, 4096);
-        var fullRotation = IvfSegmentConfig.AshConfig.of(2, 4, 1.0f, Integer.MAX_VALUE);
+        var fullRotation = IvfSegmentConfig.AshConfig.of(2, 1.0f, Integer.MAX_VALUE);
         assertThat(ESNextDiskASHVectorsWriter.inheritsProjection(fullRotation, dims), is(false));
 
         // Procrustes iterations refine even a full rotation
-        var refinedRotation = new IvfSegmentConfig.AshConfig(1.0f, Integer.MAX_VALUE, 2, 4, 2, 10);
+        var refinedRotation = new IvfSegmentConfig.AshConfig(1.0f, Integer.MAX_VALUE, 2, 2, 10);
         assertThat(ESNextDiskASHVectorsWriter.inheritsProjection(refinedRotation, dims), is(true));
 
         // a reduced projection is learned from the data
-        var halfProjection = IvfSegmentConfig.AshConfig.of(2, 4, 0.5f, Integer.MAX_VALUE);
+        var halfProjection = IvfSegmentConfig.AshConfig.of(2, 0.5f, Integer.MAX_VALUE);
         assertThat(ESNextDiskASHVectorsWriter.inheritsProjection(halfProjection, dims), is(true));
     }
 

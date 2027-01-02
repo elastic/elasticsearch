@@ -1,0 +1,5 @@
+FROM employees
+| EVAL language_code = languages
+| WHERE language_code IN (FROM remote:languages | KEEP language_code)
+| LEFT OUTER JOIN (FROM languages) ON language_code
+| STATS c = COUNT(*) BY language_name

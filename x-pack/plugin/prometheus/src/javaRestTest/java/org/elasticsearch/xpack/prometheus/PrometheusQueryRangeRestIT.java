@@ -12,6 +12,7 @@ import org.apache.http.util.EntityUtils;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.test.rest.ObjectPath;
 import org.elasticsearch.xpack.prometheus.proto.RemoteWrite;
 
@@ -549,6 +550,25 @@ public class PrometheusQueryRangeRestIT extends AbstractPrometheusRestIT {
         assertBinopRangeAggGroups();
     }
 
+    public void testRangeMemoryLimitIdentifiesVectorMatch() throws Exception {
+        ingestTestDataUsingRemoteWrite(QUERY_END);
+        String setting = "esql.intermediate_local_relation_max_size";
+        String expression = "sum by (host) (tx) / on (host) sum by (host) (rx)";
+        updateClusterSettings(Settings.builder().put(setting, "1b").build());
+        try {
+            ResponseException e = expectThrows(ResponseException.class, () -> executeBinopRangeQuery(expression));
+            assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+            ObjectPath error = ObjectPath.createFromResponse(e.getResponse());
+            assertThat(error.evaluate("errorType"), equalTo("bad_data"));
+            assertThat(
+                error.evaluate("error"),
+                containsString("line 1:1: The intermediate results for [" + expression + "] do not fit in memory.")
+            );
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(setting).build());
+        }
+    }
+
     public void testRangeExplicitOnMatchesRetainedMetricNames() throws Exception {
         ingestTestDataUsingRemoteWrite(QUERY_END);
         assertBinopRangeGroups("sum by (host, __name__) (tx) / on (host) sum by (host, __name__) (rx)", "host", txRxRatios());
@@ -632,6 +652,34 @@ public class PrometheusQueryRangeRestIT extends AbstractPrometheusRestIT {
     private void assertBinopRangeDuplicate(String expression) {
         ResponseException error = expectThrows(ResponseException.class, () -> executeBinopRangeQuery(expression));
         assertThat(error.getMessage(), containsString("duplicate"));
+    }
+
+    /** The range twin of {@code PrometheusInstantQueryRestIT#testInstantNegativeNameMatcherSelectsTheOtherMetrics}. */
+    @AwaitsFix(bugUrl = "https://github.com/elastic/elasticsearch/issues/146977")
+    public void testRangeNegativeNameMatcherSelectsTheOtherMetrics() throws Exception {
+        ingestTestDataUsingRemoteWrite(QUERY_END);
+        assertThat(
+            PromqlResponseSeries.ofRange(executeBinopRangeQuery("{__name__!=\"tx\",host=\"a\"}")),
+            equalTo(List.of(new PromqlResponseSeries(Map.of("host", "a", "cluster", "prod"), 2.0)))
+        );
+    }
+
+    /** The range twin of {@code PrometheusInstantQueryRestIT#testInstantNegativeNameMatcherIsRejected}. */
+    public void testRangeNegativeNameMatcherIsRejected() throws Exception {
+        ingestTestDataUsingRemoteWrite(QUERY_END);
+        Request request = prometheusReadRequest(
+            "/_prometheus/api/v1/query_range",
+            new BasicNameValuePair("query", "{__name__!=\"tx\",host=\"a\"}"),
+            new BasicNameValuePair("start", RANGE_START),
+            new BasicNameValuePair("end", RANGE_END),
+            new BasicNameValuePair("step", RANGE_STEP)
+        );
+        ResponseException e = expectThrows(ResponseException.class, () -> client().performRequest(request));
+        assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+        assertThat(
+            EntityUtils.toString(e.getResponse().getEntity()),
+            containsString("negative label selectors on __name__ are not supported at this time")
+        );
     }
 
     /**

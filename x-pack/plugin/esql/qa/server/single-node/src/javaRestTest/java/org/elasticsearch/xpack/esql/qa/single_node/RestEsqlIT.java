@@ -1503,6 +1503,78 @@ public class RestEsqlIT extends RestEsqlTestCase {
     }
 
     /**
+     * A point range is not costly for a no-limit scan, so the cost threshold decides, also for a range under {@code NOT}.
+     * A point set ({@code IN}) and a wildcard keep {@code SEGMENT}, as each {@code DOC} slice would build their set again.
+     */
+    public void testAutoPartitioningPointClauses() throws IOException {
+        indexTimestampData(1);
+        assumeTrue("require pragmas", Build.current().isSnapshot());
+        String range = fromIndex() + " | WHERE value >= 100 AND value < 900 | STATS AVG(value)";
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(range, 10, null), "DOC");
+        // A cost threshold above the 1,000 docs of the index.
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(range, 2000, null), "SEGMENT");
+
+        // The negation comes from the request filter, where a detection rule puts its exception list.
+        String all = fromIndex() + " | STATS AVG(value)";
+        CheckedConsumer<XContentBuilder, IOException> notInRange = b -> {
+            b.startObject("bool").startObject("must_not").startObject("range");
+            b.startObject("value").field("gte", 100).field("lt", 900).endObject();
+            b.endObject().endObject().endObject();
+        };
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(all, 10, notInRange), "DOC");
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(all, 2000, notInRange), "SEGMENT");
+
+        String wildcard = fromIndex() + " | WHERE value >= 100 AND value < 900 AND test.keyword LIKE \"value*\" | STATS AVG(value)";
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(wildcard, 10, null), "SEGMENT");
+
+        // A point set stays on SEGMENT even when its estimated cost clears the threshold.
+        String in = fromIndex() + " | WHERE value IN (100, 200, 300, 400, 500) | STATS AVG(value)";
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(in, 10, null), "SEGMENT");
+    }
+
+    private Map<String, Object> runWithLuceneSourceProfile(
+        String query,
+        int minDocsPerSlice,
+        @Nullable CheckedConsumer<XContentBuilder, IOException> filter
+    ) throws IOException {
+        RequestObjectBuilder builder = requestObjectBuilder().query(query);
+        if (filter != null) {
+            builder.filter(filter);
+        }
+        builder.profile(true);
+        builder.pragmas(
+            Settings.builder()
+                .put("data_partitioning", "auto")
+                .put("esql.docs_threshold_auto_partitioning", 20)
+                .put("min_docs_per_slice", minDocsPerSlice)
+                .build()
+        );
+        return runEsql(builder);
+    }
+
+    private static void assertLuceneSourceStrategy(Map<String, Object> result, String expectedStrategy) {
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> profiles = (List<Map<String, Object>>) ((Map<String, Object>) result.get("profile")).get("drivers");
+        int sources = 0;
+        for (Map<String, Object> p : profiles) {
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> operators = (List<Map<String, Object>>) p.get("operators");
+            for (Map<String, Object> o : operators) {
+                String name = signature(o);
+                if (name.equals("LuceneSourceOperator")) {
+                    sources++;
+                    MapMatcher status = matchesMap().entry(
+                        "partitioning_strategies",
+                        matchesMap().entry("rest-esql-test:0", expectedStrategy)
+                    ).extraOk();
+                    assertMap(o, matchesMap().entry("operator", startsWith(name)).entry("status", status).extraOk());
+                }
+            }
+        }
+        assertThat("query should read with a LuceneSourceOperator", sources, greaterThan(0));
+    }
+
+    /**
      * {@code LOAD_ALL} and {@code LOAD} read {@code _source} for the fields that are not mapped, and the profile counts what they read.
      * A {@code KEEP} with a wildcard makes {@code LOAD_ALL} build the {@code _unmapped_fields} column, which reads the whole
      * {@code _source} of each document, while naming the field reads just that field, so the first reads far more. The counters
@@ -1567,6 +1639,61 @@ public class RestEsqlIT extends RestEsqlTestCase {
         } finally {
             client().performRequest(new Request("DELETE", index));
         }
+    }
+
+    /**
+     * {@code DEDUP} compares a {@code _source} column by the bytes loaded for it, so documents whose JSON holds the same keys and values in
+     * a different order are not duplicates. With stored {@code _source} the keys come back in the order they were indexed, and the
+     * {@code _unmapped_fields} column of {@code LOAD_ALL} writes its keys in the order the fields are found in the document. This is a
+     * documented limitation (see the {@code DEDUP} docs), not a goal: the test pins it so that a change of this behavior is deliberate.
+     * It does not mean the behavior is desired. See https://github.com/elastic/elasticsearch/issues/167199.
+     * <p>
+     * This is a Java test and not a YAML one because the YAML runner does not keep the order of the keys of a document it indexes.
+     */
+    public void testDedupKeepsARowForEachKeyOrderOfSource() throws IOException {
+        assumeTrue("DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        String index = "dedup_key_order";
+        Request create = new Request("PUT", index);
+        create.setJsonEntity("""
+            {
+              "settings": { "index": { "number_of_shards": 1, "mapping.source.mode": "stored" } },
+              "mappings": { "dynamic": false }
+            }""");
+        client().performRequest(create);
+        try {
+            // Three documents with the same object: two spell it with a first, one with b first. Nothing is mapped, so both the keys and
+            // their order are only in _source.
+            Request bulk = new Request("POST", "/_bulk");
+            bulk.addParameter("refresh", "true");
+            bulk.addParameter("filter_path", "errors");
+            bulk.setJsonEntity(String.format(Locale.ROOT, """
+                {"create":{"_index":"%1$s","_id":"1"}}
+                {"a": 1, "b": 2}
+                {"create":{"_index":"%1$s","_id":"2"}}
+                {"b": 2, "a": 1}
+                {"create":{"_index":"%1$s","_id":"3"}}
+                {"a": 1, "b": 2}
+                """, index));
+            Response bulkResponse = client().performRequest(bulk);
+            assertEquals("{\"errors\":false}", EntityUtils.toString(bulkResponse.getEntity(), StandardCharsets.UTF_8));
+
+            assertThat(dedupRows("FROM " + index + " METADATA _source | KEEP _source | DEDUP | LIMIT 1000"), equalTo(2));
+            // The control: the same key order is one group.
+            assertThat(
+                dedupRows("FROM " + index + " METADATA _source, _id | WHERE _id IN (\"1\", \"3\") | KEEP _source | DEDUP | LIMIT 1000"),
+                equalTo(1)
+            );
+            if (EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_V2.isEnabled()
+                && EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_DEDUP_COMPARES_UNMAPPED_FIELDS.isEnabled()) {
+                assertThat(dedupRows("SET unmapped_fields=\"LOAD_ALL\"; FROM " + index + " | DEDUP | LIMIT 1000"), equalTo(2));
+            }
+        } finally {
+            client().performRequest(new Request("DELETE", index));
+        }
+    }
+
+    private int dedupRows(String query) throws IOException {
+        return ((List<?>) runEsql(requestObjectBuilder().query(query)).get("values")).size();
     }
 
     /**

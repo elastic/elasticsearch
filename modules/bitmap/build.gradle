@@ -26,6 +26,6 @@ dependencies {
 
 restResources {
   restApi {
-    include '_common', 'bulk', 'indices', 'index', 'search'
+    include '_common', 'bulk', 'explain', 'indices', 'index', 'search'
   }
 }

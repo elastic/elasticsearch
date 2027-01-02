@@ -264,3 +264,95 @@ from employees
 cnt:long
 90
 ;
+
+arithmeticComparisonNullOperand
+required_capability: fix_arithmetic_comparison_literals
+ROW x = [1, 2, 3] | MV_EXPAND x
+| EVAL n = null::integer
+| EVAL b = x * n > 4
+| KEEP x, b | SORT x | LIMIT 3;
+
+x:integer | b:boolean
+1         | null
+2         | null
+3         | null
+;
+
+arithmeticComparisonNullBound
+required_capability: fix_arithmetic_comparison_literals
+ROW x = [1, 2, 3] | MV_EXPAND x
+| EVAL n = null::integer
+| EVAL b = x * 2 > n
+| KEEP x, b | SORT x | LIMIT 3;
+
+x:integer | b:boolean
+1         | null
+2         | null
+3         | null
+;
+
+arithmeticComparisonMultiOperand
+required_capability: fix_arithmetic_comparison_literals
+ROW x = [1, 2, 3] | MV_EXPAND x
+| EVAL b = x * [1, 2] > 4
+| KEEP x, b | SORT x | LIMIT 3;
+warning:Line 2:12: evaluation of [x * [1, 2]] failed, treating result as null. Only first 20 failures recorded.
+warning:Line 2:12: java.lang.IllegalArgumentException: single-value function encountered multi-value
+
+x:integer | b:boolean
+1         | null
+2         | null
+3         | null
+;
+
+arithmeticComparisonMultiBound
+required_capability: fix_arithmetic_comparison_literals
+ROW x = [1, 2, 3] | MV_EXPAND x
+| EVAL b = x * 2 > [4, 6]
+| KEEP x, b | SORT x | LIMIT 3;
+warning:Line 2:12: evaluation of [x * 2 > [4, 6]] failed, treating result as null. Only first 20 failures recorded.
+warning:Line 2:12: java.lang.IllegalArgumentException: single-value function encountered multi-value
+
+x:integer | b:boolean
+1         | null
+2         | null
+3         | null
+;
+
+arithmeticComparisonDoubleMultiBound
+required_capability: fix_arithmetic_comparison_literals
+ROW x = [1, 2, 3] | MV_EXPAND x
+| EVAL b = x::double * 2 > [4, 6]
+| KEEP x, b | SORT x | LIMIT 3;
+warning:Line 2:12: evaluation of [x::double * 2 > [4, 6]] failed, treating result as null. Only first 20 failures recorded.
+warning:Line 2:12: java.lang.IllegalArgumentException: single-value function encountered multi-value
+
+x:integer | b:boolean
+1         | null
+2         | null
+3         | null
+;
+
+arithmeticComparisonSingletonOperand
+required_capability: fix_arithmetic_comparison_literals
+ROW x = [1, 2, 3] | MV_EXPAND x
+| EVAL b = x * [2] > 4
+| KEEP x, b | SORT x | LIMIT 3;
+
+x:integer | b:boolean
+1         | false
+2         | false
+3         | true
+;
+
+arithmeticComparisonSingletonBound
+required_capability: fix_arithmetic_comparison_literals
+ROW x = [1, 2, 3] | MV_EXPAND x
+| EVAL b = x * 2 > [4]
+| KEEP x, b | SORT x | LIMIT 3;
+
+x:integer | b:boolean
+1         | false
+2         | false
+3         | true
+;

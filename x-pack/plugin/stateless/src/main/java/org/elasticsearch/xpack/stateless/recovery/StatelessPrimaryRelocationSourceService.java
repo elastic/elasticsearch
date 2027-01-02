@@ -59,7 +59,7 @@ import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.IndexShardCacheWarmer;
-import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
+import org.elasticsearch.xpack.stateless.cache.WarmingType;
 import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.Blob;
@@ -307,6 +307,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
                     request.targetNode(),
                     new TransportStatelessPrimaryRelocationPrewarmAction.Request(
                         shardId,
+                        request.targetAllocationId(),
                         new BlobFileWithLength(latestBcc.toBccBlob(), latestBcc.calculateBccBlobLength()),
                         hasRecentIdLookup
                     )
@@ -615,7 +616,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
                     // On or after the READ_SI_FILES_FROM_MEMORY_FOR_HOLLOW_COMMITS index version those files wil be read from
                     // memory but before that version, we should prewarm to brings them in the cache in parallel, rather than
                     // letting the engine fetch them on-demand sequentially.
-                    indexShardCacheWarmer.preWarmIndexShardCache(indexShard, SharedBlobCacheWarmingService.Type.HOLLOWING);
+                    indexShardCacheWarmer.preWarmIndexShardCache(indexShard, WarmingType.HOLLOWING);
                 }
 
                 long startTime = threadPool.relativeTimeInMillisSupplier().getAsLong();

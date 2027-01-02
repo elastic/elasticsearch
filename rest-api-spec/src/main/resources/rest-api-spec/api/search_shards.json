@@ -1,7 +1,7 @@
 {
   "search_shards": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search-shards",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-search-shards",
       "description": "Get the search shards"
     },
     "stability": "stable",

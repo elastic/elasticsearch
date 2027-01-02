@@ -9,8 +9,10 @@ package org.elasticsearch.xpack.esql.plan.logical.join;
 
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MayNeedSnapshot;
 
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 /**
@@ -18,7 +20,7 @@ import java.util.function.Predicate;
  * join. Its sources, aggregations, limits and sorts do not apply to the main query, which sees only that result, so plan walks that
  * reason about the main query must not descend into it. The right side is always child {@link #SUBQUERY_CHILD_INDEX}.
  */
-public interface IndependentSubqueryJoin {
+public interface IndependentSubqueryJoin extends MayNeedSnapshot {
 
     /** The position of the right side among the join's children. */
     int SUBQUERY_CHILD_INDEX = 1;
@@ -29,10 +31,16 @@ public interface IndependentSubqueryJoin {
 
     /**
      * Returns the children of {@code plan} that belong to the same query as {@code plan}: only the left side of an
-     * {@link IndependentSubqueryJoin}, all children otherwise.
+     * {@link IndependentSubqueryJoin} or a {@link HashJoin} whose build side is a separate query, all children otherwise.
      */
     static List<LogicalPlan> mainScopeChildren(LogicalPlan plan) {
-        return plan instanceof IndependentSubqueryJoin join ? List.of(join.left()) : plan.children();
+        if (plan instanceof IndependentSubqueryJoin join) {
+            return List.of(join.left());
+        }
+        if (plan instanceof HashJoin hashJoin && hashJoin.buildSideIsSeparateQuery()) {
+            return List.of(hashJoin.left());
+        }
+        return plan.children();
     }
 
     /**
@@ -56,5 +64,17 @@ public interface IndependentSubqueryJoin {
             }
         }
         return false;
+    }
+
+    /**
+     * Like {@code Node#forEachDown(Class, Consumer)}, but does not descend into the right side of an {@link IndependentSubqueryJoin}.
+     */
+    static <T extends LogicalPlan> void forEachDownInMainScope(LogicalPlan plan, Class<T> type, Consumer<? super T> action) {
+        if (type.isInstance(plan)) {
+            action.accept(type.cast(plan));
+        }
+        for (LogicalPlan child : mainScopeChildren(plan)) {
+            forEachDownInMainScope(child, type, action);
+        }
     }
 }

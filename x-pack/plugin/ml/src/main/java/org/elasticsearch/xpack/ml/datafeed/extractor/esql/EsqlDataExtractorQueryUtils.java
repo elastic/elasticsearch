@@ -70,6 +70,11 @@ final class EsqlDataExtractorQueryUtils {
         return appendPipe(appendPipe(query, TIME_SORT), ROW_LIMIT);
     }
 
+    /** Appends only {@link #INJECTED_ROW_LIMIT}: the extractor buffers by bucket, so row order does not matter. */
+    static String buildWindowQuery(String query) {
+        return appendPipe(query, ROW_LIMIT);
+    }
+
     /** One-row MIN/MAX/COUNT over the output of the user query; {@code ??timeField} is the emitted time column. */
     static String summaryQuery(String query) {
         return appendPipe(query, SUMMARY_STATS);

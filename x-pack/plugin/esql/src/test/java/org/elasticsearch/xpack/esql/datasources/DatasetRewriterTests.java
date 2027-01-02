@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
@@ -282,7 +283,10 @@ public class DatasetRewriterTests extends ESTestCase {
             Source.EMPTY,
             new IndexPattern(Source.EMPTY, "logs"),
             false,
-            List.of(MetadataAttribute.create(Source.EMPTY, MetadataAttribute.INDEX), MetadataAttribute.create(Source.EMPTY, "_id")),
+            List.of(
+                new UnresolvedMetadataAttributeExpression(Source.EMPTY, MetadataAttribute.INDEX),
+                new UnresolvedMetadataAttributeExpression(Source.EMPTY, "_id")
+            ),
             IndexMode.STANDARD,
             null
         );
@@ -291,8 +295,8 @@ public class DatasetRewriterTests extends ESTestCase {
         assertThat(rewritten, instanceOf(UnresolvedExternalRelation.class));
         UnresolvedExternalRelation out = (UnresolvedExternalRelation) rewritten;
         assertThat("metadata fields preserved verbatim", out.metadataFields(), hasSize(2));
-        assertThat(out.metadataFields().get(0).name(), equalTo(MetadataAttribute.INDEX));
-        assertThat(out.metadataFields().get(1).name(), equalTo("_id"));
+        assertThat(MetadataAttribute.metadataName(out.metadataFields().get(0)), equalTo(MetadataAttribute.INDEX));
+        assertThat(MetadataAttribute.metadataName(out.metadataFields().get(1)), equalTo("_id"));
         assertThat("dataset name threaded", out.datasetName(), equalTo("logs"));
     }
 

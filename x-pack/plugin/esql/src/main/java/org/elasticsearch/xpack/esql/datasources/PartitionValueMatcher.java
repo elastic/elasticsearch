@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor.Par
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.AutomataMatch;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -51,7 +52,21 @@ public final class PartitionValueMatcher {
      * matches) yet prunes {@code month=abc} (excluded either way). Keeping too much is always safe.
      */
     public static boolean[] matchesFolders(List<String> values, List<PartitionFilterHint> hints) {
-        DataType levelType = HivePartitionDetector.inferType(values);
+        return matchesFolders(values, hints, null);
+    }
+
+    /**
+     * {@link #matchesFolders(List, List)} for a column whose type the dataset may declare. A {@code declared} type is
+     * the read layer's type whatever the siblings hold, so a folder is typed under it alone; a value it cannot hold
+     * reads null and is kept, like the NULL partition.
+     * <p>
+     * An {@linkplain PartitionFilterHint#identityBind identity} hint compares the physical file column. A declared
+     * {@code double} governs the virtual column only when it is not that file value: an integer the double rounds,
+     * or a fractional token a parquet {@code FLOAT} would widen differently ({@code (double) 0.1f} is greater than
+     * {@code 0.1d}, so {@code reading > 0.1} must not drop {@code code=0.1}).
+     */
+    public static boolean[] matchesFolders(List<String> values, List<PartitionFilterHint> hints, @Nullable DataType declared) {
+        DataType levelType = declared != null ? declared : HivePartitionDetector.inferType(values);
         boolean[] keep = new boolean[values.size()];
         for (int i = 0; i < values.size(); i++) {
             String raw = values.get(i);
@@ -59,10 +74,14 @@ public final class PartitionValueMatcher {
             if (raw == null) {
                 continue; // a NULL partition compares unknown against every hint — never pruned
             }
-            Object levelTyped = HivePartitionDetector.castValue(raw, levelType);
-            DataType aloneType = HivePartitionDetector.inferType(List.of(raw));
+            Object levelTyped = PartitionMetadata.under(raw, levelType);
+            DataType aloneType = declared != null ? declared : HivePartitionDetector.inferType(List.of(raw));
             Object aloneTyped = aloneType == levelType ? levelTyped : HivePartitionDetector.castValue(raw, aloneType);
+            boolean lossyDouble = declared == DataType.DOUBLE && identityHolds(raw) == false;
             for (PartitionFilterHint hint : hints) {
+                if (hint.identityBind() && lossyDouble) {
+                    continue;
+                }
                 if (excludes(levelTyped, hint) && (aloneType == levelType || excludes(aloneTyped, hint))) {
                     keep[i] = false;
                     break;
@@ -73,16 +92,88 @@ public final class PartitionValueMatcher {
     }
 
     /**
-     * Whether one decoded folder value survives {@code hints} when typed alone. {@code null} (the Hive NULL
+     * Whether {@code raw} is the declared double. An integral token the double rounds onto a neighbour is not:
+     * that neighbour is not the file long. A fractional token is that double, so the virtual column compares as
+     * one. The double's exact value decides the integral case. Its shortest decimal form does not, because past
+     * 2^53 that form can name a different integer ({@code 36028797018963970} prints back as itself while the
+     * double is {@code 36028797018963968}). Identity binds use {@link #identityHolds}: a file column may be a
+     * narrower float.
+     */
+    static boolean doubleHolds(@Nullable String raw) {
+        if (raw == null) {
+            return false;
+        }
+        Object cast;
+        try {
+            cast = HivePartitionDetector.castValue(raw, DataType.DOUBLE);
+        } catch (RuntimeException e) {
+            return false;
+        }
+        if (cast instanceof Double d && Double.isFinite(d)) {
+            try {
+                BigDecimal text = plainDecimal(raw.trim());
+                if (text.compareTo(new BigDecimal(d)) == 0) {
+                    return true;
+                }
+                return integral(text) == false;
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether a declared double of {@code raw} may stand in for the bound file column. The column may be a parquet
+     * {@code FLOAT}, which is read by widening, not by parsing the folder text. {@code 0.1} is the double, but
+     * {@code (double) 0.1f} is greater, so the bind must stay unknown: listing does not know which width the file
+     * used. A token is safe only when that widening equals the double (a float column and a double column then
+     * compare the same) and {@link #doubleHolds} says the double did not round an integer onto a neighbour.
+     */
+    static boolean identityHolds(@Nullable String raw) {
+        if (doubleHolds(raw) == false) {
+            return false;
+        }
+        try {
+            float widened = Float.parseFloat(raw.trim());
+            if (Float.isFinite(widened) == false) {
+                return false;
+            }
+            Object cast = HivePartitionDetector.castValue(raw, DataType.DOUBLE);
+            return cast instanceof Double d && (double) widened == d;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    /** Whether {@code value} is a whole number, so {@code 1.0} and {@code 1e1} are and {@code 0.1} is not. */
+    private static boolean integral(BigDecimal value) {
+        return value.stripTrailingZeros().scale() <= 0;
+    }
+
+    /** {@code raw} as an exact decimal, including a plain {@code e} exponent {@link BigDecimal} does not parse. */
+    private static BigDecimal plainDecimal(String text) {
+        int e = text.indexOf('e');
+        if (e < 0) {
+            e = text.indexOf('E');
+        }
+        if (e < 0) {
+            return new BigDecimal(text);
+        }
+        return new BigDecimal(text.substring(0, e)).scaleByPowerOfTen(Integer.parseInt(text.substring(e + 1).trim()));
+    }
+
+    /**
+     * Whether one decoded folder value survives {@code hints} when typed alone, or as {@code declared}. {@code null} (the Hive NULL
      * partition) and an undecidable comparison are kept. Sibling folders are not consulted: the flat listing
      * decides per file, so a discovery cap counts only files that remain. Level-wide typing stays with
      * {@link #matchesFolders}, which the walk can afford because it already buffered the directory.
      */
-    public static boolean keepsIsolated(@Nullable String raw, List<PartitionFilterHint> hints) {
+    public static boolean keepsIsolated(@Nullable String raw, List<PartitionFilterHint> hints, @Nullable DataType declared) {
         if (raw == null || hints.isEmpty()) {
             return true;
         }
-        return matchesFolders(List.of(raw), hints)[0];
+        return matchesFolders(List.of(raw), hints, declared)[0];
     }
 
     /** Whether {@code hint} definitively excludes this typed value; unknown is not exclusion. */

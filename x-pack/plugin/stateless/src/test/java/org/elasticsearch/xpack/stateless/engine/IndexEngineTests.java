@@ -50,6 +50,7 @@ import org.elasticsearch.index.merge.OnGoingMerge;
 import org.elasticsearch.index.shard.DocsStats;
 import org.elasticsearch.index.shard.ShardFieldStats;
 import org.elasticsearch.index.shard.ShardSplittingQuery;
+import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.plugins.internal.DocumentParsingProvider;
 import org.elasticsearch.plugins.internal.DocumentSizeAccumulator;
@@ -65,6 +66,8 @@ import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
+import org.elasticsearch.xpack.stateless.commits.CommitBlobsDependenciesResolver;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
 import org.elasticsearch.xpack.stateless.commits.ShardLocalCommitsTracker;
 import org.elasticsearch.xpack.stateless.commits.ShardLocalReadersTracker;
@@ -92,6 +95,7 @@ import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.IntToLongFunction;
 import java.util.stream.LongStream;
 
@@ -101,6 +105,7 @@ import static org.elasticsearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
 import static org.elasticsearch.search.vectors.KnnSearchBuilderTests.randomVector;
 import static org.elasticsearch.test.ActionListenerUtils.anyActionListener;
 import static org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit.HOLLOW_TRANSLOG_RECOVERY_START_FILE;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -348,19 +353,19 @@ public class IndexEngineTests extends AbstractEngineTestCase {
         StatelessCommitService commitService = mockCommitService(Settings.EMPTY);
         Set<PrimaryTermAndGeneration> openReaderGenerations = new HashSet<>();
         Set<Long> closedReaderGenerations = new HashSet<>();
-        when(commitService.getCommitBCCResolverForShard(any())).thenReturn(commitGeneration -> {
+        when(commitService.getCommitBlobsDependenciesResolverForShard(any())).thenReturn(commitGeneration -> {
             var commitPrimaryTermAndGeneration = new PrimaryTermAndGeneration(1, commitGeneration);
             openReaderGenerations.add(commitPrimaryTermAndGeneration);
-            return Set.of(commitPrimaryTermAndGeneration);
+            return Set.of(new BccBlob(commitPrimaryTermAndGeneration));
         });
         when(commitService.getShardLocalCommitsTracker(any())).thenReturn(
             new ShardLocalCommitsTracker(new ShardLocalReadersTracker((bccHoldingClosedCommit, openBCCs) -> {
                 for (PrimaryTermAndGeneration primaryTermAndGeneration : openReaderGenerations) {
-                    if (openBCCs.contains(primaryTermAndGeneration) == false) {
+                    if (openBCCs.contains(new BccBlob(primaryTermAndGeneration)) == false) {
                         closedReaderGenerations.add(primaryTermAndGeneration.generation());
                     }
                 }
-                openReaderGenerations.removeIf(gen -> openBCCs.contains(gen) == false);
+                openReaderGenerations.removeIf(gen -> openBCCs.contains(new BccBlob(gen)) == false);
             }), null)
         );
         Settings nodeSettings = Settings.builder().put(StatelessPlugin.STATELESS_ENABLED.getKey(), true).build();
@@ -950,7 +955,7 @@ public class IndexEngineTests extends AbstractEngineTestCase {
                 mock(SharedBlobCacheWarmingService.class),
                 new RefreshManagerService.Noop(),
                 mock(ReshardIndexService.class),
-                commitService.getCommitBCCResolverForShard(indexConfig.getShardId()),
+                commitService.getCommitBlobsDependenciesResolverForShard(indexConfig.getShardId()),
                 DocumentParsingProvider.EMPTY_INSTANCE,
                 new IndexEngine.EngineMetrics(TranslogRecoveryMetrics.NOOP, MergeMetrics.NOOP, HollowShardsMetrics.NOOP),
                 newIndexEngineDynamicSettings(indexConfig.getIndexSettings().getNodeSettings()),
@@ -1160,5 +1165,62 @@ public class IndexEngineTests extends AbstractEngineTestCase {
             assertThat(secondUuid, not(equalTo(firstUuid)));
             assertThat(engine.getLastCommittedSegmentInfos().getUserData().get(Engine.FORCE_MERGE_UUID_KEY), equalTo(secondUuid));
         }
+    }
+
+    /**
+     * The {@link org.elasticsearch.index.engine.InternalEngine} constructor acquires a store reference, the index writer (and its lock),
+     * the translog and the reader managers. If the {@link IndexEngine} constructor fails afterwards, these resources must be released,
+     * otherwise the store (and with it the shard lock) is never closed.
+     */
+    public void testReleasesResourcesWhenConstructionFailsAfterInternalEngineIsCreated() throws Exception {
+        final EngineConfig config = indexConfig();
+        final Store store = config.getStore();
+        assertThat(store.refCount(), equalTo(1));
+
+        final StatelessCommitService commitService = mockCommitService(config.getIndexSettings().getNodeSettings());
+        // Fail either early, when creating the refresh manager, or late, when tracking the initial local reader. Fields the merge
+        // scheduler reads are assigned before either failure, so closing the half-built engine can abort merges.
+        final boolean failEarly = randomBoolean();
+        final RefreshManagerService refreshManagerService = failEarly ? new RefreshManagerService.Noop() {
+            @Override
+            public RefreshManager createRefreshManager(IndexSettings indexSettings, Consumer<RefreshManager.Request> refresh) {
+                throw new IllegalStateException("simulated failure to create the refresh manager");
+            }
+        } : new RefreshManagerService.Noop();
+        final CommitBlobsDependenciesResolver commitBlobsDependenciesResolver = failEarly
+            ? commitService.getCommitBlobsDependenciesResolverForShard(config.getShardId())
+            : generation -> {
+                throw new IllegalStateException("simulated failure to resolve referenced blobs for generation [" + generation + "]");
+            };
+        final IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> new IndexEngine(
+                config,
+                mock(TranslogReplicator.class),
+                mock(ObjectStoreService.class)::getTranslogBlobContainer,
+                commitService,
+                mock(HollowShardsService.class),
+                mock(SharedBlobCacheWarmingService.class),
+                refreshManagerService,
+                mockReshardIndexService(),
+                commitBlobsDependenciesResolver,
+                DocumentParsingProvider.EMPTY_INSTANCE,
+                new IndexEngine.EngineMetrics(TranslogRecoveryMetrics.NOOP, MergeMetrics.NOOP, HollowShardsMetrics.NOOP),
+                newIndexEngineDynamicSettings(config.getIndexSettings().getNodeSettings()),
+                commitService.getShardLocalCommitsTracker(config.getShardId()).shardLocalReadersTracker()
+            )
+        );
+        assertThat(
+            e.getMessage(),
+            containsString(failEarly ? "simulated failure to create" : "simulated failure to resolve referenced blobs")
+        );
+        assertThat("store reference leaked by the failed engine", store.refCount(), equalTo(1));
+
+        // the index writer lock must have been released as well, so that a new engine can be opened on the same store
+        try (IndexEngine engine = newIndexEngine(config)) {
+            assertThat(engine.getLastCommittedSegmentInfos().getGeneration(), greaterThan(0L));
+        }
+        // closing the engine created by newIndexEngine also releases the initial store reference
+        assertThat(store.refCount(), equalTo(0));
     }
 }

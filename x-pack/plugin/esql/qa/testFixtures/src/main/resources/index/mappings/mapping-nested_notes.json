@@ -1,0 +1,15 @@
+{
+    "properties": {
+        "id": { "type": "keyword" },
+        "rank": { "type": "integer" },
+        "items": {
+            "type": "nested",
+            "properties": {
+                "note": { "type": "text" },
+                "tag": { "type": "keyword" },
+                "qty": { "type": "integer" },
+                "flag": { "type": "boolean" }
+            }
+        }
+    }
+}

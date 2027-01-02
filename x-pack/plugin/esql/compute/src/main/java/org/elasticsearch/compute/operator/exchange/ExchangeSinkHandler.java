@@ -10,7 +10,9 @@ package org.elasticsearch.compute.operator.exchange;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.CpuTracker;
 import org.elasticsearch.compute.operator.IsBlockedResult;
+import org.elasticsearch.core.Nullable;
 
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -41,6 +43,21 @@ public final class ExchangeSinkHandler {
     private final LongSupplier nowInMillis;
     private final AtomicLong lastUpdatedInMillis;
     private volatile Consumer<Page> onPageDiscarded = page -> {};
+    private volatile @Nullable Exception failure;
+    private volatile @Nullable CpuTracker cpuTracker;
+
+    /**
+     * Counts, in {@code cpuTracker}, the CPU time {@link ExchangeService} uses on its handler threads to serve fetches of this
+     * handler, including writing the response. Used by the batch exchange, whose owner bills that tracker.
+     */
+    public void setCpuTracker(CpuTracker cpuTracker) {
+        this.cpuTracker = cpuTracker;
+    }
+
+    @Nullable
+    CpuTracker cpuTracker() {
+        return cpuTracker;
+    }
 
     public ExchangeSinkHandler(int maxBufferSize, LongSupplier nowInMillis) {
         this.buffer = new ExchangeBuffer(maxBufferSize, page -> onPageDiscarded.accept(page));
@@ -130,9 +147,25 @@ public final class ExchangeSinkHandler {
     }
 
     /**
+     * Returns true if an exchange finished gracefully without failure.
+     */
+    public boolean isFinishedGracefully() {
+        return completionFuture.isSuccess();
+    }
+
+    /**
+     * Returns the failure recorded for this exchange sink handler, if any.
+     */
+    @Nullable
+    public Exception failure() {
+        return failure;
+    }
+
+    /**
      * Fails this sink exchange handler
      */
     void onFailure(Exception failure) {
+        this.failure = failure;
         completionFuture.onFailure(failure);
         buffer.finish(true);
         notifyListeners();

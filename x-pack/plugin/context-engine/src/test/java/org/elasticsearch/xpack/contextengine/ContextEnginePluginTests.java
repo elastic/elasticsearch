@@ -94,9 +94,21 @@ public class ContextEnginePluginTests extends ESTestCase {
         Map<String, Object> properties = mappedProperties(ContextEnginePlugin.CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME);
         assertThat(
             properties.keySet(),
-            containsInAnyOrder("@timestamp", "id", "space", "ai_index_id", "session_id", "user_id", "content", "attributes", "deleted_at")
+            containsInAnyOrder(
+                "@timestamp",
+                "id",
+                "space",
+                "ai_index_id",
+                "session_id",
+                "user_id",
+                "content",
+                "attributes",
+                "occurred_at",
+                "deleted_at"
+            )
         );
         assertThat(asMap(asMap(properties.get("content")).get("fields")), hasEntry("semantic_text", Map.of("type", "semantic_text")));
+        assertThat(properties, hasEntry("occurred_at", Map.of("type", "date")));
     }
 
     private static Map<String, Object> mappedProperties(String dataStreamName) {

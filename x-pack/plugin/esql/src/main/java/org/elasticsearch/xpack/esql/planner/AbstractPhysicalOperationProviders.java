@@ -10,7 +10,9 @@ package org.elasticsearch.xpack.esql.planner;
 import org.elasticsearch.compute.aggregation.Aggregator;
 import org.elasticsearch.compute.aggregation.AggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
+import org.elasticsearch.compute.aggregation.AllLastBytesRefByLongAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.FilteredAggregatorFunctionSupplier;
+import org.elasticsearch.compute.aggregation.FusedLastBytesRefByLongAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.GroupingAggregator;
 import org.elasticsearch.compute.aggregation.WindowAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
@@ -102,7 +104,6 @@ public abstract class AbstractPhysicalOperationProviders {
     ) {
         // The layout this operation will produce.
         Layout.Builder layout = new Layout.Builder();
-        Operator.OperatorFactory operatorFactory = null;
         AggregatorMode aggregatorMode = aggregateExec.getMode();
         var aggregates = aggregateExec.aggregates();
 
@@ -115,21 +116,33 @@ public abstract class AbstractPhysicalOperationProviders {
             layout.append(aggregateExec.output());
 
             // create the agg factories
+            List<AggFunctionSupplierContext> supplierContexts = new ArrayList<>();
             aggregatesToFactory(
                 aggregateExec,
                 aggregates,
                 aggregatorMode,
                 sourceLayout,
                 false, // non-grouping
-                s -> aggregatorFactories.add(s.supplier.aggregatorFactory(s.mode, s.channels)),
+                supplierContexts::add,
                 context
             );
+            for (AggFunctionSupplierContext s : supplierContexts) {
+                aggregatorFactories.add(s.supplier.aggregatorFactory(s.mode, s.channels));
+            }
 
             if (aggregatorFactories.isEmpty() == false) {
-                operatorFactory = new AggregationOperator.AggregationOperatorFactory(aggregatorFactories, aggregatorMode);
+                Layout builtLayout = layout.build();
+                assert expectedOutputChannels(0, supplierContexts, aggregatorMode, false) == builtLayout.numberOfChannels()
+                    : "aggregation layout channels ["
+                        + builtLayout.numberOfChannels()
+                        + "] do not match operator output ["
+                        + expectedOutputChannels(0, supplierContexts, aggregatorMode, false)
+                        + "]";
+                return source.with(new AggregationOperator.AggregationOperatorFactory(aggregatorFactories, aggregatorMode), builtLayout);
             }
         } else {
             // grouping
+            final Operator.OperatorFactory operatorFactory;
             List<GroupingAggregator.Factory> aggregatorFactories = new ArrayList<>();
             List<GroupSpec> groupSpecs = new ArrayList<>(aggregateExec.groupings().size());
             // Look once for a transient Top-N grouping hint pushed onto an ExternalSourceExec by
@@ -196,15 +209,22 @@ public abstract class AbstractPhysicalOperationProviders {
                 }
             }
             // create the agg factories
+            List<AggFunctionSupplierContext> supplierContexts = new ArrayList<>();
             aggregatesToFactory(
                 aggregateExec,
                 aggregates,
                 aggregatorMode,
                 sourceLayout,
                 true, // grouping
-                s -> aggregatorFactories.add(s.supplier.groupingAggregatorFactory(s.mode, s.channels)),
+                supplierContexts::add,
                 context
             );
+            if (aggregatorMode == AggregatorMode.INITIAL && aggregateExec instanceof TimeSeriesAggregateExec == false) {
+                supplierContexts = fuseLastAggregations(supplierContexts);
+            }
+            for (AggFunctionSupplierContext s : supplierContexts) {
+                aggregatorFactories.add(s.supplier.groupingAggregatorFactory(s.mode, s.channels));
+            }
             int maxPageSize = context.pageSize(aggregateExec, aggregateExec.estimatedRowSize());
             int aggregationBatchSize = maxPageSize; // TODO pick a more sensible number
             // time-series aggregation
@@ -231,18 +251,42 @@ public abstract class AbstractPhysicalOperationProviders {
                     .aggregationBatchSize(aggregationBatchSize)
                     .parallelConfig(parallelConfig)
                     .analysisRegistry(analysisRegistry)
-                    .allowPartitionedOutput(allowPartitionedOutput);
-                HashAggregationOperator.TopAggregation topAggregation = extractTopAggregation(aggregateExec, context);
+                    .allowPartitionedOutput(allowPartitionedOutput)
+                    .runCombineEnabled(
+                        pragmas.aggregationBlockHashRunCombineEnabled(context.plannerSettings().aggregationBlockHashRunCombineEnabled())
+                    );
+                HashAggregationOperator.TopAggregation topAggregation = extractTopAggregation(aggregateExec, aggregatorFactories, context);
                 if (topAggregation != null) {
                     builder.topAggregation(topAggregation);
                 }
                 operatorFactory = builder.build();
             }
-        }
-        if (operatorFactory != null) {
-            return source.with(operatorFactory, layout.build());
+            Layout builtLayout = layout.build();
+            assert expectedOutputChannels(groupSpecs.size(), supplierContexts, aggregatorMode, true) == builtLayout.numberOfChannels()
+                : "aggregation layout channels ["
+                    + builtLayout.numberOfChannels()
+                    + "] do not match operator output ["
+                    + expectedOutputChannels(groupSpecs.size(), supplierContexts, aggregatorMode, true)
+                    + "]";
+            return source.with(operatorFactory, builtLayout);
         }
         throw new EsqlIllegalArgumentException("no operator factory");
+    }
+
+    private static int expectedOutputChannels(
+        int groupingCount,
+        List<AggFunctionSupplierContext> supplierContexts,
+        AggregatorMode mode,
+        boolean grouping
+    ) {
+        if (mode.isOutputPartial() == false) {
+            return groupingCount + supplierContexts.size();
+        }
+        int channels = groupingCount;
+        for (AggFunctionSupplierContext s : supplierContexts) {
+            channels += (grouping ? s.supplier.groupingIntermediateStateDesc() : s.supplier.nonGroupingIntermediateStateDesc()).size();
+        }
+        return channels;
     }
 
     /***
@@ -300,25 +344,76 @@ public abstract class AbstractPhysicalOperationProviders {
 
     private record AggFunctionSupplierContext(AggregatorFunctionSupplier supplier, List<Integer> channels, AggregatorMode mode) {}
 
+    /**
+     * Replaces each run of at least two adjacent {@code LAST(keyword, long)} aggregations over the same sort channel
+     * with one aggregator that picks the winning row once per row. It emits the same intermediate blocks in the
+     * same order, so the output layout and the later phases do not change. Only adjacent aggregations are merged,
+     * which keeps that order. Filtered or windowed aggregations are wrapped in other suppliers and are left alone.
+     */
+    private static List<AggFunctionSupplierContext> fuseLastAggregations(List<AggFunctionSupplierContext> contexts) {
+        List<AggFunctionSupplierContext> fused = new ArrayList<>(contexts.size());
+        int start = 0;
+        while (start < contexts.size()) {
+            AggFunctionSupplierContext first = contexts.get(start);
+            int end = start + 1;
+            if (isFusableLast(first)) {
+                int sortChannel = first.channels().get(1);
+                while (end < contexts.size() && isFusableLast(contexts.get(end)) && contexts.get(end).channels().get(1) == sortChannel) {
+                    end++;
+                }
+            }
+            if (end - start < 2) {
+                fused.add(first);
+            } else {
+                List<AggFunctionSupplierContext> run = contexts.subList(start, end);
+                List<Integer> channels = new ArrayList<>(run.size() + 1);
+                run.forEach(c -> channels.add(c.channels().get(0)));
+                channels.add(first.channels().get(1));
+                fused.add(
+                    new AggFunctionSupplierContext(
+                        new FusedLastBytesRefByLongAggregatorFunctionSupplier(run.size()),
+                        List.copyOf(channels),
+                        first.mode()
+                    )
+                );
+            }
+            start = end;
+        }
+        return fused;
+    }
+
+    private static boolean isFusableLast(AggFunctionSupplierContext context) {
+        return context.supplier() instanceof AllLastBytesRefByLongAggregatorFunctionSupplier && context.channels().size() == 2;
+    }
+
     private static class IntermediateInputs {
         private final List<Attribute> inputAttributes;
         private final boolean grouping;
-        private final Map<AggregateFunction, Integer> offsets = new HashMap<>();
+        private final Map<NameId, Integer> offsetsByAliasId = new HashMap<>();
+        private final Map<AggregateFunction, Integer> siblingOffsets = new HashMap<>();
 
         IntermediateInputs(AggregateExec aggregateExec, boolean grouping) {
             this.inputAttributes = aggregateExec.child().output();
             this.grouping = grouping;
             int nextOffset = aggregateExec.groupings().size(); // skip grouping attributes
             for (NamedExpression ne : aggregateExec.aggregates()) {
-                if (ne instanceof Alias alias && alias.child() instanceof AggregateFunction af && offsets.containsKey(af) == false) {
-                    offsets.put(af, nextOffset);
+                if (ne instanceof Alias alias && alias.child() instanceof AggregateFunction af) {
+                    offsetsByAliasId.put(alias.id(), nextOffset);
+                    siblingOffsets.putIfAbsent(af, nextOffset);
                     nextOffset += AggregateMapper.intermediateStateDesc(af, grouping).size();
                 }
             }
         }
 
-        List<Attribute> inputAttributes(AggregateFunction af) {
-            Integer offset = offsets.get(af);
+        List<Attribute> inputAttributes(Alias alias, AggregateFunction af) {
+            return slice(offsetsByAliasId.get(alias.id()), af);
+        }
+
+        List<Attribute> siblingInputAttributes(AggregateFunction sibling) {
+            return slice(siblingOffsets.get(sibling), sibling);
+        }
+
+        private List<Attribute> slice(Integer offset, AggregateFunction af) {
             if (offset == null) {
                 throw new EsqlIllegalArgumentException("no intermediate state for aggregate function [{}]", af);
             }
@@ -345,7 +440,7 @@ public abstract class AbstractPhysicalOperationProviders {
                 if (child instanceof AggregateFunction aggregateFunction) {
                     final List<Attribute> sourceAttr;
                     if (mode.isInputPartial()) {
-                        sourceAttr = intermediateInputs.inputAttributes(aggregateFunction);
+                        sourceAttr = intermediateInputs.inputAttributes(alias, aggregateFunction);
                     } else {
                         // TODO: this needs to be made more reliable - use casting to blow up when dealing with expressions (e+1)
                         // count supports literals, and first/last support literals in the sort field.
@@ -417,7 +512,7 @@ public abstract class AbstractPhysicalOperationProviders {
                             if (mode.isInputPartial()) {
                                 // full state channels followed by the sibling's state channels. The sibling's state
                                 // arrives pre-filtered to the trailing remainder of each bucket
-                                List<Attribute> partialAttrs = intermediateInputs.inputAttributes(sibling);
+                                List<Attribute> partialAttrs = intermediateInputs.siblingInputAttributes(sibling);
                                 List<Integer> partialChannels = partialAttrs.stream().map(attr -> layout.get(attr.id()).channel()).toList();
                                 inputChannels = Stream.concat(inputChannels.stream(), partialChannels.stream()).toList();
                                 partialSupplier = supplier(aggregateFunction);
@@ -489,13 +584,14 @@ public abstract class AbstractPhysicalOperationProviders {
      */
     private static HashAggregationOperator.TopAggregation extractTopAggregation(
         AggregateExec aggregateExec,
+        List<GroupingAggregator.Factory> aggregatorFactories,
         LocalExecutionPlannerContext context
     ) {
         if (aggregateExec.getMode().isOutputPartial()) {
             return null;
         }
         TopNExec topN = context.lastVisitedTopN().get();
-        if (topN == null || topN.order().size() != 1) {
+        if (topN == null || topN.order().isEmpty()) {
             return null;
         }
         PhysicalPlan child = topN.child();
@@ -507,6 +603,9 @@ public abstract class AbstractPhysicalOperationProviders {
             } else {
                 return null;
             }
+        }
+        if (topN.limit().foldable() == false) {
+            return null;
         }
         int limit = -1;
         if (topN.limit().fold(context.foldCtx()) instanceof Number number) {
@@ -520,9 +619,7 @@ public abstract class AbstractPhysicalOperationProviders {
             return null;
         }
         Order order = topN.order().getFirst();
-        if (topN.limit().foldable() == false) {
-            return null;
-        }
+        boolean hasTieBreaker = topN.order().size() > 1;
         Attribute sortAttribute = Expressions.attribute(order.child());
         if (sortAttribute == null) {
             return null;
@@ -534,7 +631,16 @@ public abstract class AbstractPhysicalOperationProviders {
                 continue;
             }
             if (aggregate.toAttribute().semanticEquals(sortAttribute)) {
-                return new HashAggregationOperator.TopAggregation(aggregatorIndex, order.direction() == Order.OrderDirection.ASC, limit);
+                if (aggregatorIndex >= aggregatorFactories.size()
+                    || aggregatorFactories.get(aggregatorIndex).supportsTopAggregation() == false) {
+                    return null;
+                }
+                return new HashAggregationOperator.TopAggregation(
+                    aggregatorIndex,
+                    order.direction() == Order.OrderDirection.ASC,
+                    limit,
+                    hasTieBreaker
+                );
             }
             aggregatorIndex++;
         }

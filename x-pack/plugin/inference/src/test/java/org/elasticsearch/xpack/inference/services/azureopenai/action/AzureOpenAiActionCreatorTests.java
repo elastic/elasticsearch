@@ -639,10 +639,11 @@ public class AzureOpenAiActionCreatorTests extends ESTestCase {
     private void validateCompletionRequestMapWithUser(Map<String, Object> requestMap, List<String> input, @Nullable String user) {
         assertThat("input for completions can only be of size 1", input.size(), equalTo(1));
 
-        var expectedSize = user == null ? 2 : 3;
+        var expectedSize = user == null ? 1 : 2;
 
         assertThat(requestMap.size(), is(expectedSize));
         assertThat(getContentOfMessageInRequestMap(requestMap), is(input.get(0)));
+        assertFalse(requestMap.containsKey("n"));
 
         if (user != null) {
             assertThat(requestMap.get("user"), is(user));

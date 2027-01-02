@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.action;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.client.internal.Client;
@@ -51,8 +50,6 @@ public class CrossClusterEqlCommandEnrichAndLookupJoinIT extends AbstractEnrichB
 
     @Before
     public void setupEqlEventsAndLookup() {
-        assumeTrue("EQL command is snapshot-only", Build.current().isSnapshot());
-
         createEqlEvents(client(LOCAL_CLUSTER));
         createEqlEvents(client(REMOTE_CLUSTER_1));
 
@@ -95,6 +92,22 @@ public class CrossClusterEqlCommandEnrichAndLookupJoinIT extends AbstractEnrichB
                 try (EsqlQueryResponse resp = runQuery(query, null)) {
                     assertThat(query, getValuesList(resp), equalTo(List.of(List.of("Android", "mobile"), List.of("Linux", "desktop"))));
                 }
+            }
+        }
+    }
+
+    /**
+     * A remote index read only by an IN subquery doesn't make the LOOKUP JOIN after EQL remote: the join runs on the events,
+     * which EQL returns to the coordinating node.
+     */
+    public void testLookupJoinAfterEqlWithRemoteInSubquery() {
+        for (String eqlSource : List.of(LOCAL_EQL_SOURCE, REMOTE_EQL_SOURCE)) {
+            String query = eqlSource
+                + " | WHERE os IN (FROM "
+                + REMOTE_CLUSTER_1
+                + ":eql_events | WHERE os == \"Linux\" | KEEP os) | LOOKUP JOIN os_lookup ON os | KEEP os, family";
+            try (EsqlQueryResponse resp = runQuery(query, null)) {
+                assertThat(query, getValuesList(resp), equalTo(List.of(List.of("Linux", "desktop"))));
             }
         }
     }

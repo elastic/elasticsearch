@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 171748
+summary: Track the coordination load of searches per index
+type: enhancement

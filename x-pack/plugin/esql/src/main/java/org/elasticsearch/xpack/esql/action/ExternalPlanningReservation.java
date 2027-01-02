@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -31,6 +32,8 @@ public final class ExternalPlanningReservation implements Releasable {
 
     private final CircuitBreaker breaker;
     private final AtomicLong queryHeld = new AtomicLong();
+    private final AtomicLong totalHeld = new AtomicLong();
+    private final AtomicLong peakHeld = new AtomicLong();
     private final ConcurrentLinkedQueue<Run> runs = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final ExternalPlanningIo planningIo = new ExternalPlanningIo();
@@ -51,6 +54,10 @@ public final class ExternalPlanningReservation implements Releasable {
 
     public long queryHeld() {
         return queryHeld.get();
+    }
+
+    long peakHeld() {
+        return peakHeld.get();
     }
 
     /** One compute execution, or one reconcile gather. */
@@ -83,6 +90,8 @@ public final class ExternalPlanningReservation implements Releasable {
         synchronized (releasedAlready) {
             if (releasedAlready.get() == false) {
                 held.addAndGet(bytes);
+                long total = totalHeld.addAndGet(bytes);
+                peakHeld.accumulateAndGet(total, Math::max);
                 kept = true;
             }
         }
@@ -117,6 +126,9 @@ public final class ExternalPlanningReservation implements Releasable {
         // own bytes. The flag is already set by the caller, which is what makes the second outcome safe.
         synchronized (releasedAlready) {
             bytes = held.getAndSet(0);
+            if (bytes > 0) {
+                totalHeld.addAndGet(-bytes);
+            }
         }
         if (bytes > 0) {
             breaker.addWithoutBreaking(-bytes, EsqlExecutionInfo.EXTERNAL_PLANNING_LABEL);
@@ -129,7 +141,7 @@ public final class ExternalPlanningReservation implements Releasable {
      * gather. {@link #close()} is idempotent, so the owner and
      * {@link ExternalPlanningReservation#close()} can both release it.
      */
-    public final class Run implements Releasable {
+    public final class Run implements Releasable, PlanningMemory {
         private final AtomicLong held = new AtomicLong();
         private final AtomicBoolean released = new AtomicBoolean();
 
@@ -142,8 +154,54 @@ public final class ExternalPlanningReservation implements Releasable {
             admit(held, bytes, released, "run");
         }
 
+        @Override
+        public void reserve(long bytes) {
+            charge(bytes);
+        }
+
+        /**
+         * Page-scoped charge: closing the handle refunds these bytes unless {@link #close()} already
+         * refunded the whole run.
+         */
+        @Override
+        public Releasable reservePage(long bytes) {
+            charge(bytes);
+            AtomicBoolean pageReleased = new AtomicBoolean();
+            return () -> {
+                if (pageReleased.compareAndSet(false, true) == false) {
+                    return;
+                }
+                refundPage(bytes);
+            };
+        }
+
         public long held() {
             return held.get();
+        }
+
+        /**
+         * Transfers this run's held bytes into query-scoped accounting without releasing them from
+         * the circuit breaker, so an accepted listing keeps its reservation continuously.
+         */
+        public void adoptIntoQuery() {
+            if (released.compareAndSet(false, true) == false) {
+                return;
+            }
+            long bytes;
+            synchronized (released) {
+                bytes = held.getAndSet(0);
+            }
+            if (bytes <= 0) {
+                return;
+            }
+            synchronized (closed) {
+                if (closed.get() == false) {
+                    queryHeld.addAndGet(bytes);
+                    return;
+                }
+            }
+            totalHeld.addAndGet(-bytes);
+            breaker.addWithoutBreaking(-bytes, EsqlExecutionInfo.EXTERNAL_PLANNING_LABEL);
         }
 
         @Override
@@ -152,6 +210,29 @@ public final class ExternalPlanningReservation implements Releasable {
                 return;
             }
             refund(held, released);
+        }
+
+        private void refundPage(long bytes) {
+            if (bytes <= 0) {
+                return;
+            }
+            long toRefund;
+            synchronized (released) {
+                if (released.get()) {
+                    return;
+                }
+                long next = held.addAndGet(-bytes);
+                if (next < 0) {
+                    held.addAndGet(bytes);
+                    toRefund = 0;
+                } else {
+                    totalHeld.addAndGet(-bytes);
+                    toRefund = bytes;
+                }
+            }
+            if (toRefund > 0) {
+                breaker.addWithoutBreaking(-toRefund, EsqlExecutionInfo.EXTERNAL_PLANNING_LABEL);
+            }
         }
     }
 }

@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170330
+summary: Reuse cached file listings for paged external scans; reads of objects rewritten within the listing TTL fail with OBJECT_CHANGED and invalidate the cache
+type: enhancement

@@ -31,6 +31,9 @@ import java.util.Objects;
  * <p>
  * A reader created with {@link #allKeys} keeps the non-null slots of every key instead. The result is the sorted distinct values of the
  * whole field, which is how the root of a flattened field reads its values.
+ * <p>
+ * The reader keeps its scratch space for its lifetime. The scratch grows with the largest number of retained values that the reader has
+ * returned for one document, not with the number of stored slots. Null slots and slots of other keys do not add to it.
  */
 public final class KeyFilteredSortingArrayOrderBinaryDocValues extends SortingBinaryDocValues {
 
@@ -96,9 +99,6 @@ public final class KeyFilteredSortingArrayOrderBinaryDocValues extends SortingBi
 
         BytesRef bytes = binary.binaryValue();
 
-        // Size scratch to slotCount (an upper bound on non-null matching slots).
-        count = slotCount;
-        grow();
         in.reset(bytes.bytes, bytes.offset, bytes.length);
         int matching = 0;
         for (int i = 0; i < slotCount; i++) {
@@ -115,16 +115,10 @@ public final class KeyFilteredSortingArrayOrderBinaryDocValues extends SortingBi
                 int keyLen = ESVectorUtil.indexOf(bytes.bytes, slotKeyStart, bytes.length - (slotKeyStart - bytes.offset), (byte) 0);
                 assert keyLen != -1 : "KeyedArrayOrderInlineNull slot has no separator byte";
                 in.skipBytes(keyLen + 1);
-                if (targetKey == null
-                    || (keyLen == targetKey.length
-                        && Arrays.equals(
-                            bytes.bytes,
-                            slotKeyStart,
-                            slotKeyStart + keyLen,
-                            targetKey.bytes,
-                            targetKey.offset,
-                            targetKey.offset + targetKey.length
-                        ))) {
+                if (matchesTargetKey(bytes.bytes, slotKeyStart, keyLen)) {
+                    if (matching == values.length) {
+                        growToFitRemainingSlots(bytes, matching, valueLen, slotCount - i - 1);
+                    }
                     values[matching].copyBytes(bytes.bytes, in.getPosition(), valueLen);
                     matching++;
                 }
@@ -135,5 +129,54 @@ public final class KeyFilteredSortingArrayOrderBinaryDocValues extends SortingBi
         sort();
         dedup();
         return count > 0;
+    }
+
+    private boolean matchesTargetKey(byte[] bytes, int keyStart, int keyLen) {
+        return targetKey == null
+            || (keyLen == targetKey.length
+                && Arrays.equals(
+                    bytes,
+                    keyStart,
+                    keyStart + keyLen,
+                    targetKey.bytes,
+                    targetKey.offset,
+                    targetKey.offset + targetKey.length
+                ));
+    }
+
+    /**
+     * Grows the scratch to hold the {@code retained} values already copied, the value at the stream position, and the retained values in
+     * the {@code remainingSlots} slots after it. The stream position is the same on return.
+     *
+     * @param valueLen length in bytes of the value at the stream position
+     */
+    private void growToFitRemainingSlots(BytesRef bytes, int retained, int valueLen, int remainingSlots) throws IOException {
+        int valuePosition = in.getPosition();
+        in.skipBytes(valueLen);
+        count = retained + 1 + countRemainingMatches(bytes, remainingSlots);
+        grow();
+        in.setPosition(valuePosition);
+    }
+
+    /**
+     * Counts the retained values in the next {@code remainingSlots} slots, starting at the stream position. Leaves the stream after
+     * those slots.
+     */
+    private int countRemainingMatches(BytesRef bytes, int remainingSlots) throws IOException {
+        int matches = 0;
+        for (int i = 0; i < remainingSlots; i++) {
+            int prefix = in.readVInt();
+            int slotKeyStart = in.getPosition();
+            int keyLen = ESVectorUtil.indexOf(bytes.bytes, slotKeyStart, bytes.length - (slotKeyStart - bytes.offset), (byte) 0);
+            assert keyLen != -1 : "KeyedArrayOrderInlineNull slot has no separator byte";
+            in.skipBytes(keyLen + 1);
+            if (prefix != 0) {
+                if (matchesTargetKey(bytes.bytes, slotKeyStart, keyLen)) {
+                    matches++;
+                }
+                in.skipBytes(prefix - 1);
+            }
+        }
+        return matches;
     }
 }

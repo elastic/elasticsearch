@@ -467,7 +467,6 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
         final Map<String, NodeHeapEstimates> perNodeMemoryMetrics = service.getPerNodeMemoryMetrics(clusterState);
         final Map<String, Long> perNodeOnlyIndexAndShardMemoryUsage = new HashMap<>(perNodeMemoryMetrics.size());
         final Map<String, Long> perNodeHostedShardsHeapUsage = new HashMap<>(perNodeMemoryMetrics.size());
-        final Map<String, Set<String>> perNodeSeenIndices = new HashMap<>(perNodeMemoryMetrics.size());
 
         final long nowNanos = 0L;
 
@@ -491,21 +490,14 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
                     shardMemoryMetrics = service.newUninitialisedShardMemoryMetrics(nowNanos);
                 }
                 final var estimate = computeShardHeapEstimate(service, shardMemoryMetrics);
-                final var seenIndices = perNodeSeenIndices.computeIfAbsent(nodeId, key -> new HashSet<>());
-
-                long indexHeap = 0L;
-                if (seenIndices.add(shardId.getIndexName())) {
-                    indexHeap = estimate.indexHeapUsageBytes();
-                }
-
                 var perShardUsages = service.getShardHeapUsageEstimates().perShard();
                 if (perShardUsages.containsKey(shardId)) {
                     assertThat(perShardUsages.get(shardId).shardHeapUsageBytes(), equalTo(estimate.shardHeapUsageBytes()));
                     assertThat(perShardUsages.get(shardId).indexHeapUsageBytes(), equalTo(estimate.indexHeapUsageBytes()));
                 }
 
-                perNodeOnlyIndexAndShardMemoryUsage.merge(nodeId, estimate.shardHeapUsageBytes() + indexHeap, Long::sum);
-                perNodeHostedShardsHeapUsage.merge(nodeId, estimate.shardHeapUsageBytes() + indexHeap, Long::sum);
+                perNodeOnlyIndexAndShardMemoryUsage.merge(nodeId, estimate.shardHeapUsageBytes(), Long::sum);
+                perNodeHostedShardsHeapUsage.merge(nodeId, estimate.shardHeapUsageBytes(), Long::sum);
             }
         }
 
@@ -520,8 +512,9 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
             if (discoveryNodeForEstimate != null && discoveryNodeForEstimate.getRoles().contains(DiscoveryNodeRole.INDEX_ROLE)) {
                 assertThat(nodeMetrics.getValue().nonShardHeapUsage(), equalTo(miscNodeUsage));
             }
-            final long indexAndShardOnly = perNodeOnlyIndexAndShardMemoryUsage.getOrDefault(nodeMetrics.getKey(), 0L);
-            final long hostedShardsOnly = perNodeHostedShardsHeapUsage.getOrDefault(nodeMetrics.getKey(), 0L);
+            final long indexHeap = indexHeapUsageOnNode(service, clusterState, nodeMetrics.getKey());
+            final long indexAndShardOnly = perNodeOnlyIndexAndShardMemoryUsage.getOrDefault(nodeMetrics.getKey(), 0L) + indexHeap;
+            final long hostedShardsOnly = perNodeHostedShardsHeapUsage.getOrDefault(nodeMetrics.getKey(), 0L) + indexHeap;
             assertThat(
                 "Heap usage for node "
                     + nodeMetrics.getKey()
@@ -563,6 +556,28 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
                 )
             );
         }
+    }
+
+    /** Index overhead uses the largest reported mapping size even when a node's own shards have missing or stale metrics. */
+    private long indexHeapUsageOnNode(StatelessMemoryMetricsService service, ClusterState clusterState, String nodeId) {
+        final Set<Index> indices = new HashSet<>();
+        for (ShardRouting shard : clusterState.getRoutingNodes().node(nodeId)) {
+            if (shard.active()) {
+                indices.add(shard.index());
+            }
+        }
+        final var estimates = service.getShardHeapUsageEstimates();
+        return indices.stream()
+            .mapToLong(
+                index -> estimates.perShard()
+                    .entrySet()
+                    .stream()
+                    .filter(entry -> entry.getKey().getIndex().equals(index))
+                    .mapToLong(entry -> entry.getValue().indexHeapUsageBytes())
+                    .max()
+                    .orElse(estimates.defaultForShardsWithoutMetrics().indexHeapUsageBytes())
+            )
+            .sum();
     }
 
     public void testPerNodeMemoryMetricsUsesCallerIndexCount() {
@@ -740,6 +755,7 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
         final long node1EstimateBeforeUpdate;
         final long node0HostedShardsBeforeUpdate;
         final long node1HostedShardsBeforeUpdate;
+        final long node1IndexHeapBeforeUpdate = indexHeapUsageOnNode(service, clusterState1, node1.getId());
         // Record the baseline heap usage for node 0 and 1, before any additional information is received
         {
             Map<String, NodeHeapEstimates> perNodeMemoryMetrics = service.getPerNodeMemoryMetrics(clusterState1);
@@ -759,18 +775,27 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
         // Node 0 heap estimate should have increased
         // Note that hollow shards can reduce the initial estimate, but we don't test this here
         long node0EstimateAfterUpdate, node0HostedShardsAfterUpdate;
+        final long node0IndexHeapAfterUpdate;
         {
             final Map<String, NodeHeapEstimates> perNodeMemoryMetrics = service.getPerNodeMemoryMetrics(clusterState1);
             compareAgainstSumOfIndividualShards(service, clusterState1);
             assertThat(perNodeMemoryMetrics.size(), equalTo(2));
             node0EstimateAfterUpdate = perNodeMemoryMetrics.get(node0.getId()).totalHeapUsage();
             node0HostedShardsAfterUpdate = perNodeMemoryMetrics.get(node0.getId()).hostedShardsHeapUsage();
+            node0IndexHeapAfterUpdate = indexHeapUsageOnNode(service, clusterState1, node0.getId());
             assertThat(node0EstimateAfterUpdate, greaterThan(node0EstimateBeforeUpdate));
             assertThat(node0HostedShardsAfterUpdate, greaterThan(node0HostedShardsBeforeUpdate));
-            // PostingsMemorySize is the max across all nodes, so node1's estimate should have increased by that amount
-            assertThat(perNodeMemoryMetrics.get(node1.getId()).totalHeapUsage(), equalTo(node1EstimateBeforeUpdate + node0PostingsSize));
-            // hosted shards estimate doesn't take the maximized postings value, it should be unchanged on node 1
-            assertThat(perNodeMemoryMetrics.get(node1.getId()).hostedShardsHeapUsage(), equalTo(node1HostedShardsBeforeUpdate));
+            // Node 1 also picks up the larger index overhead reported by node 0, plus the cluster-wide maximum postings.
+            final long node1IndexHeapDelta = indexHeapUsageOnNode(service, clusterState1, node1.getId()) - node1IndexHeapBeforeUpdate;
+            assertThat(
+                perNodeMemoryMetrics.get(node1.getId()).totalHeapUsage(),
+                equalTo(node1EstimateBeforeUpdate + node0PostingsSize + node1IndexHeapDelta)
+            );
+            // Hosted-shards heap includes the index overhead, but keeps node-local postings.
+            assertThat(
+                perNodeMemoryMetrics.get(node1.getId()).hostedShardsHeapUsage(),
+                equalTo(node1HostedShardsBeforeUpdate + node1IndexHeapDelta)
+            );
         }
 
         // We receive a shard mappings update from node 1
@@ -791,6 +816,7 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
             if (node0PostingsSize < node1PostingsSize) {
                 node0EstimateAfterUpdate += node1PostingsSize - node0PostingsSize;
             }
+            node0EstimateAfterUpdate += indexHeapUsageOnNode(service, clusterState1, node0.getId()) - node0IndexHeapAfterUpdate;
             assertThat(perNodeMemoryMetrics.get(node0.getId()).totalHeapUsage(), equalTo(node0EstimateAfterUpdate));
             node1EstimateAfterUpdate = perNodeMemoryMetrics.get(node1.getId()).totalHeapUsage();
             assertThat(node1EstimateAfterUpdate, greaterThan(node1EstimateBeforeUpdate));

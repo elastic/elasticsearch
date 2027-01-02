@@ -268,12 +268,12 @@ public final class ReshardSearchFilters implements Closeable {
                 IndexReshardingState.Split split = reshardingMetadata.getSplit();
 
                 if (split.isTargetShard(shardId.id())) {
-                    /// We ensure that refresh happens between unowned data being deleted and target shard moving to DONE.
-                    /// So at this point we know that there is no unowned data and we can skip filters as an optimization.
+                    /// We ensure that the search shards have seen the commit with the unowned data deleted before the target shard
+                    /// moves to DONE. So at this point we know that there is no unowned data and we can skip filters as an optimization.
                     yield split.targetStateAtLeast(shardId.id(), IndexReshardingState.Split.TargetShardState.DONE) == false;
                 } else {
-                    /// Similarly since we ensure the refresh is done after deleting unowned data we can skip filtering
-                    /// if the shard is DONE as an optimization.
+                    /// Similarly the search shards have seen the commit with the unowned data deleted before the source shard moves
+                    /// to DONE, so we can skip filtering if the shard is DONE as an optimization.
                     yield split.sourceStateAtLeast(shardId.id(), IndexReshardingState.Split.SourceShardState.DONE) == false;
                 }
             }

@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171843
+summary: Fix dictionary ref leak in VALUES
+type: bug

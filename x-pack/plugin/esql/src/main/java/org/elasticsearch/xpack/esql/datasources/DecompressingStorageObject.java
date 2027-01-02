@@ -14,6 +14,8 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStats;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStatsCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -154,6 +156,44 @@ final class DecompressingStorageObject implements StorageObject {
         );
     }
 
+    /** Gzip, zstd, lz4, brotli, snappy. bzip2 is splittable and keeps {@link #newStream()}. */
+    boolean streamOnlyCodec() {
+        return codec instanceof SplittableDecompressionCodec == false && codec instanceof IndexedDecompressionCodec == false;
+    }
+
+    /**
+     * Schema-sample open: a ranged prefix of the compressed object, decompressed from offset 0.
+     * {@link SchemaSampleStream#close()} drains the current compressed range; it does not inflate the tail.
+     */
+    InputStream openSchemaSample(long maxBytes) throws IOException {
+        if (closed.get()) {
+            throw new IOException("read cancelled");
+        }
+        RangedPrefixInputStream prefix = new RangedPrefixInputStream(delegate, maxBytes, () -> closed.get() == false);
+        try {
+            UncloseableInputStream rawToCodec = new UncloseableInputStream(prefix);
+            InputStream decompressed = codec.decompress(rawToCodec, breaker);
+            InputStream guarded = maxDecompressionRatio > 0
+                ? new LimitGuardInputStream(
+                    decompressed,
+                    delegate.knownLength(),
+                    rawToCodec,
+                    maxDecompressionRatio,
+                    codec.name(),
+                    delegate.path()
+                )
+                : decompressed;
+            return SchemaSampleStream.wrapping(guarded, prefix);
+        } catch (IOException | RuntimeException e) {
+            try {
+                prefix.abort();
+            } catch (IOException suppressed) {
+                e.addSuppressed(suppressed);
+            }
+            throw e;
+        }
+    }
+
     @Override
     public long length() throws IOException {
         throw new UnsupportedOperationException("Decompressed length is unknown for stream-only compression (" + codec.name() + ")");
@@ -212,6 +252,16 @@ final class DecompressingStorageObject implements StorageObject {
     @Override
     public StorageObjectMetrics metrics() {
         return delegate.metrics();
+    }
+
+    @Override
+    public DiskCacheStats diskCacheStats() {
+        return delegate.diskCacheStats();
+    }
+
+    @Override
+    public boolean attachDiskCacheStats(DiskCacheStatsCounters target) {
+        return delegate.attachDiskCacheStats(target);
     }
 
     @Override

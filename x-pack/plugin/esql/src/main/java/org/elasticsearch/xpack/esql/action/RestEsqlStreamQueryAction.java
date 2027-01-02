@@ -61,7 +61,10 @@ import static org.elasticsearch.xpack.esql.formatter.TextFormat.URL_PARAM_HEADER
  * {@code max_rows} must be a whole JSON number. {@code max_bytes} is either a whole JSON number, which is a count of bytes,
  * or a size string with a unit such as {@code "1mb"}. With {@code store} set to {@code none} the query runs only for as long
  * as the response is open: a disconnect cancels it, and so does a response that ends at a limit. With the other modes a
- * response that ends at a limit does not cancel the query, which goes on to store the remaining pages.</p>
+ * response that ends at a limit does not cancel the query, which goes on to store the remaining pages. With {@code all} a
+ * disconnect does not cancel it either, so the client can read the rest of the result by its {@code stream_id}. With
+ * {@code overflow} a disconnect before the response ends cancels the query, because the rows sent before it are not stored.
+ * In both modes a disconnect cancels the query if the client never got the {@code stream_id} or if storing failed.</p>
  */
 @ServerlessScope(Scope.PUBLIC)
 public class RestEsqlStreamQueryAction extends BaseRestHandler {
@@ -211,12 +214,16 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
 
     private TimeValue resolveKeepAlive(@Nullable TimeValue requested) {
         TimeValue resolved = requested != null ? requested : defaultKeepAlive;
-        if (maxKeepAlive.millis() >= 0 && resolved.millis() > maxKeepAlive.millis()) {
+        checkMaxKeepAlive(resolved, maxKeepAlive);
+        return resolved;
+    }
+
+    public static void checkMaxKeepAlive(TimeValue keepAlive, TimeValue maxKeepAlive) {
+        if (maxKeepAlive.millis() >= 0 && keepAlive.millis() > maxKeepAlive.millis()) {
             throw new IllegalArgumentException(
-                "Keep alive for request (" + resolved + ") is too large. It must be less than or equal to (" + maxKeepAlive + ")."
+                "Keep alive for request (" + keepAlive + ") is too large. It must be less than or equal to (" + maxKeepAlive + ")."
             );
         }
-        return resolved;
     }
 
     static RestChannelConsumer streamingChannelConsumer(
@@ -258,15 +265,19 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
             );
             EsqlStreamQueryRequest streamRequest = new EsqlStreamQueryRequest(
                 esqlRequest,
-                restListener.resultStreamListener(),
+                restListener,
                 request.paramAsBoolean(EsqlQueryResponse.DROP_NULL_COLUMNS_OPTION, false),
-                restListener::setPreHeaderFailureFooter
+                options.store() == StreamOptions.Store.NONE
             );
-            new RestCancellableNodeClient(client, request.getHttpChannel()).execute(
-                EsqlStreamQueryAction.INSTANCE,
-                streamRequest,
-                restListener
-            );
+            if (options.store() == StreamOptions.Store.NONE) {
+                new RestCancellableNodeClient(client, request.getHttpChannel()).execute(
+                    EsqlStreamQueryAction.INSTANCE,
+                    streamRequest,
+                    restListener
+                );
+            } else {
+                client.execute(EsqlStreamQueryAction.INSTANCE, streamRequest, restListener);
+            }
         };
     }
 
@@ -278,9 +289,13 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
      * NDJSON decides, and {@code q=0} on it means NDJSON is not acceptable.
      */
     static void validateFormat(String format, String accept) {
+        validateFormat("POST /_query/stream", format, accept);
+    }
+
+    static void validateFormat(String endpoint, String format, String accept) {
         if (format != null && NDJSON_FORMAT_VALUE.equalsIgnoreCase(format) == false) {
             throw new IllegalArgumentException(
-                "[format] must be [" + NDJSON_FORMAT_VALUE + "] for [POST /_query/stream], got [" + format + "]"
+                "[format] must be [" + NDJSON_FORMAT_VALUE + "] for [" + endpoint + "], got [" + format + "]"
             );
         }
         if (accept == null || accept.isBlank()) {
@@ -304,7 +319,7 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
         }
         if (bestSpecificity < 0 || bestQuality <= 0) {
             throw new IllegalArgumentException(
-                "[Accept] must allow [" + NDJSON_MEDIA_TYPE + "] for [POST /_query/stream], got [" + accept + "]"
+                "[Accept] must allow [" + NDJSON_MEDIA_TYPE + "] for [" + endpoint + "], got [" + accept + "]"
             );
         }
     }

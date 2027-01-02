@@ -43,7 +43,6 @@ import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xcontent.XContentType;
-import org.junit.Before;
 
 import java.io.IOException;
 import java.util.Collection;
@@ -69,11 +68,6 @@ import static org.hamcrest.Matchers.notNullValue;
 public class DataStreamSliceIT extends ESIntegTestCase {
 
     private static final String TEMPLATE = "slice-template";
-
-    @Before
-    public void requireSliceFeatureFlag() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-    }
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {

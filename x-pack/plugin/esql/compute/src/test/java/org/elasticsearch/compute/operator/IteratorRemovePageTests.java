@@ -7,6 +7,7 @@
 
 package org.elasticsearch.compute.operator;
 
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.OperatorTestCase;
@@ -19,6 +20,7 @@ import java.util.stream.LongStream;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.is;
 
 /**
  * Tests {@link AbstractPageMappingToIteratorOperator} against a test
@@ -89,6 +91,17 @@ public class IteratorRemovePageTests extends OperatorTestCase {
         public String toString() {
             return "IteratorRemovePage[]";
         }
+    }
+
+    public void testAddInputReleasesAnEmptyPage() {
+        DriverContext context = driverContext();
+        Block block = context.blockFactory().newIntArrayVector(new int[0], 0).asBlock();
+        try (Operator operator = new IteratorRemovePage.Factory().get(context)) {
+            operator.addInput(new Page(block));
+            assertThat(block.isReleased(), is(true));
+            assertThat(operator.canProduceMoreDataWithoutExtraInput(), is(false));
+        }
+        assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 
     @Override

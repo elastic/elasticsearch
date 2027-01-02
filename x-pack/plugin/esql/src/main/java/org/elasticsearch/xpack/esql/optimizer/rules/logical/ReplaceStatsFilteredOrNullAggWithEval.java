@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunct
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountApproximate;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinct;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinctExact;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinctOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.First;
@@ -45,6 +46,8 @@ import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 
 import java.util.ArrayList;
 import java.util.List;
+
+import static org.elasticsearch.xpack.esql.expression.NamedExpressions.appendUnshadowedExpressions;
 
 /**
  * Replaces an aggregation function with an EVAL node under 2 conditions.
@@ -115,6 +118,12 @@ public class ReplaceStatsFilteredOrNullAggWithEval extends OptimizerRules.Optimi
                                 Aggregate.class,
                                 agg -> agg == aggregate ? new Eval(aggregate.source(), aggregate.child(), newEvals) : agg
                             );
+                        // The right-hand side's Projects keep only its own columns; now that it runs on top of the left-hand side,
+                        // they must also carry the left-hand side columns the InlineJoin outputs.
+                        newRight = newRight.transformDown(
+                            Project.class,
+                            p -> p.withProjections(appendUnshadowedExpressions(p.projections(), leftHandSide.output()))
+                        );
                         // Remove the StubRelation since the right-hand side of the join is now part of the main plan
                         // and it won't be executed separately by the EsqlSession INLINE STATS planning.
                         newRight = InlineJoin.replaceStub(leftHandSide, newRight);
@@ -205,6 +214,7 @@ public class ReplaceStatsFilteredOrNullAggWithEval extends OptimizerRules.Optimi
             case CountApproximate ignored -> 0.0;
             case CountOverTime ignored -> 0L;
             case CountDistinct ignored -> 0L;
+            case CountDistinctExact ignored -> 0L;
             case CountDistinctOverTime ignored -> 0L;
             case Absent ignored -> true;
             case AbsentOverTime ignored -> true;

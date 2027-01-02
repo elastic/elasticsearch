@@ -36,6 +36,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.lucene.search.cost.AutomatonQueryCostEstimator;
+import org.elasticsearch.lucene.search.cost.LongBitSetCost;
 import org.elasticsearch.lucene.util.automaton.CircuitBreakingOperations;
 import org.elasticsearch.lucene.util.automaton.CircuitBreakingRegExp;
 import org.elasticsearch.search.DocValueFormat;
@@ -51,6 +52,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
+import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 
 /**
@@ -257,16 +259,38 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
         }
     }
 
+    /**
+     * The breaker label for the accepted global ordinals an aggregator keeps, one bit per distinct value of the field. See
+     * {@link #convertToOrdinalsFilter(DocValueFormat, AggregationContext)}.
+     */
+    public static final String ACCEPTED_ORDINALS_LABEL = "terms-include-exclude";
+
     public abstract static class OrdinalsFilter extends Filter {
+        private final LongConsumer chargeRetained;
+
+        private OrdinalsFilter(LongConsumer chargeRetained) {
+            this.chargeRetained = chargeRetained;
+        }
+
+        /** A set of one bit per global ordinal for the caller to keep, charged before it is allocated. */
+        final LongBitSet newRetainedBitSet(long numBits) {
+            chargeRetained.accept(LongBitSetCost.bytes(numBits));
+            return new LongBitSet(numBits);
+        }
+
         public abstract LongBitSet acceptedGlobalOrdinals(SortedSetDocValues globalOrdinals) throws IOException;
     }
 
     class PartitionedOrdinalsFilter extends OrdinalsFilter {
 
+        private PartitionedOrdinalsFilter(LongConsumer chargeRetained) {
+            super(chargeRetained);
+        }
+
         @Override
         public LongBitSet acceptedGlobalOrdinals(SortedSetDocValues globalOrdinals) throws IOException {
             final long numOrds = globalOrdinals.getValueCount();
-            final LongBitSet acceptedGlobalOrdinals = new LongBitSet(numOrds);
+            final LongBitSet acceptedGlobalOrdinals = newRetainedBitSet(numOrds);
             final TermsEnum termEnum = globalOrdinals.termsEnum();
 
             BytesRef term = termEnum.next();
@@ -288,8 +312,22 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
         private final CompiledAutomaton compiled;
         private final SortedSet<BytesRef> valids;
         private final SortedSet<BytesRef> invalids;
+        private final CircuitBreaker breaker;
 
-        private SetAndRegexOrdinalsFilter(DocValueFormat format, int maxRegexLength, CircuitBreaker breaker) {
+        /**
+         * The two accounting arguments cover memory with different lifetimes, though both end up on the request breaker:
+         * <ul>
+         * <li>{@code breaker} holds what is garbage before the build returns: the regex compilation steps here, and the second bit set
+         *     that {@link #acceptedGlobalOrdinals} ANDs with the value list's. Each one is released in a {@code finally} by the
+         *     code that made it.
+         * <li>{@code chargeRetained} is charged with the bit set {@link #acceptedGlobalOrdinals} returns, which the aggregator keeps
+         *     after the filter is gone; with {@link #convertToOrdinalsFilter(DocValueFormat, AggregationContext)} the search context
+         *     releases it when it closes.
+         * </ul>
+         */
+        private SetAndRegexOrdinalsFilter(DocValueFormat format, int maxRegexLength, CircuitBreaker breaker, LongConsumer chargeRetained) {
+            super(chargeRetained);
+            this.breaker = breaker;
             Automaton automaton = toAutomaton(maxRegexLength, breaker);
             this.compiled = automaton == null ? null : reserving(automaton, breaker, () -> new CompiledAutomaton(automaton));
             this.valids = parseForDocValues(includeValues, format);
@@ -303,9 +341,10 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
          */
         @Override
         public LongBitSet acceptedGlobalOrdinals(SortedSetDocValues globalOrdinals) throws IOException {
+            final long valueCount = globalOrdinals.getValueCount();
             LongBitSet acceptedGlobalOrdinals = null;
             if (valids != null) {
-                acceptedGlobalOrdinals = new LongBitSet(globalOrdinals.getValueCount());
+                acceptedGlobalOrdinals = newRetainedBitSet(valueCount);
                 for (BytesRef term : valids) {
                     long ord = globalOrdinals.lookupTerm(term);
                     if (ord >= 0) {
@@ -315,24 +354,25 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
             }
 
             if (compiled != null) {
-                LongBitSet automatonGlobalOrdinals = new LongBitSet(globalOrdinals.getValueCount());
-                TermsEnum globalTermsEnum;
-                Terms globalTerms = new DocValuesTerms(globalOrdinals);
-                // TODO: specialize based on compiled.type: for ALL and prefixes (sinkState >= 0 ) we can avoid i/o and just set bits.
-                globalTermsEnum = compiled.getTermsEnum(globalTerms);
-                for (BytesRef term = globalTermsEnum.next(); term != null; term = globalTermsEnum.next()) {
-                    automatonGlobalOrdinals.set(globalTermsEnum.ord());
-                }
-
                 if (acceptedGlobalOrdinals == null) {
-                    acceptedGlobalOrdinals = automatonGlobalOrdinals;
+                    acceptedGlobalOrdinals = newRetainedBitSet(valueCount);
+                    setAutomatonOrdinals(globalOrdinals, acceptedGlobalOrdinals);
                 } else {
-                    acceptedGlobalOrdinals.and(automatonGlobalOrdinals);
+                    // This is temporary charge for the additional bit set, released in a `finally` once we're done with it.
+                    long bytes = LongBitSetCost.bytes(valueCount);
+                    breaker.addEstimateBytesAndMaybeBreak(bytes, ACCEPTED_ORDINALS_LABEL);
+                    try {
+                        LongBitSet automatonGlobalOrdinals = new LongBitSet(valueCount);
+                        setAutomatonOrdinals(globalOrdinals, automatonGlobalOrdinals);
+                        acceptedGlobalOrdinals.and(automatonGlobalOrdinals);
+                    } finally {
+                        breaker.addWithoutBreaking(-bytes, ACCEPTED_ORDINALS_LABEL);
+                    }
                 }
             }
 
             if (acceptedGlobalOrdinals == null) {
-                acceptedGlobalOrdinals = new LongBitSet(globalOrdinals.getValueCount());
+                acceptedGlobalOrdinals = newRetainedBitSet(valueCount);
                 if (acceptedGlobalOrdinals.length() > 0) {
                     // default to all terms being acceptable
                     acceptedGlobalOrdinals.set(0, acceptedGlobalOrdinals.length());
@@ -348,6 +388,15 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
                 }
             }
             return acceptedGlobalOrdinals;
+        }
+
+        private void setAutomatonOrdinals(SortedSetDocValues globalOrdinals, LongBitSet bits) throws IOException {
+            Terms globalTerms = new DocValuesTerms(globalOrdinals);
+            // TODO: specialize based on compiled.type: for ALL and prefixes (sinkState >= 0 ) we can avoid i/o and just set bits.
+            TermsEnum globalTermsEnum = compiled.getTermsEnum(globalTerms);
+            for (BytesRef term = globalTermsEnum.next(); term != null; term = globalTermsEnum.next()) {
+                bits.set(globalTermsEnum.ord());
+            }
         }
     }
 
@@ -710,22 +759,35 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
 
     /**
      * @param maxRegexLength the index's {@link IndexSettings#MAX_REGEX_LENGTH_SETTING}; see {@link #convertToStringFilter}
-     * @param breaker        see {@link #convertToStringFilter}
+     * @param breaker        see {@link #convertToStringFilter}; also holds, while the accepted ordinals are built, the second bit set
+     *                       that a value list and a pattern need together
+     * @param chargeRetained charged with the size of each accepted ordinals bit set before it is allocated, since the caller keeps it
      */
-    public OrdinalsFilter convertToOrdinalsFilter(DocValueFormat format, int maxRegexLength, CircuitBreaker breaker) {
+    public OrdinalsFilter convertToOrdinalsFilter(
+        DocValueFormat format,
+        int maxRegexLength,
+        CircuitBreaker breaker,
+        LongConsumer chargeRetained
+    ) {
         if (isPartitionBased()) {
-            return new PartitionedOrdinalsFilter();
+            return new PartitionedOrdinalsFilter(chargeRetained);
         }
 
-        return new SetAndRegexOrdinalsFilter(format, maxRegexLength, breaker);
+        return new SetAndRegexOrdinalsFilter(format, maxRegexLength, breaker, chargeRetained);
     }
 
     /**
-     * As {@link #convertToOrdinalsFilter(DocValueFormat, int, CircuitBreaker)} with the index's limit and the request breaker.
-     * Nothing is charged past the build: the compiled pattern is dropped once the accepted ordinals are computed.
+     * As {@link #convertToOrdinalsFilter(DocValueFormat, int, CircuitBreaker, LongConsumer)} with the index's limit and the request
+     * breaker. The accepted ordinals are kept by the aggregator for the rest of the request, so they are charged under
+     * {@link #ACCEPTED_ORDINALS_LABEL} and released with the search context. The compiled pattern is dropped once they are built.
      */
     public OrdinalsFilter convertToOrdinalsFilter(DocValueFormat format, AggregationContext context) {
-        return convertToOrdinalsFilter(format, context.getIndexSettings().getMaxRegexLength(), context.breaker());
+        return convertToOrdinalsFilter(
+            format,
+            context.getIndexSettings().getMaxRegexLength(),
+            context.breaker(),
+            bytes -> context.addCircuitBreakerMemory(bytes, ACCEPTED_ORDINALS_LABEL)
+        );
     }
 
     public LongFilter convertToLongFilter(DocValueFormat format) {

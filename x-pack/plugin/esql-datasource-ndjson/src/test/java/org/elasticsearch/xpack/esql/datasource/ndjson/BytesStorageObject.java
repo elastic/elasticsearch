@@ -64,6 +64,11 @@ public class BytesStorageObject extends AbstractTestStorageObject {
     }
 
     @Override
+    public long knownLength() {
+        return length;
+    }
+
+    @Override
     public Instant lastModified() throws IOException {
         return Instant.now();
     }

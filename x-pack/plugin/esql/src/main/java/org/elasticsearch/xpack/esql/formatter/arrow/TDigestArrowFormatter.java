@@ -12,19 +12,17 @@ import org.apache.arrow.vector.ipc.message.ArrowFieldNode;
 import org.apache.arrow.vector.types.Types;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
-import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.DoubleBlock;
+import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.TDigestBlock;
-import org.elasticsearch.compute.data.TDigestHolder;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.xpack.core.analytics.mapper.EncodedTDigest;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.io.IOException;
-import java.util.BitSet;
 import java.util.List;
-import java.util.function.ToDoubleFunction;
 
 /**
  * Conversion of TDigestBlocks to an Arrow struct
@@ -38,10 +36,12 @@ import java.util.function.ToDoubleFunction;
  * T-Digests are always single-valued, so columns of this type are never encoded as Arrow lists.
  */
 class TDigestArrowFormatter extends BlockArrowFormatter {
+    private final ScalarArrowFormatters.AsFloat64 doubleFormatter;
     private final DataType esqlType;
 
-    TDigestArrowFormatter(DataType esqlType) {
-        super(esqlType, Types.MinorType.STRUCT);
+    TDigestArrowFormatter(ArrowResponseState state, DataType esqlType) {
+        super(state, esqlType, Types.MinorType.STRUCT);
+        this.doubleFormatter = new ScalarArrowFormatters.AsFloat64(state, DataType.DOUBLE);
         this.esqlType = esqlType;
     }
 
@@ -78,101 +78,78 @@ class TDigestArrowFormatter extends BlockArrowFormatter {
         assert asList == false : "tdigest columns cannot be encoded as Arrow lists";
         TDigestBlock block = (TDigestBlock) b;
         int positions = block.getPositionCount();
-        int[] offsets = centroidOffsets(block);
-        int centroids = offsets[positions];
-        int minAbsent = absentCount(block, TDigestHolder::getMin);
-        int maxAbsent = absentCount(block, TDigestHolder::getMax);
-        int sumAbsent = absentCount(block, TDigestHolder::getSum);
+        IntVector offsets = centroidOffsets(block, releasables);
+        int centroids = offsets.getInt(positions);
 
-        nodes.add(new ArrowFieldNode(positions, block.nullValuesCount())); // struct
-        nodes.add(new ArrowFieldNode(positions, minAbsent)); // min
-        nodes.add(new ArrowFieldNode(positions, maxAbsent)); // max
-        nodes.add(new ArrowFieldNode(positions, sumAbsent)); // sum
+        // Struct node and validity
+        nodes.add(new ArrowFieldNode(positions, block.nullValuesCount()));
+        accumulateVectorValidity(bufs, bufWriters, block, false);
+
+        // min, max, sum: backing sub-blocks are 1:1 with positions on single-valued TDigestBlock (and ConstantNullBlock)
+        convertDoubleChild(block.getMinBlock(), positions, nodes, bufs, bufWriters, releasables);
+        convertDoubleChild(block.getMaxBlock(), positions, nodes, bufs, bufWriters, releasables);
+        convertDoubleChild(block.getSumBlock(), positions, nodes, bufs, bufWriters, releasables);
+
+        // centroids and counts list nodes and buffers
         nodes.add(new ArrowFieldNode(positions, 0)); // centroids list
         nodes.add(new ArrowFieldNode(centroids, 0)); // centroids values
         nodes.add(new ArrowFieldNode(positions, 0)); // counts list
         nodes.add(new ArrowFieldNode(centroids, 0)); // counts values
-
-        // Struct validity
-        accumulateVectorValidity(bufs, bufWriters, block, false);
-
-        addDoubleChild(bufs, bufWriters, block, TDigestHolder::getMin, minAbsent);
-        addDoubleChild(bufs, bufWriters, block, TDigestHolder::getMax, maxAbsent);
-        addDoubleChild(bufs, bufWriters, block, TDigestHolder::getSum, sumAbsent);
 
         addListChild(bufs, bufWriters, block, offsets, Double.BYTES, (out, it) -> out.writeDoubleLE(it.currentMean()));
         addListChild(bufs, bufWriters, block, offsets, Long.BYTES, (out, it) -> out.writeLongLE(it.currentCount()));
     }
 
     /**
-     * Offsets of each position's centroids in the list values, {@code positionCount + 1} entries. Null digests have no centroids.
+     * Converts a nullable {@code float64} child ({@code min}, {@code max}, or {@code sum}) backed by a
+     * {@link TDigestBlock} sub-block.
+     * <p>
+     * T-Digest columns are single-valued (enforced by {@link #isMultivalued}), so each sub-block has one position per
+     * parent position and can be delegated directly to {@link ScalarArrowFormatters.AsFloat64}.
      */
-    private static int[] centroidOffsets(TDigestBlock block) {
-        int positions = block.getPositionCount();
-        int[] offsets = new int[positions + 1];
-        TDigestHolder scratch = new TDigestHolder();
-        long total = 0;
-        for (int position = 0; position < positions; position++) {
-            if (block.isNull(position) == false) {
-                total += block.getTDigestHolder(block.getFirstValueIndex(position), scratch).centroidCount();
-            }
-            offsets[position + 1] = Math.toIntExact(total);
-        }
-        return offsets;
-    }
-
-    /** The value of a float64 child at a position, {@code NaN} if the digest is null or doesn't have that value. */
-    private static double childValue(TDigestBlock block, int position, ToDoubleFunction<TDigestHolder> getter, TDigestHolder scratch) {
-        if (block.isNull(position)) {
-            return Double.NaN;
-        }
-        return getter.applyAsDouble(block.getTDigestHolder(block.getFirstValueIndex(position), scratch));
-    }
-
-    private static int absentCount(TDigestBlock block, ToDoubleFunction<TDigestHolder> getter) {
-        TDigestHolder scratch = new TDigestHolder();
-        int count = 0;
-        for (int position = 0; position < block.getPositionCount(); position++) {
-            if (Double.isNaN(childValue(block, position, getter, scratch))) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    /** A nullable float64 child: absent values are null, with a zero placeholder in the values buffer. */
-    private static void addDoubleChild(
+    private void convertDoubleChild(
+        DoubleBlock childBlock,
+        int expectedPositions,
+        List<ArrowFieldNode> nodes,
         List<ArrowBuf> bufs,
         List<BufWriter> bufWriters,
-        TDigestBlock block,
-        ToDoubleFunction<TDigestHolder> getter,
-        int absentCount
+        List<Releasable> releasables
     ) {
-        int positions = block.getPositionCount();
-        if (absentCount == 0) {
-            addEmptyValidity(bufs, bufWriters);
-        } else {
-            bufs.add(dummyArrowBuf(bitSetLength(positions)));
-            bufWriters.add(out -> {
-                TDigestHolder scratch = new TDigestHolder();
-                BitSet bits = new BitSet(positions);
-                for (int position = 0; position < positions; position++) {
-                    if (Double.isNaN(childValue(block, position, getter, scratch)) == false) {
-                        bits.set(position);
-                    }
-                }
-                return writeBitSet(out, bits, positions);
-            });
+        if (childBlock.getPositionCount() != expectedPositions) {
+            throw new IllegalStateException(
+                "Expected tdigest sub-block with [" + expectedPositions + "] positions, got [" + childBlock.getPositionCount() + "]"
+            );
         }
-        bufs.add(dummyArrowBuf((long) positions * Double.BYTES));
-        bufWriters.add(out -> {
-            TDigestHolder scratch = new TDigestHolder();
+        doubleFormatter.convert(childBlock, false, nodes, bufs, bufWriters, releasables);
+    }
+
+    /**
+     * Offsets of each position's centroids in the list values, {@code positionCount + 1} entries. Null digests have no centroids.
+     */
+    private static IntVector centroidOffsets(TDigestBlock block, List<Releasable> releasables) {
+        int positions = block.getPositionCount();
+        IntVector offsets;
+        if (block.areAllValuesNull()) {
+            offsets = block.blockFactory().newConstantIntVector(0, positions + 1);
+            releasables.add(offsets);
+            return offsets;
+        }
+        // Counting the centroids decodes the digests, which is costly, so offsets are kept to share them between buffers. They are
+        // in a vector so that the circuit breaker accounts for the memory they use.
+        try (IntVector.Builder builder = block.blockFactory().newIntVectorBuilder(positions + 1)) {
+            EncodedTDigest scratch = new EncodedTDigest();
+            long total = 0;
+            builder.appendInt(0);
             for (int position = 0; position < positions; position++) {
-                double value = childValue(block, position, getter, scratch);
-                out.writeDoubleLE(Double.isNaN(value) ? 0 : value);
+                if (block.isNull(position) == false) {
+                    total += block.getEncodedTDigest(block.getFirstValueIndex(position), scratch).centroidCount();
+                }
+                builder.appendInt(Math.toIntExact(total));
             }
-            return (long) positions * Double.BYTES;
-        });
+            offsets = builder.build();
+        }
+        releasables.add(offsets);
+        return offsets;
     }
 
     @FunctionalInterface
@@ -181,29 +158,26 @@ class TDigestArrowFormatter extends BlockArrowFormatter {
     }
 
     /** A non-nullable list child: no validity buffers (null digests are empty lists), offsets, then the values. */
-    private static void addListChild(
+    private void addListChild(
         List<ArrowBuf> bufs,
         List<BufWriter> bufWriters,
         TDigestBlock block,
-        int[] offsets,
+        IntVector offsets,
         int itemBytes,
         CentroidWriter itemWriter
     ) {
         int positions = block.getPositionCount();
         addNonNullableListBuffers(bufs, bufWriters, offsets, itemBytes, out -> {
-            TDigestHolder scratch = new TDigestHolder();
-            EncodedTDigest decoder = new EncodedTDigest();
+            if (block.areAllValuesNull()) {
+                return 0L;
+            }
+            EncodedTDigest scratch = new EncodedTDigest();
             long bytes = 0;
             for (int position = 0; position < positions; position++) {
                 if (block.isNull(position)) {
                     continue;
                 }
-                BytesRef encoded = block.getTDigestHolder(block.getFirstValueIndex(position), scratch).getEncodedDigest();
-                if (encoded.length == 0) {
-                    continue;
-                }
-                decoder.reset(encoded);
-                var it = decoder.centroidIterator();
+                var it = block.getEncodedTDigest(block.getFirstValueIndex(position), scratch).centroidIterator();
                 while (it.next()) {
                     itemWriter.write(out, it);
                     bytes += itemBytes;

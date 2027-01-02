@@ -92,16 +92,6 @@ setup:
           mappings:
             dynamic: flattened
 
-  # A component template is validated with its own settings only, so without a strict columnar index.mode it is rejected when saved.
-  - do:
-      catch: /dynamic \[flattened\] is only supported in strict columnar mode/
-      cluster.put_component_template:
-        name: dynamic-flattened-component
-        body:
-          template:
-            mappings:
-              dynamic: flattened
-
 ---
 "an index template carries dynamic flattened to the indices it creates":
   # An index template is validated with its settings and mappings together, so it may set dynamic: flattened next to a strict columnar

@@ -33,12 +33,7 @@ import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvFormatReader;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
@@ -46,6 +41,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.StatsCapturingIterator;
 import org.elasticsearch.xpack.esql.datasources.cache.StripeStatsHarvester;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.BufferingPageIterator;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -70,6 +66,7 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -87,12 +84,14 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 public class ParallelParsingCoordinatorTests extends ESTestCase {
 
-    private static final List<Attribute> SCHEMA = List.of(
-        new FieldAttribute(Source.EMPTY, "line", new EsField("line", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE))
-    );
+    private static final List<DatasetField> SCHEMA = List.of(datasetColumn("line", DataType.KEYWORD, true));
 
     public void testComputeSegmentsSimple() throws IOException {
         String content = "line1\nline2\nline3\nline4\nline5\nline6\n";
@@ -425,14 +424,11 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Regression guard: {@link ParallelParsingCoordinator#computeSegments} opens a range stream for each nominal
-     * split probe and reads only enough bytes to find the next record boundary. Whether it then aborts the stream
-     * or drains the rest of the window first depends on how much of the window is left to transfer, which
-     * {@link RecordBoundaryProbe#MAX_DRAIN_BYTES} bounds. This fixture's rows are short, so a probe leaves nearly
-     * all of a full-width window behind it and every probe must call {@link StorageObject#abortStream}: draining
-     * here would transfer a large fraction of the file to place a handful of boundaries.
+     * Proves {@link ParallelParsingCoordinator#computeSegments} on a pooled remote backend opens each short-row
+     * probe at {@link RecordBoundaryProbe#INITIAL_ADVANCING_PROBE_WINDOW} (128 KiB) and drains cleanly without
+     * aborting the underlying stream.
      */
-    public void testComputeSegmentsDoesNotDrainStream() throws IOException {
+    public void testComputeSegmentsShortRecordDrainsAtInitialWindow() throws IOException {
         BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
 
         StringBuilder csv = new StringBuilder("id,name\n");
@@ -443,7 +439,15 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         long fileLength = payload.length;
 
         DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
-        StorageObject object = DrainSimulatingStorageObject.create(payload, tracking);
+        StorageObject delegate = DrainSimulatingStorageObject.create(payload, tracking);
+        List<Long> openedLengths = new ArrayList<>();
+        StorageObject object = new RangeStorageObject(delegate, 0, fileLength) {
+            @Override
+            public InputStream newStream(long position, long length) throws IOException {
+                openedLengths.add(length);
+                return super.newStream(position, length);
+            }
+        };
 
         // Plain mode: the drain contract is format-agnostic, but computeSegments now refuses non-strided
         // splitters (default/quoted CSV), which are read whole-file instead. Plain CSV keeps strided probing.
@@ -456,24 +460,322 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
             csvReader.minimumSegmentSize()
         );
 
-        long stride = Math.max(fileLength / 4, csvReader.minimumSegmentSize());
+        assertThat("expected multiple parse segments", segments.size(), Matchers.greaterThan(1));
         assertThat(
-            "a probe here must be left with more than the drain threshold to transfer, or it is no longer testing the abort path",
-            RecordBoundaryProbe.probeWindow(
-                stride,
-                fileLength,
+            "expected at least one probe open per emitted boundary",
+            openedLengths.size(),
+            Matchers.greaterThanOrEqualTo(segments.size() - 1)
+        );
+        for (long opened : openedLengths) {
+            assertEquals(
+                "short-row remote probe must open INITIAL_ADVANCING_PROBE_WINDOW",
+                RecordBoundaryProbe.INITIAL_ADVANCING_PROBE_WINDOW,
+                opened
+            );
+        }
+        assertEquals("short-row remote probes at MAX_DRAIN_BYTES must drain rather than abort", 0, tracking.abortCalls.get());
+        assertThat(
+            "short-row segment probes must consume at most INITIAL_ADVANCING_PROBE_WINDOW per probe; consumed "
+                + tracking.bytesConsumed.get()
+                + " of "
+                + fileLength
+                + " bytes across "
+                + openedLengths.size()
+                + " probes",
+            tracking.bytesConsumed.get(),
+            Matchers.lessThanOrEqualTo((long) openedLengths.size() * RecordBoundaryProbe.INITIAL_ADVANCING_PROBE_WINDOW)
+        );
+    }
+
+    /**
+     * Proves local {@code file://} probes skip the {@link RecordBoundaryProbe#MAX_DRAIN_BYTES} drain and
+     * read only the splitter's 8 KiB buffer, while pooled remote schemes still drain for connection reuse.
+     */
+    public void testAdvancingBoundariesLocalFileDoesNotDrainPastSplitterBuffer() throws IOException {
+        StringBuilder csv = new StringBuilder("id,val,tag\n");
+        long row = 0L;
+        while (csv.length() < 5 * 1024 * 1024) {
+            csv.append(row).append(',').append(row * 3L).append(',').append(row % 97L).append('\n');
+            row++;
+        }
+        byte[] payload = csv.toString().getBytes(StandardCharsets.UTF_8);
+        AtomicLong bytesRead = new AtomicLong();
+        List<Long> openedLengths = new ArrayList<>();
+        StoragePath localPath = StoragePath.of("file:///tmp/test.csv");
+        StorageObject localObject = new AbstractTestStorageObject() {
+            @Override
+            public InputStream newStream() {
+                return newStream(0, payload.length);
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                openedLengths.add(length);
+                InputStream in = new ByteArrayInputStream(payload, (int) position, (int) length);
+                return new InputStream() {
+                    @Override
+                    public int read() throws IOException {
+                        int b = in.read();
+                        if (b >= 0) {
+                            bytesRead.incrementAndGet();
+                        }
+                        return b;
+                    }
+
+                    @Override
+                    public int read(byte[] b, int off, int len) throws IOException {
+                        int n = in.read(b, off, len);
+                        if (n > 0) {
+                            bytesRead.addAndGet(n);
+                        }
+                        return n;
+                    }
+                };
+            }
+
+            @Override
+            public long length() {
+                return payload.length;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return localPath;
+            }
+        };
+
+        assertFalse(RecordBoundaryProbe.drainsForConnectionReuse(localObject));
+        DrainSimulatingStorageObject.Tracking s3Tracking = new DrainSimulatingStorageObject.Tracking();
+        assertTrue(RecordBoundaryProbe.drainsForConnectionReuse(DrainSimulatingStorageObject.create(payload, s3Tracking)));
+
+        BlockFactory bf = blockFactory();
+        SegmentableFormatReader csvReader = (SegmentableFormatReader) new CsvFormatReader(bf).withConfig(Map.of("mode", "plain"));
+        List<Long> boundaries = RecordBoundaryProbe.advancingBoundaries(
+            csvReader.recordSplitter(SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES),
+            localObject,
+            payload.length,
+            1024L * 1024L,
+            csvReader.minimumSegmentSize(),
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            RecordBoundaryProbe.READ_CANCELLED_MESSAGE
+        );
+        int probes = boundaries.size() - 1;
+        assertThat("expected multiple boundary probes", probes, Matchers.greaterThanOrEqualTo(2));
+        assertEquals(probes, openedLengths.size());
+        for (int i = 0; i < openedLengths.size(); i++) {
+            long expectedPos = (i + 1L) * 1024L * 1024L;
+            long expectedWindow = RecordBoundaryProbe.probeWindow(
+                expectedPos,
+                payload.length,
                 SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
                 SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES
-            ),
-            Matchers.greaterThan(RecordBoundaryProbe.MAX_DRAIN_BYTES)
-        );
-        assertThat("expected multiple parse segments", segments.size(), Matchers.greaterThan(1));
-        assertTrue("each segment probe must abort the underlying stream", tracking.abortCalls.get() >= segments.size() - 1);
+            );
+            assertEquals("local file probe should not cap window to drain threshold", expectedWindow, openedLengths.get(i).longValue());
+        }
         assertThat(
-            "segment probes must not drain the range streams; consumed " + tracking.bytesConsumed.get() + " of " + fileLength + " bytes",
-            tracking.bytesConsumed.get(),
-            Matchers.lessThan(fileLength / 2)
+            "local file probes must stop at the splitter's 8 KiB buffer instead of draining 128 KiB; read "
+                + bytesRead.get()
+                + " bytes across "
+                + probes
+                + " probes",
+            bytesRead.get(),
+            Matchers.lessThanOrEqualTo((long) probes * 8L * 1024L)
         );
+    }
+
+    /**
+     * Proves {@link RecordBoundaryProbe#advancingBoundaries} starts at {@link RecordBoundaryProbe#MAX_DRAIN_BYTES}
+     * (128 KiB) rather than requesting the full {@code maxRecordBytes} (1 MiB) per boundary on typical short-row CSVs.
+     */
+    public void testAdvancingBoundariesSmallProbeBytesOn25MiBCsv() throws IOException {
+        StringBuilder csv = new StringBuilder("id,val,tag\n");
+        long row = 0L;
+        while (csv.length() < 25 * 1024 * 1024) {
+            csv.append(row).append(',').append(row * 3L).append(',').append(row % 97L).append('\n');
+            row++;
+        }
+        byte[] payload = csv.toString().getBytes(StandardCharsets.UTF_8);
+        AtomicLong requestedBytes = new AtomicLong();
+        StorageObject object = new InMemoryStorageObject(payload) {
+            @Override
+            public InputStream newStream(long position, long length) {
+                requestedBytes.addAndGet(length);
+                return super.newStream(position, length);
+            }
+        };
+        BlockFactory bf = blockFactory();
+        SegmentableFormatReader csvReader = (SegmentableFormatReader) new CsvFormatReader(bf).withConfig(Map.of("mode", "plain"));
+        List<Long> boundaries = RecordBoundaryProbe.advancingBoundaries(
+            csvReader.recordSplitter(SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES),
+            object,
+            payload.length,
+            2L * 1024 * 1024,
+            csvReader.minimumSegmentSize(),
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            RecordBoundaryProbe.READ_CANCELLED_MESSAGE
+        );
+        int probes = boundaries.size() - 1;
+        assertEquals(12, probes);
+        long maxExpectedBytes = (long) probes * RecordBoundaryProbe.MAX_DRAIN_BYTES;
+        assertThat(
+            "expected <= MAX_DRAIN_BYTES requested per probe for short CSV rows, got "
+                + requestedBytes.get()
+                + " bytes across "
+                + probes
+                + " probes",
+            requestedBytes.get(),
+            Matchers.lessThanOrEqualTo(maxExpectedBytes)
+        );
+    }
+
+    /**
+     * Proves short-record probes started at {@link RecordBoundaryProbe#MAX_DRAIN_BYTES} drain cleanly for
+     * connection reuse instead of aborting the underlying stream.
+     */
+    public void testAdvancingBoundariesShortRecordDrainsWithoutAbort() throws IOException {
+        StringBuilder csv = new StringBuilder("id,val,tag\n");
+        long row = 0L;
+        while (csv.length() < 5 * 1024 * 1024) {
+            csv.append(row).append(',').append(row * 3L).append(',').append(row % 97L).append('\n');
+            row++;
+        }
+        byte[] payload = csv.toString().getBytes(StandardCharsets.UTF_8);
+        DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
+        StorageObject object = DrainSimulatingStorageObject.create(payload, tracking);
+        BlockFactory bf = blockFactory();
+        SegmentableFormatReader csvReader = (SegmentableFormatReader) new CsvFormatReader(bf).withConfig(Map.of("mode", "plain"));
+        List<Long> boundaries = RecordBoundaryProbe.advancingBoundaries(
+            csvReader.recordSplitter(SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES),
+            object,
+            payload.length,
+            1024L * 1024L,
+            csvReader.minimumSegmentSize(),
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            RecordBoundaryProbe.READ_CANCELLED_MESSAGE
+        );
+        int probes = boundaries.size() - 1;
+        assertThat("expected multiple boundary probes", probes, Matchers.greaterThanOrEqualTo(2));
+        assertEquals("short-row probes at MAX_DRAIN_BYTES must drain rather than abort", 0, tracking.abortCalls.get());
+        assertThat(tracking.bytesConsumed.get(), Matchers.lessThanOrEqualTo((long) probes * RecordBoundaryProbe.MAX_DRAIN_BYTES));
+    }
+
+    /**
+     * Proves geometric window growth in {@link RecordBoundaryProbe#advancingBoundaries} still finds
+     * boundaries past records wider than the initial {@link RecordBoundaryProbe#MAX_DRAIN_BYTES} (128 KiB) probe window.
+     */
+    public void testAdvancingBoundariesGrowsWindowForWideRecord() throws IOException {
+        StringBuilder csv = new StringBuilder("id,pad\n");
+        String widePad = "x".repeat(200 * 1024);
+        long row = 0L;
+        while (csv.length() < 5 * 1024 * 1024) {
+            csv.append(row++).append(',').append(widePad).append('\n');
+        }
+        byte[] payload = csv.toString().getBytes(StandardCharsets.UTF_8);
+        DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
+        StorageObject object = DrainSimulatingStorageObject.create(payload, tracking);
+        BlockFactory bf = blockFactory();
+        SegmentableFormatReader csvReader = (SegmentableFormatReader) new CsvFormatReader(bf).withConfig(Map.of("mode", "plain"));
+        List<Long> boundaries = RecordBoundaryProbe.advancingBoundaries(
+            csvReader.recordSplitter(SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES),
+            object,
+            payload.length,
+            1024L * 1024L,
+            csvReader.minimumSegmentSize(),
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            RecordBoundaryProbe.READ_CANCELLED_MESSAGE
+        );
+        assertThat(boundaries.size(), Matchers.greaterThanOrEqualTo(3));
+        for (int i = 1; i < boundaries.size(); i++) {
+            assertEquals("boundary must immediately follow newline", '\n', payload[boundaries.get(i).intValue() - 1]);
+        }
+    }
+
+    /**
+     * Proves a CRLF split across the initial {@link RecordBoundaryProbe#MAX_DRAIN_BYTES} (128 KiB) window edge
+     * retries with a doubled window and cuts after LF rather than splitting between CR and LF.
+     */
+    public void testAdvancingBoundariesCrlfSplitAtInitialWindowEdge() throws IOException {
+        long stride = 1024L * 1024L;
+        int fileLength = 2 * 1024 * 1024 + 512 * 1024;
+        byte[] payload = new byte[fileLength];
+        Arrays.fill(payload, (byte) 'a');
+        int crIndex = (int) (stride + RecordBoundaryProbe.INITIAL_ADVANCING_PROBE_WINDOW - 1);
+        payload[crIndex] = '\r';
+        payload[crIndex + 1] = '\n';
+        List<Long> getLengths = new ArrayList<>();
+        StorageObject object = new InMemoryStorageObject(payload) {
+            @Override
+            public InputStream newStream(long position, long length) {
+                getLengths.add(length);
+                return super.newStream(position, length);
+            }
+        };
+        BlockFactory bf = blockFactory();
+        SegmentableFormatReader csvReader = (SegmentableFormatReader) new CsvFormatReader(bf).withConfig(Map.of("mode", "plain"));
+        List<Long> boundaries = RecordBoundaryProbe.advancingBoundaries(
+            csvReader.recordSplitter(SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES),
+            object,
+            payload.length,
+            stride,
+            csvReader.minimumSegmentSize(),
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            RecordBoundaryProbe.READ_CANCELLED_MESSAGE
+        );
+        assertEquals(List.of(0L, crIndex + 2L), boundaries);
+        assertEquals(
+            List.of(RecordBoundaryProbe.INITIAL_ADVANCING_PROBE_WINDOW, RecordBoundaryProbe.INITIAL_ADVANCING_PROBE_WINDOW * 2L),
+            getLengths
+        );
+    }
+
+    /**
+     * Proves geometric window growth issues [128 KiB, 256 KiB, 512 KiB] GETs for a 300 KiB record.
+     */
+    public void testAdvancingBoundariesLongRecordGetCount() throws IOException {
+        long stride = 1024L * 1024L;
+        int fileLength = 2 * 1024 * 1024 + 512 * 1024;
+        byte[] payload = new byte[fileLength];
+        Arrays.fill(payload, (byte) 'x');
+        int lfIndex = (int) stride + 300 * 1024;
+        payload[lfIndex] = '\n';
+        List<Long> getLengths = new ArrayList<>();
+        StorageObject object = new InMemoryStorageObject(payload) {
+            @Override
+            public InputStream newStream(long position, long length) {
+                getLengths.add(length);
+                return super.newStream(position, length);
+            }
+        };
+        BlockFactory bf = blockFactory();
+        SegmentableFormatReader csvReader = (SegmentableFormatReader) new CsvFormatReader(bf).withConfig(Map.of("mode", "plain"));
+        List<Long> boundaries = RecordBoundaryProbe.advancingBoundaries(
+            csvReader.recordSplitter(SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES),
+            object,
+            payload.length,
+            stride,
+            csvReader.minimumSegmentSize(),
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            RecordBoundaryProbe.READ_CANCELLED_MESSAGE
+        );
+        assertEquals(List.of(0L, lfIndex + 1L), boundaries);
+        long init = RecordBoundaryProbe.INITIAL_ADVANCING_PROBE_WINDOW;
+        assertEquals(List.of(init, init * 2L, init * 4L), getLengths);
     }
 
     /**
@@ -754,9 +1056,9 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         String signature = "X-Amz-Signature=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
         String path = "https://bucket.s3.example.com/data/employees.csv?" + signature;
         CountDownLatch leaderRelease = new CountDownLatch(1);
-        CountDownLatch leaderOpened = new CountDownLatch(1);
-        FailingAbortStorageObject obj = new FailingAbortStorageObject(contentBytes, path, leaderRelease, leaderOpened);
-        FirstSegmentStallingReader reader = new FirstSegmentStallingReader(blockFactory(), leaderRelease);
+        CountDownLatch leaderParked = new CountDownLatch(1);
+        FailingAbortStorageObject obj = new FailingAbortStorageObject(contentBytes, path, leaderRelease);
+        FirstSegmentStallingReader reader = new FirstSegmentStallingReader(blockFactory(), leaderRelease, leaderParked);
 
         // Guard: a single-segment file takes the fallback that hands back the reader's own iterator, and the
         // abort this warning sits in never runs.
@@ -804,10 +1106,13 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                 )
             ) {
                 assertTrue("a later segment should produce a page while the leader is parked", it.hasNext());
-                // A page from a later segment says nothing about where the leader got to, and the abort only
-                // has something to fail on once the leader's stream is open. Waiting for that open is what
-                // makes the warning this asserts reachable on every schedule rather than the lucky one.
-                assertTrue("the leading segment never opened its stream", leaderOpened.await(30, TimeUnit.SECONDS));
+                // A page from a later segment says nothing about where the leader got to. Opening its stream is
+                // not enough either: a leader still reading its first batch when the close sets the closed flag
+                // stops on its own and closes its stream itself, and if that close removes the stream before the
+                // abort does, the warning is never logged. A leader parked past that check holds its stream until
+                // the abort closes it or its stall times out, so waiting for the park is what makes the warning
+                // this asserts reachable.
+                assertTrue("the leading segment never parked", leaderParked.await(30, TimeUnit.SECONDS));
             }
             mockLog.assertAllExpectationsMatched();
         } finally {
@@ -1735,8 +2040,7 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     /**
      * Files smaller than {@code 2 * minimumSegmentSize()} fall back to single-threaded reading;
      * the coordinator skips segment computation and forwards the original {@link StorageObject}
-     * directly. Verifies that NDJSON's bumped 4 MiB threshold (Stage 5) actually enforces the
-     * "no parallelism below ~8 MiB" contract documented on {@code minimumSegmentSize()}.
+     * directly.
      */
     public void testFallsBackToSingleThreadedReadWhenFileTooSmall() throws Exception {
         // 64 KiB minimum vs ~21 byte fixture: file is far below `2 * minSegmentSize`, must fall
@@ -1803,10 +2107,9 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * COUNT(*) on a file-leading split already carries the coordinator pin. Execution must not call
-     * {@code metadata()} (CsvFormatReader.metadata opens no-arg {@code newStream()}). File width then
-     * comes from {@code FormatReadContext.readSchema}; this test does not wrap the reader to observe
-     * {@code withSchema} separately.
+     * COUNT(*) on a file-leading split already carries the coordinator pin. Execution must not sample
+     * the object. File width then comes from {@code FormatReadContext.readSchema}; this test does not
+     * wrap the reader to observe {@code withSchema} separately.
      */
     public void testParallelReadEmptyProjectionWithReadSchemaSkipsLeaderMetadata() throws Exception {
         String header = "a,b,c\n";
@@ -1826,10 +2129,10 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
             "payload must exceed 2*minimumSegmentSize so sequential fallback cannot open no-arg newStream",
             bytes.length > 2L * reader.minimumSegmentSize()
         );
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, "a", DataType.INTEGER),
-            new ReferenceAttribute(Source.EMPTY, "b", DataType.INTEGER),
-            new ReferenceAttribute(Source.EMPTY, "c", DataType.INTEGER)
+        List<DatasetField> readSchema = List.of(
+            datasetColumn("a", DataType.INTEGER, false),
+            datasetColumn("b", DataType.INTEGER, false),
+            datasetColumn("c", DataType.INTEGER, false)
         );
 
         ExecutorService exec = Executors.newFixedThreadPool(4);
@@ -1855,7 +2158,8 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                     p.releaseBlocks();
                 }
             }
-            assertEquals("pinned leader must not open no-arg newStream (metadata GET)", 0, obj.noArgOpens());
+            assertEquals("pinned leader must not open an unranged GET", 0, obj.noArgOpens());
+            assertEquals("pinned schema must not open a schema-sample range", 0, obj.sampleRangeOpens());
             assertEquals(expectedRows, rows);
         } finally {
             exec.shutdown();
@@ -1863,8 +2167,8 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Empty {@code List.of()} is a present pin that must still infer: {@code metadata()} /
-     * no-arg {@code newStream()}. File width comes from inference, not width 0.
+     * Empty {@code List.of()} is a present pin that must still infer. The sample is a ranged prefix,
+     * not an unranged GET. File width comes from inference, not width 0.
      */
     public void testParallelReadEmptyProjectionEmptyReadSchemaStillInfersLeaderMetadata() throws Exception {
         String header = "a,b,c\n";
@@ -1908,7 +2212,8 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                     p.releaseBlocks();
                 }
             }
-            assertEquals("empty List.of() pin must still open no-arg newStream (metadata GET)", 1, obj.noArgOpens());
+            assertEquals("schema sample must not open an unranged GET", 0, obj.noArgOpens());
+            assertEquals("empty pin must still open the schema-sample range", 1, obj.sampleRangeOpens());
             assertEquals(expectedRows, rows);
         } finally {
             exec.shutdown();
@@ -2320,6 +2625,449 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
+     * Regression for the 200ms EOF tail sleep in {@code AsReadyParallelIterator.takeNextPage()}.
+     * Sets a 30s per-instance fallback timeout and proves a parked consumer wakes on the EOF signal
+     * comfortably before the fallback timeout rather than sleeping out a poll interval.
+     */
+    public void testAsReadyConsumerWakesOnEofBeforeTimeout() throws Exception {
+        byte[] content = repeatedLines(200);
+        InMemoryStorageObject obj = new InMemoryStorageObject(content);
+        int segmentCount = ParallelParsingCoordinator.computeSegments(new LineFormatReader(blockFactory()), obj, content.length, 4, 1)
+            .size();
+        assertThat("test needs a genuinely multi-segment file", segmentCount, Matchers.greaterThan(1));
+
+        long fallbackTimeoutMs = 30_000L;
+        long wakeBoundMs = 10_000L;
+        int rounds = 3;
+        ExecutorService exec = Executors.newFixedThreadPool(segmentCount);
+        try {
+            for (int r = 0; r < rounds; r++) {
+                CountDownLatch allStarted = new CountDownLatch(segmentCount);
+                CountDownLatch releaseWorkers = new CountDownLatch(1);
+                LineFormatReader reader = new GatedTerminalReader(blockFactory(), allStarted, releaseWorkers, null);
+                CloseableIterator<Page> iter = ParallelParsingCoordinator.parallelReadWithFallbackTimeoutsForTesting(
+                    reader,
+                    obj,
+                    List.of("line"),
+                    50,
+                    segmentCount,
+                    exec,
+                    fallbackTimeoutMs,
+                    fallbackTimeoutMs
+                );
+                Thread consumer = null;
+                try (iter) {
+                    assertTrue("all segments should enter read()", allStarted.await(10, TimeUnit.SECONDS));
+                    AtomicReference<Boolean> hasNextResult = new AtomicReference<>();
+                    AtomicReference<Throwable> consumerError = new AtomicReference<>();
+                    CountDownLatch consumerDone = new CountDownLatch(1);
+                    consumer = new Thread(() -> {
+                        try {
+                            hasNextResult.set(iter.hasNext());
+                        } catch (Throwable t) {
+                            consumerError.set(t);
+                        } finally {
+                            consumerDone.countDown();
+                        }
+                    }, "as-ready-eof-consumer-" + r);
+                    consumer.start();
+                    awaitParkedState(consumer);
+
+                    long releasedAt = System.nanoTime();
+                    releaseWorkers.countDown();
+                    assertTrue("consumer must wake on EOF before fallback timeout", consumerDone.await(wakeBoundMs, TimeUnit.MILLISECONDS));
+                    long wakeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - releasedAt);
+                    assertThat(
+                        "expected EOF signal to wake consumer well before "
+                            + fallbackTimeoutMs
+                            + "ms fallback timeout, took "
+                            + wakeMs
+                            + "ms",
+                        wakeMs,
+                        Matchers.lessThan(wakeBoundMs)
+                    );
+                    assertNull("unexpected consumer error: " + consumerError.get(), consumerError.get());
+                    assertEquals(Boolean.FALSE, hasNextResult.get());
+                } finally {
+                    releaseWorkers.countDown();
+                    joinThread(consumer);
+                }
+            }
+        } finally {
+            exec.shutdown();
+            assertTrue("executor did not terminate", exec.awaitTermination(60, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Proves a consumer parked in {@code AsReadyParallelIterator.takeNextPage()} wakes on worker
+     * failure comfortably before a 30s fallback timeout and surfaces the original failure.
+     */
+    public void testAsReadyConsumerWakesAndSurfacesError() throws Exception {
+        byte[] content = repeatedLines(200);
+        InMemoryStorageObject obj = new InMemoryStorageObject(content);
+        int segmentCount = ParallelParsingCoordinator.computeSegments(new LineFormatReader(blockFactory()), obj, content.length, 4, 1)
+            .size();
+        assertThat("test needs a genuinely multi-segment file", segmentCount, Matchers.greaterThan(1));
+
+        long fallbackTimeoutMs = 30_000L;
+        long wakeBoundMs = 10_000L;
+        CountDownLatch allStarted = new CountDownLatch(segmentCount);
+        CountDownLatch releaseWorkers = new CountDownLatch(1);
+        LineFormatReader reader = new GatedTerminalReader(blockFactory(), allStarted, releaseWorkers, new IOException("boom-wake"));
+
+        ExecutorService exec = Executors.newFixedThreadPool(segmentCount);
+        Thread consumer = null;
+        try {
+            CloseableIterator<Page> iter = ParallelParsingCoordinator.parallelReadWithFallbackTimeoutsForTesting(
+                reader,
+                obj,
+                List.of("line"),
+                50,
+                segmentCount,
+                exec,
+                fallbackTimeoutMs,
+                fallbackTimeoutMs
+            );
+            try (iter) {
+                assertTrue("all segments should enter read()", allStarted.await(10, TimeUnit.SECONDS));
+                AtomicReference<Throwable> consumerError = new AtomicReference<>();
+                CountDownLatch consumerDone = new CountDownLatch(1);
+                consumer = new Thread(() -> {
+                    try {
+                        iter.hasNext();
+                    } catch (Throwable t) {
+                        consumerError.set(t);
+                    } finally {
+                        consumerDone.countDown();
+                    }
+                }, "as-ready-error-consumer");
+                consumer.start();
+                awaitParkedState(consumer);
+
+                long releasedAt = System.nanoTime();
+                releaseWorkers.countDown();
+                assertTrue(
+                    "consumer must wake on worker failure before fallback timeout",
+                    consumerDone.await(wakeBoundMs, TimeUnit.MILLISECONDS)
+                );
+                long wakeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - releasedAt);
+                assertThat(
+                    "expected error signal to wake consumer well before "
+                        + fallbackTimeoutMs
+                        + "ms fallback timeout, took "
+                        + wakeMs
+                        + "ms",
+                    wakeMs,
+                    Matchers.lessThan(wakeBoundMs)
+                );
+                Throwable err = consumerError.get();
+                assertNotNull("consumer must surface worker failure", err);
+                assertThat(err.toString() + " / " + err.getCause(), Matchers.containsString("boom-wake"));
+            }
+        } finally {
+            releaseWorkers.countDown();
+            joinThread(consumer);
+            exec.shutdown();
+            assertTrue("executor did not terminate", exec.awaitTermination(60, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Proves {@code recordError()} signals {@code stateChanged} before calling
+     * {@code abortLiveStreams()}, so a slow or draining sibling {@code InputStream.close()} cannot
+     * stall a parked {@code AsReadyParallelIterator.hasNext()} for its fallback timeout.
+     */
+    public void testAsReadyConsumerWakesBeforeBlockingSiblingAbort() throws Exception {
+        byte[] content = repeatedLines(200);
+        CountDownLatch siblingCloseEntered = new CountDownLatch(1);
+        CountDownLatch releaseSiblingClose = new CountDownLatch(1);
+        CountDownLatch releaseFailure = new CountDownLatch(1);
+        CountDownLatch releaseSiblingWorker = new CountDownLatch(1);
+        AtomicBoolean blockCloses = new AtomicBoolean(false);
+        StorageObject obj = new InMemoryStorageObject(content) {
+            @Override
+            public InputStream newStream(long position, long rangeLength) {
+                InputStream delegate = super.newStream(position, rangeLength);
+                return new InputStream() {
+                    @Override
+                    public int read() throws IOException {
+                        return delegate.read();
+                    }
+
+                    @Override
+                    public int read(byte[] b, int off, int len) throws IOException {
+                        return delegate.read(b, off, len);
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        if (blockCloses.get()) {
+                            siblingCloseEntered.countDown();
+                            try {
+                                releaseSiblingClose.await(30, TimeUnit.SECONDS);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                        delegate.close();
+                    }
+                };
+            }
+        };
+
+        int segmentCount = ParallelParsingCoordinator.computeSegments(new LineFormatReader(blockFactory()), obj, content.length, 4, 1)
+            .size();
+        assertThat("test needs a genuinely multi-segment file", segmentCount, Matchers.greaterThan(1));
+        CountDownLatch siblingStreamsOpened = new CountDownLatch(segmentCount - 1);
+
+        long fallbackTimeoutMs = 30_000L;
+        long wakeBoundMs = 10_000L;
+        LineFormatReader reader = new LineFormatReader(blockFactory()) {
+            @Override
+            public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) throws IOException {
+                if (context.firstSplit()) {
+                    try {
+                        if (releaseFailure.await(30, TimeUnit.SECONDS) == false) {
+                            throw new IOException("failure gate was never released");
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("interrupted waiting for failure gate", e);
+                    }
+                    throw new IOException("boom-sibling-wake");
+                }
+                // Gate every non-first worker until cleanup so no extra segment can reach
+                // finishSegment() and spuriously signal stateChanged while abortLiveStreams blocks.
+                blockCloses.set(true);
+                try (InputStream sibling = object.newStream()) {
+                    siblingStreamsOpened.countDown();
+                    try {
+                        releaseSiblingWorker.await(30, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return new CloseableIterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        return false;
+                    }
+
+                    @Override
+                    public Page next() {
+                        throw new IllegalStateException("unexpected next()");
+                    }
+
+                    @Override
+                    public void close() {}
+                };
+            }
+        };
+
+        ExecutorService exec = Executors.newFixedThreadPool(segmentCount);
+        Thread consumer = null;
+        CloseableIterator<Page> iter = null;
+        try {
+            iter = ParallelParsingCoordinator.parallelReadWithFallbackTimeoutsForTesting(
+                reader,
+                obj,
+                List.of("line"),
+                50,
+                segmentCount,
+                exec,
+                fallbackTimeoutMs,
+                fallbackTimeoutMs
+            );
+            assertTrue("all sibling streams should open and register", siblingStreamsOpened.await(10, TimeUnit.SECONDS));
+
+            CloseableIterator<Page> finalIter = iter;
+            AtomicReference<Throwable> consumerError = new AtomicReference<>();
+            CountDownLatch consumerDone = new CountDownLatch(1);
+            consumer = new Thread(() -> {
+                try {
+                    finalIter.hasNext();
+                } catch (Throwable t) {
+                    consumerError.set(t);
+                } finally {
+                    consumerDone.countDown();
+                }
+            }, "as-ready-sibling-abort-consumer");
+            consumer.start();
+            awaitParkedState(consumer);
+
+            releaseFailure.countDown();
+            assertTrue("abortLiveStreams should block inside sibling close", siblingCloseEntered.await(10, TimeUnit.SECONDS));
+            assertTrue("consumer must wake before blocking sibling close finishes", consumerDone.await(wakeBoundMs, TimeUnit.MILLISECONDS));
+            Throwable err = consumerError.get();
+            assertNotNull("consumer must surface worker failure", err);
+            assertThat(err.toString() + " / " + err.getCause(), Matchers.containsString("boom-sibling-wake"));
+        } finally {
+            releaseFailure.countDown();
+            releaseSiblingClose.countDown();
+            releaseSiblingWorker.countDown();
+            if (iter != null) {
+                iter.close();
+            }
+            joinThread(consumer);
+            exec.shutdown();
+            assertTrue("executor did not terminate", exec.awaitTermination(60, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Proves a consumer parked in {@code AsReadyParallelIterator.takeNextPage()} wakes cleanly on
+     * {@code close()} while workers are still blocked (so EOF cannot satisfy the wake), comfortably
+     * before a 30s fallback timeout.
+     */
+    public void testAsReadyConsumerWakesOnClose() throws Exception {
+        byte[] content = repeatedLines(200);
+        InMemoryStorageObject obj = new InMemoryStorageObject(content);
+        int segmentCount = ParallelParsingCoordinator.computeSegments(new LineFormatReader(blockFactory()), obj, content.length, 4, 1)
+            .size();
+        assertThat("test needs a genuinely multi-segment file", segmentCount, Matchers.greaterThan(1));
+
+        long fallbackTimeoutMs = 30_000L;
+        long wakeBoundMs = 10_000L;
+        CountDownLatch allStarted = new CountDownLatch(segmentCount);
+        CountDownLatch releaseWorkers = new CountDownLatch(1);
+        LineFormatReader reader = new GatedTerminalReader(blockFactory(), allStarted, releaseWorkers, null);
+
+        ExecutorService exec = Executors.newFixedThreadPool(segmentCount);
+        Thread consumer = null;
+        Thread closer = null;
+        try {
+            CloseableIterator<Page> iter = ParallelParsingCoordinator.parallelReadWithFallbackTimeoutsForTesting(
+                reader,
+                obj,
+                List.of("line"),
+                50,
+                segmentCount,
+                exec,
+                fallbackTimeoutMs,
+                fallbackTimeoutMs
+            );
+            assertTrue("all segments should enter read()", allStarted.await(10, TimeUnit.SECONDS));
+            AtomicReference<Boolean> hasNextResult = new AtomicReference<>();
+            AtomicReference<Throwable> consumerError = new AtomicReference<>();
+            CountDownLatch consumerDone = new CountDownLatch(1);
+            consumer = new Thread(() -> {
+                try {
+                    hasNextResult.set(iter.hasNext());
+                } catch (Throwable t) {
+                    consumerError.set(t);
+                } finally {
+                    consumerDone.countDown();
+                }
+            }, "as-ready-close-consumer");
+            consumer.start();
+            awaitParkedState(consumer);
+
+            // Close on a separate thread while workers remain gated, so only close() can wake the consumer.
+            AtomicReference<Throwable> closeError = new AtomicReference<>();
+            long closedAt = System.nanoTime();
+            closer = new Thread(() -> {
+                try {
+                    iter.close();
+                } catch (Throwable t) {
+                    closeError.set(t);
+                }
+            }, "as-ready-close-caller");
+            closer.start();
+            assertTrue("consumer must wake on close while workers remain blocked", consumerDone.await(wakeBoundMs, TimeUnit.MILLISECONDS));
+            long wakeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closedAt);
+            assertThat(
+                "expected close signal to wake consumer well before " + fallbackTimeoutMs + "ms fallback timeout, took " + wakeMs + "ms",
+                wakeMs,
+                Matchers.lessThan(wakeBoundMs)
+            );
+            assertNull("unexpected consumer error on close: " + consumerError.get(), consumerError.get());
+            assertEquals(Boolean.FALSE, hasNextResult.get());
+
+            // Now release gated workers so closer's await on worker completion finishes cleanly.
+            releaseWorkers.countDown();
+            closer.join(10_000L);
+            assertFalse("closer thread did not finish after releasing workers", closer.isAlive());
+            assertNull("unexpected close error: " + closeError.get(), closeError.get());
+        } finally {
+            releaseWorkers.countDown();
+            joinThread(consumer);
+            joinThread(closer);
+            exec.shutdown();
+            assertTrue("executor did not terminate", exec.awaitTermination(60, TimeUnit.SECONDS));
+        }
+    }
+
+    private static void awaitParkedState(Thread thread) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadline) {
+            Thread.State state = thread.getState();
+            if (state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING) {
+                return;
+            }
+            Thread.sleep(1);
+        }
+        fail("expected consumer thread " + thread.getName() + " to park, last state was " + thread.getState());
+    }
+
+    private static void joinThread(Thread thread) throws InterruptedException {
+        if (thread == null || thread.isAlive() == false) {
+            return;
+        }
+        thread.interrupt();
+        thread.join(10_000L);
+        assertFalse("thread " + thread.getName() + " did not terminate", thread.isAlive());
+    }
+
+    private static final class GatedTerminalReader extends LineFormatReader {
+        private final CountDownLatch allStarted;
+        private final CountDownLatch releaseWorkers;
+        private final IOException failureOnFirst;
+
+        GatedTerminalReader(
+            BlockFactory blockFactory,
+            CountDownLatch allStarted,
+            CountDownLatch releaseWorkers,
+            IOException failureOnFirst
+        ) {
+            super(blockFactory);
+            this.allStarted = allStarted;
+            this.releaseWorkers = releaseWorkers;
+            this.failureOnFirst = failureOnFirst;
+        }
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) throws IOException {
+            allStarted.countDown();
+            try {
+                if (releaseWorkers.await(30, TimeUnit.SECONDS) == false) {
+                    throw new IOException("gated worker was never released");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("interrupted while waiting on gate", e);
+            }
+            if (failureOnFirst != null && context.firstSplit()) {
+                throw failureOnFirst;
+            }
+            return new CloseableIterator<>() {
+                @Override
+                public boolean hasNext() {
+                    return false;
+                }
+
+                @Override
+                public Page next() {
+                    throw new java.util.NoSuchElementException();
+                }
+
+                @Override
+                public void close() {}
+            };
+        }
+    }
+
+    /**
      * Concurrency parity with the streaming sibling ({@code StreamingParallelParsingCoordinatorTests
      * #testConcurrentProducerLoopsOnSharedPoolDoNotDeadlock}), for the uncompressed seekable path.
      * <p>
@@ -2576,10 +3324,17 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
      */
     private static class FirstSegmentStallingReader extends LineFormatReader {
         private final CountDownLatch leaderRelease;
+        private final CountDownLatch leaderParked;
 
         FirstSegmentStallingReader(BlockFactory blockFactory, CountDownLatch leaderRelease) {
+            this(blockFactory, leaderRelease, new CountDownLatch(1));
+        }
+
+        /** {@code leaderParked} is counted down when the leader reaches the stall, just before it waits on {@code leaderRelease}. */
+        FirstSegmentStallingReader(BlockFactory blockFactory, CountDownLatch leaderRelease, CountDownLatch leaderParked) {
             super(blockFactory);
             this.leaderRelease = leaderRelease;
+            this.leaderParked = leaderParked;
         }
 
         @Override
@@ -2598,9 +3353,11 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                 public Page next() {
                     if (firstPage && isFirstSplit) {
                         firstPage = false;
-                        // Block the leader before emitting anything until the consumer releases it (which it
-                        // does only after pulling a page — necessarily from a later segment, since the leader
-                        // has enqueued nothing). Later segments are never gated and run at full speed.
+                        // Block the leader before emitting anything until leaderRelease is counted down: by the
+                        // consumer after it pulls a page (necessarily from a later segment, since the leader has
+                        // enqueued nothing), or by a stream close that releases it, as the failing abort does.
+                        // Later segments are never gated and run at full speed.
+                        leaderParked.countDown();
                         try {
                             leaderRelease.await(30, TimeUnit.SECONDS);
                         } catch (InterruptedException e) {
@@ -3522,20 +4279,18 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
 
     /**
      * Path, plus a leading-segment stream that cannot be released. Only that one fails: a finished worker
-     * closes its own stream, and the leader never finishes, so the throw can only come from the abort. The
-     * close counts the latch down before throwing, so the abort releases the parked leader itself instead
-     * of the surrounding close waiting out the stall.
+     * closes its own stream, and the test abandons the read while the leader is parked, so the throw comes
+     * from the abort. The close counts the latch down before throwing, so the abort releases the parked
+     * leader itself instead of the surrounding close waiting out the stall.
      */
     private static final class FailingAbortStorageObject extends InMemoryStorageObject {
         private final StoragePath path;
         private final CountDownLatch leaderRelease;
-        private final CountDownLatch leaderOpened;
 
-        FailingAbortStorageObject(byte[] data, String path, CountDownLatch leaderRelease, CountDownLatch leaderOpened) {
+        FailingAbortStorageObject(byte[] data, String path, CountDownLatch leaderRelease) {
             super(data);
             this.path = StoragePath.of(path);
             this.leaderRelease = leaderRelease;
-            this.leaderOpened = leaderOpened;
         }
 
         @Override
@@ -3549,9 +4304,6 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
             if (position != 0) {
                 return in;
             }
-            // The leading segment is registered as a live stream from here on, which is what the abort
-            // reaches. A worker that has not got this far returns before opening anything.
-            leaderOpened.countDown();
             return new FilterInputStream(in) {
                 @Override
                 public void close() throws IOException {
@@ -3565,11 +4317,12 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Counts no-arg {@code newStream()} opens. {@link CsvFormatReader#metadata} uses that overload;
-     * {@link StreamCountingStorageObject} ignores it, so it cannot prove a metadata GET was skipped.
+     * Counts unranged {@code newStream()} opens and the schema-sample range. The sample is
+     * {@code newStream(0, schemaSampleBytes)}; segment reads are smaller ranges.
      */
     private static class NoArgStreamCountingStorageObject extends InMemoryStorageObject {
         private final AtomicInteger noArgOpens = new AtomicInteger();
+        private final AtomicInteger sampleRangeOpens = new AtomicInteger();
 
         NoArgStreamCountingStorageObject(byte[] data) {
             super(data);
@@ -3581,8 +4334,20 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
             return super.newStream();
         }
 
+        @Override
+        public InputStream newStream(long position, long length) {
+            if (position == 0L && length == ExternalSourceSettings.DEFAULT_SCHEMA_SAMPLE_BYTES.getBytes()) {
+                sampleRangeOpens.incrementAndGet();
+            }
+            return super.newStream(position, length);
+        }
+
         int noArgOpens() {
             return noArgOpens.get();
+        }
+
+        int sampleRangeOpens() {
+            return sampleRangeOpens.get();
         }
     }
 
@@ -3791,7 +4556,10 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                 public void close() throws IOException {
                     if (closed.compareAndSet(false, true)) {
                         open.decrementAndGet();
-                        if (probeStreams.contains(this) == false) {
+                        // The failed leader unwinding its own stream is not an abort: flagging it would let a sibling
+                        // that has not yet reached read() fail with "aborted" and win the coordinator's first-error
+                        // race before the leader's failure is recorded.
+                        if (probeStreams.contains(this) == false && (failLeader && position == 0) == false) {
                             aborted.set(true);
                             abortCalls.incrementAndGet();
                             failLeaderNow.countDown();

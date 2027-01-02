@@ -141,6 +141,29 @@ public class SplitFilterClassifierTests extends ESTestCase {
         assertEquals(MATCH, classify(notEqualsOf(AGE, of(99L)), STATS_CONST_42));
     }
 
+    public void testNotEqualsMatchWhenLiteralOutsideRange() {
+        assertEquals(MATCH, classify(notEqualsOf(AGE, of(99L)), STATS_10_20));
+        assertEquals(MATCH, classify(notEqualsOf(AGE, of(5L)), STATS_10_20));
+    }
+
+    public void testNotEqualsOutsideRangeStaysAmbiguousWhenColumnHasNulls() {
+        assertEquals(AMBIGUOUS, classify(notEqualsOf(AGE, of(99L)), colStats(COL, 10L, 20L, 100L, 5L)));
+    }
+
+    public void testNotEqualsOutsideRangeStaysAmbiguousWhenMultivalued() {
+        assertEquals(AMBIGUOUS, classify(notEqualsOf(AGE, of(99L)), colStats(COL, 10L, 20L, 100L, 0L, 150L)));
+    }
+
+    public void testNotEqualsAtRangeBoundaryIsAmbiguous() {
+        assertEquals(AMBIGUOUS, classify(notEqualsOf(AGE, of(10L)), STATS_10_20));
+        assertEquals(AMBIGUOUS, classify(notEqualsOf(AGE, of(20L)), STATS_10_20));
+    }
+
+    public void testNotEqualsOutsideRangeMatchesDoubleColumn() {
+        ReferenceAttribute score = referenceAttribute("score", DataType.DOUBLE);
+        assertEquals(MATCH, classify(notEqualsOf(score, of(99.0)), colStats("score", 5.0, 9.0, 100L, 0L)));
+    }
+
     public void testNotEqualsMiss() {
         assertEquals(MISS, classify(notEqualsOf(AGE, of(42L)), STATS_CONST_42));
     }
@@ -437,6 +460,17 @@ public class SplitFilterClassifierTests extends ESTestCase {
     }
 
     // --- IS NOT NULL ---
+
+    /** An unsupported column reads as null in every row, also from a file whose statistics count values for it. */
+    public void testNullChecksOnAnUnsupportedColumnIgnoreTheStatistics() {
+        ReferenceAttribute unsupported = referenceAttribute(COL, DataType.UNSUPPORTED);
+        for (long nulls : new long[] { 0L, 50L, 100L }) {
+            SplitStats stats = colStats(COL, 30L, 50L, 100L, nulls);
+            boolean implicitNulls = randomBoolean();
+            assertEquals(MATCH, classifyExpression(isNull(unsupported), stats, implicitNulls));
+            assertEquals(MISS, classifyExpression(isNotNull(unsupported), stats, implicitNulls));
+        }
+    }
 
     public void testIsNotNullMatchWhenNoNulls() {
         assertEquals(MATCH, classify(isNotNull(AGE), STATS_30_50));

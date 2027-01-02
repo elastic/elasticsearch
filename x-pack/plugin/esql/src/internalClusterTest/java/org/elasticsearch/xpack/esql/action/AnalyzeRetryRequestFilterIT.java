@@ -12,6 +12,12 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
+import org.elasticsearch.xpack.core.watcher.common.stats.Counters;
+import org.elasticsearch.xpack.esql.VerificationException;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsAction;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsRequest;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsResponse;
 
 import java.util.Arrays;
 import java.util.List;
@@ -53,6 +59,90 @@ public class AnalyzeRetryRequestFilterIT extends AbstractEsqlIntegTestCase {
 
     private void indexJson(String index, String id, String json) {
         client().prepareIndex(index).setId(id).setSource(json, XContentType.JSON).get();
+    }
+
+    /**
+     * A query with a request filter is analyzed again without it when analysis fails, so the verifier sees it twice. The query that the
+     * {@code esql.query.max_fillnull_fields} cap rejects fails both times, and is counted as rejected once.
+     */
+    public void testFillNullRejectionIsCountedOnceForAQueryThatIsAnalyzedAgain() throws Exception {
+        assumeTrue("requires FILLNULL", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        createIndex("fillnull_cap", "{ \"properties\": { \"a\": { \"type\": \"keyword\" }, \"b\": { \"type\": \"keyword\" } } }");
+        indexJson("fillnull_cap", "1", "{ \"a\": \"x\", \"b\": \"y\" }");
+        refresh("fillnull_cap");
+
+        updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_MAX_FILLNULL_FIELDS.getKey(), 1));
+        try {
+            long before = fillNullRejections();
+            // A string fills both keyword columns, so ON * counts two against the cap of one.
+            // Not through run(): it may parse the query in the test, with the default flags and not the cap that the setting configures.
+            EsqlQueryRequest request = syncEsqlQueryRequest("FROM fillnull_cap | FILLNULL \"z\" ON *").pragmas(randomPragmas());
+            request.filter(QueryBuilders.existsQuery("a"));
+            expectThrows(
+                VerificationException.class,
+                containsString("exceeding the limit of 1 set by the [esql.query.max_fillnull_fields]"),
+                () -> client().execute(EsqlQueryAction.INSTANCE, request).actionGet(DEFAULT_REQUEST_TIMEOUT).close()
+            );
+            assertThat("counted once, not once per analysis attempt", fillNullRejections() - before, equalTo(1L));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(EsqlFlags.ESQL_MAX_FILLNULL_FIELDS.getKey()));
+        }
+    }
+
+    /** Sums the {@code fillnull.rejected} counter over every node: the node that coordinated a query counts it. */
+    private long fillNullRejections() throws Exception {
+        return usageCounter("fillnull.rejected");
+    }
+
+    /** Sums a usage counter over every node: the node that coordinated a query counts it. */
+    private long usageCounter(String name) throws Exception {
+        EsqlStatsRequest request = new EsqlStatsRequest();
+        request.includeStats(true);
+        long total = 0;
+        for (EsqlStatsResponse.NodeStatsResponse node : client().execute(EsqlStatsAction.INSTANCE, request).get().getNodes()) {
+            Counters stats = node.getStats();
+            total += stats == null ? 0 : stats.get(name);
+        }
+        return total;
+    }
+
+    /**
+     * A query whose first analysis fails because the request filter prunes the only index that maps {@code id2}, and whose second one,
+     * without the filter, succeeds. The query runs through two {@code _field_caps} calls but is one query, so the usage counters
+     * (https://github.com/elastic/elasticsearch/issues/127751) must move by exactly one.
+     */
+    public void testUsageMetricsAreCountedOnceForAQueryThatIsAnalyzedAgain() throws Exception {
+        createIndex("test1", "id1", "integer");
+        createIndex("test2", "id2", "integer");
+        indexDoc("test1", "a", "id1", 0);
+        indexDoc("test2", "x", "id2", 10);
+        refresh("test1", "test2");
+
+        List<String> counters = List.of(
+            "queries._all.total",
+            "queries._all.failed",
+            "source_commands.from.total",
+            "features.keep",
+            "features.sort",
+            "features.eval",
+            "functions.abs"
+        );
+        long[] before = new long[counters.size()];
+        for (int i = 0; i < before.length; i++) {
+            before[i] = usageCounter(counters.get(i));
+        }
+
+        String body = "FROM test1,test2 | EVAL x = ABS(id1) | KEEP id1, id2, x | SORT id1";
+        try (var response = runFiltered(null, body, QueryBuilders.existsQuery("id1"))) {
+            assertColumnNames(response.columns(), List.of("id1", "id2", "x"));
+            assertThat(getValuesList(response), equalTo(List.of(Arrays.asList(0, null, 0))));
+        }
+
+        // Only the successful second analysis counts the query; the failed first one must not.
+        List<Long> expectedDelta = List.of(1L, 0L, 1L, 1L, 1L, 1L, 1L);
+        for (int i = 0; i < before.length; i++) {
+            assertThat("counter [" + counters.get(i) + "]", usageCounter(counters.get(i)) - before[i], equalTo(expectedDelta.get(i)));
+        }
     }
 
     /**

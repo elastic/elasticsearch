@@ -29,14 +29,16 @@ import java.util.List;
  * Summaries are always single-valued, so columns of this type are never encoded as Arrow lists.
  */
 class AggregateMetricDoubleArrowFormatter extends BlockArrowFormatter {
-    private static final ScalarArrowFormatters.AsFloat64 DOUBLE_FORMATTER = new ScalarArrowFormatters.AsFloat64(DataType.DOUBLE);
-    private static final ScalarArrowFormatters.AsInt32 COUNT_FORMATTER = new ScalarArrowFormatters.AsInt32(DataType.INTEGER);
+    private final ScalarArrowFormatters.AsFloat64 doubleFormatter;
+    private final ScalarArrowFormatters.AsInt32 countFormatter;
 
     private final DataType esqlType;
 
-    AggregateMetricDoubleArrowFormatter(DataType esqlType) {
-        super(esqlType, Types.MinorType.STRUCT);
+    AggregateMetricDoubleArrowFormatter(ArrowResponseState state, DataType esqlType) {
+        super(state, esqlType, Types.MinorType.STRUCT);
         this.esqlType = esqlType;
+        this.doubleFormatter = new ScalarArrowFormatters.AsFloat64(state, DataType.DOUBLE);
+        this.countFormatter = new ScalarArrowFormatters.AsInt32(state, DataType.INTEGER);
     }
 
     @Override
@@ -81,10 +83,10 @@ class AggregateMetricDoubleArrowFormatter extends BlockArrowFormatter {
             addEmptyValidity(bufs, bufWriters);
         }
         // Child accessors on ConstantNullBlock return the null block itself, which primitive formatters also accept.
-        DOUBLE_FORMATTER.convert(aggregate.minBlock(), false, nodes, bufs, bufWriters, releasables);
-        DOUBLE_FORMATTER.convert(aggregate.maxBlock(), false, nodes, bufs, bufWriters, releasables);
-        DOUBLE_FORMATTER.convert(aggregate.sumBlock(), false, nodes, bufs, bufWriters, releasables);
-        COUNT_FORMATTER.convert(aggregate.countBlock(), false, nodes, bufs, bufWriters, releasables);
+        doubleFormatter.convert(aggregate.minBlock(), false, nodes, bufs, bufWriters, releasables);
+        doubleFormatter.convert(aggregate.maxBlock(), false, nodes, bufs, bufWriters, releasables);
+        doubleFormatter.convert(aggregate.sumBlock(), false, nodes, bufs, bufWriters, releasables);
+        countFormatter.convert(aggregate.countBlock(), false, nodes, bufs, bufWriters, releasables);
     }
 
     private static boolean summaryMayBeNull(AggregateMetricDoubleBlock aggregate) {

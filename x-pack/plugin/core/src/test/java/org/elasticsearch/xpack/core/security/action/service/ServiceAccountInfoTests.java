@@ -58,6 +58,9 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
                 ),
                 withEnabled(userManaged, userManaged.enabled() == false),
                 withDescription(userManaged, randomValueOtherThan(userManaged.description(), ServiceAccountInfoTests::randomDescription)),
+                withFullName(userManaged, randomValueOtherThan(userManaged.fullName(), ServiceAccountInfoTests::randomFullName)),
+                withInitials(userManaged, randomValueOtherThan(userManaged.initials(), ServiceAccountInfoTests::randomInitials)),
+                withColor(userManaged, randomValueOtherThan(userManaged.color(), ServiceAccountInfoTests::randomColor)),
                 withCreatedBy(userManaged, randomValueOtherThan(userManaged.createdBy(), ServiceAccountInfoTests::randomOptionalAuthor)),
                 withCreatedAt(userManaged, randomValueOtherThan(userManaged.createdAt(), ServiceAccountInfoTests::randomOptionalInstant)),
                 withUpdatedBy(userManaged, randomValueOtherThan(userManaged.updatedBy(), ServiceAccountInfoTests::randomOptionalAuthor)),
@@ -81,6 +84,9 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
             info.roles(),
             info.enabled(),
             info.description(),
+            info.fullName(),
+            info.initials(),
+            info.color(),
             info.createdBy(),
             info.createdAt(),
             info.updatedBy(),
@@ -96,6 +102,9 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
             roles,
             info.enabled(),
             info.description(),
+            info.fullName(),
+            info.initials(),
+            info.color(),
             info.createdBy(),
             info.createdAt(),
             info.updatedBy(),
@@ -111,6 +120,9 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
             info.roles(),
             enabled,
             info.description(),
+            info.fullName(),
+            info.initials(),
+            info.color(),
             info.createdBy(),
             info.createdAt(),
             info.updatedBy(),
@@ -126,6 +138,63 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
             info.roles(),
             info.enabled(),
             description,
+            info.fullName(),
+            info.initials(),
+            info.color(),
+            info.createdBy(),
+            info.createdAt(),
+            info.updatedBy(),
+            info.updatedAt(),
+            info.createdByProfileUid(),
+            info.updatedByProfileUid()
+        );
+    }
+
+    private static ServiceAccountInfo.UserManaged withFullName(ServiceAccountInfo.UserManaged info, String fullName) {
+        return new ServiceAccountInfo.UserManaged(
+            info.principal(),
+            info.roles(),
+            info.enabled(),
+            info.description(),
+            fullName,
+            info.initials(),
+            info.color(),
+            info.createdBy(),
+            info.createdAt(),
+            info.updatedBy(),
+            info.updatedAt(),
+            info.createdByProfileUid(),
+            info.updatedByProfileUid()
+        );
+    }
+
+    private static ServiceAccountInfo.UserManaged withInitials(ServiceAccountInfo.UserManaged info, String initials) {
+        return new ServiceAccountInfo.UserManaged(
+            info.principal(),
+            info.roles(),
+            info.enabled(),
+            info.description(),
+            info.fullName(),
+            initials,
+            info.color(),
+            info.createdBy(),
+            info.createdAt(),
+            info.updatedBy(),
+            info.updatedAt(),
+            info.createdByProfileUid(),
+            info.updatedByProfileUid()
+        );
+    }
+
+    private static ServiceAccountInfo.UserManaged withColor(ServiceAccountInfo.UserManaged info, String color) {
+        return new ServiceAccountInfo.UserManaged(
+            info.principal(),
+            info.roles(),
+            info.enabled(),
+            info.description(),
+            info.fullName(),
+            info.initials(),
+            color,
             info.createdBy(),
             info.createdAt(),
             info.updatedBy(),
@@ -141,6 +210,9 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
             info.roles(),
             info.enabled(),
             info.description(),
+            info.fullName(),
+            info.initials(),
+            info.color(),
             createdBy,
             info.createdAt(),
             info.updatedBy(),
@@ -156,6 +228,9 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
             info.roles(),
             info.enabled(),
             info.description(),
+            info.fullName(),
+            info.initials(),
+            info.color(),
             info.createdBy(),
             createdAt,
             info.updatedBy(),
@@ -171,6 +246,9 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
             info.roles(),
             info.enabled(),
             info.description(),
+            info.fullName(),
+            info.initials(),
+            info.color(),
             info.createdBy(),
             info.createdAt(),
             updatedBy,
@@ -186,6 +264,9 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
             info.roles(),
             info.enabled(),
             info.description(),
+            info.fullName(),
+            info.initials(),
+            info.color(),
             info.createdBy(),
             info.createdAt(),
             info.updatedBy(),
@@ -201,6 +282,9 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
             info.roles(),
             info.enabled(),
             info.description(),
+            info.fullName(),
+            info.initials(),
+            info.color(),
             info.createdBy(),
             info.createdAt(),
             info.updatedBy(),
@@ -216,6 +300,9 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
             info.roles(),
             info.enabled(),
             info.description(),
+            info.fullName(),
+            info.initials(),
+            info.color(),
             info.createdBy(),
             info.createdAt(),
             info.updatedBy(),
@@ -291,6 +378,9 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
             randomList(0, 3, () -> randomAlphaOfLengthBetween(3, 8)),
             randomBoolean(),
             randomDescription(),
+            null,
+            null,
+            null,
             ServiceAccountAuthorTests.randomAuthor(),
             randomInstant(),
             ServiceAccountAuthorTests.randomAuthor(),
@@ -317,6 +407,182 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
     }
 
     /**
+     * As with the description and attribution, a node that does not know the full name and initials is sent the
+     * account without them, and keeps everything that came before them.
+     */
+    public void testTheFullNameAndInitialsAreDroppedForNodesThatDoNotKnowThem() throws IOException {
+        final ServiceAccountAuthor createdBy = new ServiceAccountAuthor("alice", "Alice", null, "native1", "native", null);
+        final Instant createdAt = Instant.ofEpochMilli(1_700_000_000_000L);
+        final ServiceAccountInfo.UserManaged userManaged = new ServiceAccountInfo.UserManaged(
+            "soc/alert_zero",
+            List.of("viewer"),
+            true,
+            "Triages alerts for the SOC",
+            "AlertZero",
+            "AZ",
+            null,
+            createdBy,
+            createdAt,
+            null,
+            null,
+            "u_alice",
+            null
+        );
+        final TransportVersion beforeFullName = TransportVersionUtils.getPreviousVersion(
+            ServiceAccountInfo.USER_MANAGED_SERVICE_ACCOUNT_FULL_NAME
+        );
+        assertTrue(beforeFullName.supports(ServiceAccountInfo.USER_MANAGED_SERVICE_ACCOUNT_ATTRIBUTION));
+        assertThat(
+            copyInstance(userManaged, beforeFullName),
+            equalTo(
+                new ServiceAccountInfo.UserManaged(
+                    "soc/alert_zero",
+                    List.of("viewer"),
+                    true,
+                    "Triages alerts for the SOC",
+                    null,
+                    null,
+                    null,
+                    createdBy,
+                    createdAt,
+                    null,
+                    null,
+                    "u_alice",
+                    null
+                )
+            )
+        );
+    }
+
+    public void testTheFullNameAndInitialsAreKeptForNodesThatKnowThem() throws IOException {
+        final ServiceAccountInfo.UserManaged userManaged = new ServiceAccountInfo.UserManaged(
+            "soc/alert_zero",
+            List.of("viewer"),
+            true,
+            null,
+            "AlertZero",
+            "AZ",
+            null,
+            null,
+            null,
+            null,
+            null
+        );
+        assertThat(copyInstance(userManaged, ServiceAccountInfo.USER_MANAGED_SERVICE_ACCOUNT_FULL_NAME), equalTo(userManaged));
+    }
+
+    /**
+     * As with the full name and initials, a node that does not know the color is sent the account without it, and
+     * keeps everything that came before it.
+     */
+    public void testTheColorIsDroppedForNodesThatDoNotKnowIt() throws IOException {
+        final ServiceAccountAuthor createdBy = new ServiceAccountAuthor("alice", "Alice", null, "native1", "native", null);
+        final Instant createdAt = Instant.ofEpochMilli(1_700_000_000_000L);
+        final ServiceAccountInfo.UserManaged userManaged = new ServiceAccountInfo.UserManaged(
+            "soc/alert_zero",
+            List.of("viewer"),
+            true,
+            "Triages alerts for the SOC",
+            "AlertZero",
+            "AZ",
+            "#E7664C",
+            createdBy,
+            createdAt,
+            null,
+            null,
+            "u_alice",
+            null
+        );
+        final TransportVersion beforeColor = TransportVersionUtils.getPreviousVersion(
+            ServiceAccountInfo.USER_MANAGED_SERVICE_ACCOUNT_COLOR
+        );
+        assertTrue(beforeColor.supports(ServiceAccountInfo.USER_MANAGED_SERVICE_ACCOUNT_FULL_NAME));
+        assertThat(
+            copyInstance(userManaged, beforeColor),
+            equalTo(
+                new ServiceAccountInfo.UserManaged(
+                    "soc/alert_zero",
+                    List.of("viewer"),
+                    true,
+                    "Triages alerts for the SOC",
+                    "AlertZero",
+                    "AZ",
+                    null,
+                    createdBy,
+                    createdAt,
+                    null,
+                    null,
+                    "u_alice",
+                    null
+                )
+            )
+        );
+    }
+
+    public void testTheColorIsKeptForNodesThatKnowIt() throws IOException {
+        final ServiceAccountInfo.UserManaged userManaged = new ServiceAccountInfo.UserManaged(
+            "soc/alert_zero",
+            List.of("viewer"),
+            true,
+            null,
+            null,
+            null,
+            "#E7664C",
+            null,
+            null,
+            null,
+            null
+        );
+        assertThat(copyInstance(userManaged, ServiceAccountInfo.USER_MANAGED_SERVICE_ACCOUNT_COLOR), equalTo(userManaged));
+    }
+
+    public void testTheFullNameInitialsAndColorAreRenderedAsGiven() throws IOException {
+        final Map<String, Object> rendered = innerToMap(
+            new ServiceAccountInfo.UserManaged(
+                "soc/alert_zero",
+                List.of("viewer"),
+                true,
+                "Triages alerts for the SOC",
+                "AlertZero",
+                "AZ",
+                "#aBc",
+                null,
+                null,
+                null,
+                null
+            )
+        );
+        assertThat(
+            rendered,
+            equalTo(
+                Map.of(
+                    "type",
+                    "user_managed",
+                    "roles",
+                    List.of("viewer"),
+                    "enabled",
+                    true,
+                    "description",
+                    "Triages alerts for the SOC",
+                    "full_name",
+                    "AlertZero",
+                    "initials",
+                    "AZ",
+                    "color",
+                    "#aBc"
+                )
+            )
+        );
+    }
+
+    public void testTheFullNameInitialsAndColorAreLeftOutWhenUnset() throws IOException {
+        final Map<String, Object> rendered = innerToMap(new ServiceAccountInfo.UserManaged("soc/alert_zero", List.of(), true, null));
+        assertThat(rendered, not(hasKey("full_name")));
+        assertThat(rendered, not(hasKey("initials")));
+        assertThat(rendered, not(hasKey("color")));
+    }
+
+    /**
      * The two authors are rendered as nested objects, the timestamps as epoch milliseconds, and whatever is
      * unknown is left out.
      */
@@ -327,6 +593,9 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
             "apps/worker",
             List.of("role-a"),
             true,
+            null,
+            null,
+            null,
             null,
             createdBy,
             createdAt,
@@ -362,6 +631,9 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
                 List.of("role-a"),
                 true,
                 null,
+                null,
+                null,
+                null,
                 createdBy,
                 createdAt,
                 updatedBy,
@@ -378,7 +650,7 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
 
     /**
      * Profile uids are attached beside whichever authors the account has, as flat siblings of the author objects, and
-     * a uid for an author the account does not have is dropped.
+     * a uid for an author the account does not have is dropped. The rest of the account is kept as it was.
      */
     public void testProfileUidsAreReportedBesideTheAuthorsTheAccountHas() throws IOException {
         final ServiceAccountAuthor createdBy = new ServiceAccountAuthor("alice", null, null, "native1", "native", null);
@@ -386,7 +658,10 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
             "apps/worker",
             List.of(),
             true,
-            null,
+            "Ships alerts",
+            "Alert Worker",
+            "AW",
+            "#E7664C",
             createdBy,
             Instant.ofEpochMilli(1_700_000_000_000L),
             null,
@@ -398,7 +673,12 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
         final ServiceAccountInfo.UserManaged resolved = created.withProfileUids("u_alice", "u_nobody");
         assertThat(resolved.createdByProfileUid(), equalTo("u_alice"));
         assertThat(resolved.updatedByProfileUid(), nullValue());
+        assertThat(resolved.description(), equalTo("Ships alerts"));
+        assertThat(resolved.fullName(), equalTo("Alert Worker"));
+        assertThat(resolved.initials(), equalTo("AW"));
+        assertThat(resolved.color(), equalTo("#E7664C"));
         final Map<String, Object> rendered = innerToMap(resolved);
+        assertThat(rendered.get("color"), equalTo("#E7664C"));
         assertThat(rendered.get("created_by_profile_uid"), equalTo("u_alice"));
         assertThat(rendered.get("created_by"), equalTo(Map.of("username", "alice", "realm", "native1", "realm_type", "native")));
         assertThat(rendered, not(hasKey("updated_by_profile_uid")));
@@ -430,6 +710,9 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
             randomList(0, 3, () -> randomAlphaOfLengthBetween(3, 8)),
             randomBoolean(),
             randomDescription(),
+            randomFullName(),
+            randomInitials(),
+            randomColor(),
             randomOptionalAuthor(),
             randomOptionalInstant(),
             randomOptionalAuthor(),
@@ -445,6 +728,18 @@ public class ServiceAccountInfoTests extends AbstractWireSerializingTestCase<Ser
 
     private static String randomDescription() {
         return randomBoolean() ? null : randomAlphaOfLengthBetween(1, 20);
+    }
+
+    private static String randomFullName() {
+        return randomBoolean() ? null : randomAlphaOfLengthBetween(1, 20);
+    }
+
+    private static String randomInitials() {
+        return randomBoolean() ? null : randomAlphaOfLengthBetween(1, 2);
+    }
+
+    private static String randomColor() {
+        return randomBoolean() ? null : randomFrom("#ABC", "#abc", "#E7664C", "#54b399", "#6092C0");
     }
 
     private static ServiceAccountAuthor randomOptionalAuthor() {

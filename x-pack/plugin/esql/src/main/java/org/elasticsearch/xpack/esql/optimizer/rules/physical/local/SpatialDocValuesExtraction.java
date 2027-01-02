@@ -12,6 +12,7 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
@@ -184,12 +185,16 @@ public class SpatialDocValuesExtraction extends PhysicalOptimizerRules.Parameter
             }
         });
         // Search in EVALs for functions that can take doc values, such as ST_GEOHASH, ST_NPOINTS, ST_SIMPLIFY and ST_BUFFER.
-        // Shapes are allowed here when the field supports geometry reconstruction from doc-values.
+        // Shapes are allowed here when the field supports geometry reconstruction from doc-values. Only a field the EVAL reads
+        // from its input is extracted beside it; an expression can read other fields, such as the child fields a NESTED_ANY
+        // predicate loads from the nested documents itself.
         exec.forEachDown(EvalExec.class, evalExec -> {
+            AttributeSet read = evalExec.references();
             for (Alias field : evalExec.fields()) {
                 field.forEachDown(SpatialDocValuesFunction.class, spatialFunction -> {
                     logger.debug("Checking spatial function [{}] for applicable attributes", spatialFunction);
                     if (spatialFunction.spatialField() instanceof FieldAttribute fieldAttribute
+                        && read.contains(fieldAttribute)
                         && spatialFunction.prefersDocValuesExtraction()
                         && allowedForDocValues(fieldAttribute, ctx.searchStats(), exec, foundAttributes, true)) {
                         foundAttributes.add(fieldAttribute);
@@ -202,10 +207,12 @@ public class SpatialDocValuesExtraction extends PhysicalOptimizerRules.Parameter
                 });
                 field.forEachDown(BinarySpatialGeometryFunction.class, spatialFunction -> {
                     if (spatialFunction.left() instanceof FieldAttribute leftField
+                        && read.contains(leftField)
                         && allowedForDocValues(leftField, ctx.searchStats(), exec, foundAttributes, false)) {
                         foundAttributes.add(leftField);
                     }
                     if (spatialFunction.right() instanceof FieldAttribute rightField
+                        && read.contains(rightField)
                         && allowedForDocValues(rightField, ctx.searchStats(), exec, foundAttributes, false)) {
                         foundAttributes.add(rightField);
                     }

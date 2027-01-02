@@ -49,6 +49,9 @@
         "attributes": {
           "type": "flattened"
         },
+        "occurred_at": {
+          "type": "date"
+        },
         "deleted_at": {
           "type": "date"
         }
@@ -57,5 +60,5 @@
   },
   "composed_of": [],
   "priority": 500,
-  "version": 1
+  "version": 2
 }

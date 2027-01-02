@@ -16,6 +16,7 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.compress.Compressor;
 import org.elasticsearch.common.compress.CompressorFactory;
+import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Nullable;
@@ -606,6 +607,57 @@ public class XContentHelper {
     }
 
     /**
+     * Writes a stored {@code _source} as a field. Same as {@link #writeRawField(String, BytesReference, XContentBuilder, Params)}, but
+     * also accepts the sources that only {@link #xContentTypeOfSource(BytesReference)} recognises. Bytes that are not recognised as
+     * any format still fail with a {@link NotXContentException}.
+     */
+    @SuppressWarnings("deprecation") // the content type of a stored _source is not known
+    public static void writeRawSourceField(String field, BytesReference source, XContentBuilder builder, ToXContent.Params params)
+        throws IOException {
+        // The sniff returns null for compressed bytes too, but writeRawField decompresses those before it detects their type.
+        if (xContentType(source) == null && CompressorFactory.compressor(source) == null) {
+            XContentType sourceType = xContentTypeOfSource(source);
+            if (sourceType != null) {
+                builder.field(field);
+                copySource(source, sourceType, builder);
+                return;
+            }
+        }
+        writeRawField(field, source, builder, params);
+    }
+
+    /**
+     * Writes an uncompressed stored {@code _source} as a value. Accepts the same sources as
+     * {@link #writeRawSourceField(String, BytesReference, XContentBuilder, Params)}, except for compressed ones.
+     */
+    @SuppressWarnings("deprecation") // the content type of a stored _source is not known
+    public static void writeRawSourceValue(BytesReference source, XContentBuilder builder) throws IOException {
+        XContentType type = xContentType(source);
+        if (type != null) {
+            try (InputStream stream = source.streamInput()) {
+                builder.rawValue(stream, type);
+            }
+            return;
+        }
+        XContentType sourceType = xContentTypeOfSource(source);
+        if (sourceType == null) {
+            throw new NotXContentException("The content type of the source cannot be detected");
+        }
+        copySource(source, sourceType, builder);
+    }
+
+    /**
+     * Writes the tokens of a source instead of its bytes, since copying the bytes of JSON that starts with a comment would put the
+     * comment into the response and make it invalid JSON.
+     */
+    private static void copySource(BytesReference source, XContentType sourceType, XContentBuilder builder) throws IOException {
+        try (XContentParser parser = createParserNotCompressed(XContentParserConfiguration.EMPTY, source, sourceType)) {
+            parser.nextToken();
+            builder.copyCurrentStructure(parser);
+        }
+    }
+
+    /**
      * Returns the bytes that represent the XContent output of the provided {@link ToXContent} object, using the provided
      * {@link XContentType}. Wraps the output into a new anonymous object according to the value returned
      * by the {@link ToXContent#isFragment()} method returns.
@@ -718,6 +770,41 @@ public class XContentHelper {
     }
 
     /**
+     * Detects the format of a stored {@code _source}, the same way as {@link #xContentType(BytesReference)}, but when that
+     * finds nothing, also accepts the two shapes the sniff misses: JSON that starts with a comment, and YAML stored without
+     * its optional leading {@code ---} marker. Each is accepted only if parsing the bytes as that format yields a top-level
+     * object. JSON is tried first, because a YAML parser reads some JSON that starts with a comment as a mapping with a
+     * different meaning.
+     * <p>
+     * A stored {@code _source} is always an object, so this extra check is safe there. It is not a general-purpose
+     * content-type guess: arbitrary text can parse as a YAML scalar or sequence too, which this method rejects by requiring
+     * an object at the root. Only use this to read a stored {@code _source}, never to sniff the format of other content.
+     */
+    public static XContentType xContentTypeOfSource(BytesReference bytes) {
+        XContentType type = xContentType(bytes);
+        if (type != null) {
+            return type;
+        }
+        if (startsWithObject(XContentType.JSON, bytes)) {
+            return XContentType.JSON;
+        }
+        if (startsWithObject(XContentType.YAML, bytes)) {
+            return XContentType.YAML;
+        }
+        return null;
+    }
+
+    private static boolean startsWithObject(XContentType type, BytesReference bytes) {
+        try (XContentParser parser = type.xContent().createParser(XContentParserConfiguration.EMPTY, bytes.streamInput())) {
+            return parser.nextToken() == XContentParser.Token.START_OBJECT;
+        } catch (IOException | XContentParseException e) {
+            // Not parseable as this format. The parsers report malformed input (for example invalid UTF-8) by throwing
+            // XContentParseException, an IllegalArgumentException, not IOException.
+            return false;
+        }
+    }
+
+    /**
      * Returns the contents of an object as an unparsed BytesReference
      *
      * This is useful for things like mappings where we're copying bytes around but don't
@@ -761,7 +848,7 @@ public class XContentHelper {
             builder.map(source);
             return createParserNotCompressed(config, BytesReference.bytes(builder), builder.contentType());
         } catch (IOException e) {
-            throw new ElasticsearchGenerationException("Failed to generate [" + source + "]", e);
+            throw new ElasticsearchGenerationException("Failed to generate the source", e);
         }
     }
 }

@@ -526,7 +526,14 @@ public final class Case extends EsqlScalarFunction implements Reproducible {
             && elseValueFactory.eagerEvalSafeInLazy()) {
             return new CaseEagerEvaluatorFactory(resultType, conditionsFactories.get(0), elseValueFactory);
         }
-        return new CaseLazyEvaluatorFactory(resultType, conditionsFactories, elseValueFactory);
+        ExpressionEvaluator.Factory lazy = new CaseLazyEvaluatorFactory(resultType, conditionsFactories, elseValueFactory);
+        if (CaseIntervalEvaluator.FEATURE_FLAG.isEnabled()) {
+            ExpressionEvaluator.Factory intervals = CaseIntervalEvaluator.factory(conditions, elseValue, dataType(), toEvaluator, lazy);
+            if (intervals != null) {
+                return intervals;
+            }
+        }
+        return lazy;
     }
 
     record ConditionEvaluatorSupplier(Source conditionSource, ExpressionEvaluator.Factory condition, ExpressionEvaluator.Factory value)

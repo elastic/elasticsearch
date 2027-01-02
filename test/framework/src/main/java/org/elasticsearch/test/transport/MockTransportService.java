@@ -22,6 +22,7 @@ import org.elasticsearch.cluster.project.DefaultProjectResolver;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.network.NetworkService;
 import org.elasticsearch.common.settings.ClusterSettings;
@@ -577,7 +578,9 @@ public class MockTransportService extends TransportService {
                     request.writeTo(bStream);
                 }
                 RequestHandlerRegistry<?> reg = MockTransportService.this.getRequestHandler(action);
-                final TransportRequest clonedRequest = reg.newRequest(bStream.bytes().streamInput());
+                final TransportRequest clonedRequest = reg.newRequest(
+                    new NamedWriteableAwareStreamInput(bStream.bytes().streamInput(), namedWriteableRegistry())
+                );
                 assert clonedRequest.getClass().equals(MasterNodeRequestHelper.unwrapTermOverride(request).getClass())
                     : clonedRequest + " vs " + request;
 
@@ -602,6 +605,13 @@ public class MockTransportService extends TransportService {
                             () -> Strings.format("[%d][%s] sending delayed request to node [%s]", requestId, action, connection.getNode())
                         );
                         connection.sendRequest(requestId, action, clonedRequest, options);
+                    }
+
+                    @Override
+                    public void onAfter() {
+                        // newRequest() returns a ref-counted request, same as the inbound path. Send copies or retains
+                        // what it needs before returning, so this ref is released once the attempt finishes.
+                        clonedRequest.decRef();
                     }
                 });
 
@@ -733,6 +743,20 @@ public class MockTransportService extends TransportService {
 
     public StubbableConnectionManager connectionManager() {
         return (StubbableConnectionManager) connectionManager;
+    }
+
+    /**
+     * Registry the underlying transport uses to read inbound requests. Delayed-request cloning reads the clone
+     * with this same registry, so a request that carries named writeables can be read.
+     */
+    private NamedWriteableRegistry namedWriteableRegistry() {
+        Transport transport = getOriginalTransport();
+        if (transport instanceof TcpTransport tcpTransport) {
+            return tcpTransport.getNamedWriteableRegistry();
+        }
+        throw new IllegalStateException(
+            "cannot clone a delayed request from [" + transport.getClass().getName() + "]; it has no NamedWriteableRegistry"
+        );
     }
 
     @SuppressWarnings("resource") // Close is handled elsewhere

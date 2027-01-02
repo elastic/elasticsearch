@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.downsample;
 
+import org.apache.logging.log4j.Level;
 import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
@@ -25,17 +26,19 @@ import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.allocation.decider.EnableAllocationDecider;
 import org.elasticsearch.common.Priority;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
 import org.elasticsearch.persistent.PersistentTasksService;
-import org.elasticsearch.persistent.StartPersistentTaskAction;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.InternalTestCluster;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.disruption.NetworkDisruption;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.xpack.core.downsample.DownsampleShardTask;
@@ -52,7 +55,10 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BiPredicate;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
+import static org.elasticsearch.xpack.core.ilm.DownsampleAction.DOWNSAMPLED_INDEX_PREFIX;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
@@ -163,9 +169,15 @@ public class DownsampleResilienceIT extends DownsamplingIntegTestCase {
         // Park only one shard-level task, the others run to completion
         int parkedShardId = randomIntBetween(0, shards - 1);
         BiPredicate<String, ActionRequest> incompleteShard = DownsampleDisruptionPlugin.downsamplingShardTask(SOURCE, parkedShardId);
-        DownsampleDisruptionPlugin.parkAll(incompleteShard);
+        // Also count the start of the shard-level work of every shard, so we can tell when each shard has created its task.
+        final var startedShardCounter = DownsampleDisruptionPlugin.count(DownsampleDisruptionPlugin.downsamplingShardTask(SOURCE));
+        DownsampleDisruptionPlugin.parkAll((action, request) -> {
+            startedShardCounter.test(action, request);
+            return incompleteShard.test(action, request);
+        });
         final ActionFuture<AcknowledgedResponse> first = startDownsample(coordinator, TARGET);
         awaitParked(1);
+        assertBusy(() -> assertThat(startedShardCounter.matched(), equalTo(shards)), 30, TimeUnit.SECONDS);
         // A persistent task is removed when it completes, and so is its running task on the node, so only the parked one is left
         assertBusy(() -> {
             assertThat(shardTasks(), hasSize(1));
@@ -173,28 +185,102 @@ public class DownsampleResilienceIT extends DownsamplingIntegTestCase {
         }, 60, TimeUnit.SECONDS);
         assertThat(DownsampleDisruptionPlugin.parkedRequests(), hasSize(1));
 
-        // We park the start of persistent tasks for the shards that have already completed, the second request should not issue any.
-        // This has to be in place before the second request starts, and a single rule has to match all the completed shards.
-        DownsampleDisruptionPlugin.parkAll((action, request) -> {
-            if (StartPersistentTaskAction.INSTANCE.name().equals(action)
-                && request instanceof StartPersistentTaskAction.Request start
-                && DownsampleShardTask.TASK_NAME.equals(start.getTaskName())
-                && start.getParams() instanceof DownsampleShardTaskParams params) {
-                return params.shardId().getIndexName().equals(SOURCE) && params.shardId().getId() != parkedShardId;
-            }
-            return false;
-        });
-
-        // The second request should attach to the existing unfinished task
+        // We park the start of every persistent task of the second request. It should only start the one of the unfinished shard, which
+        // attaches to the existing task, and none for the shards that have already completed.
+        DownsampleDisruptionPlugin.parkAll(DownsampleDisruptionPlugin.persistentTaskStart());
         final ActionFuture<AcknowledgedResponse> second = startDownsample(
             randomFrom(internalCluster().getNodeNames()),
             TARGET,
             EXTENDED_WAIT_TIMEOUT
         );
-        DownsampleDisruptionPlugin.releaseParked(incompleteShard);
+        // The parked shard-level task of the first request and the start of the second request that attaches to it. We only release the
+        // shard once the second request has reached this point, otherwise the first request could finish before the second one starts.
+        awaitParked(2);
+        DownsampleDisruptionPlugin.releaseParked(DownsampleDisruptionPlugin.persistentTaskStart());
+        // Wait for the cluster state update of the released start request to be processed, so a duplicate task would be visible
+        assertFalse(clusterAdmin().prepareHealth(TEST_REQUEST_TIMEOUT).setWaitForEvents(Priority.LANGUID).get().isTimedOut());
+        // The second request did not start a task for any of the completed shards, so only the unfinished one is left
+        assertThat(shardTasks(), hasSize(1));
+        assertThat(DownsampleDisruptionPlugin.parkedRequests(), hasSize(1));
+        DownsampleDisruptionPlugin.release();
         assertDownsampleSucceeds(first);
-        // The second request should be able to finish without creating any new persistent tasks that would be parked.
         assertDownsampleSucceeds(second);
+        assertDownsampleCompleted(coordinator, TARGET);
+    }
+
+    /**
+     * A start request that missed that the shard completed will send  request to start a completed shard. For instance when a
+     * coordinator read the cluster state just before the shard completed.
+     * Expected: the new task completes right away without downsampling the shard again, and the downsample index is still complete.
+     */
+    public void testStartRequestAfterShardCompleted() throws Exception {
+        final String coordinator = startCluster(1);
+        final int shards = between(2, 3);
+        createReadOnlyTimeSeriesIndex(SOURCE, shards, between(0, 1), DOC_COUNT);
+
+        final int parkedShardId = randomIntBetween(0, shards - 1);
+        DownsampleDisruptionPlugin.parkAll(DownsampleDisruptionPlugin.downsamplingShardTask(SOURCE, parkedShardId));
+        final ActionFuture<AcknowledgedResponse> first = startDownsample(coordinator, TARGET);
+        awaitParked(1);
+        final Set<Integer> completedShards = IntStream.range(0, shards)
+            .filter(shard -> shard != parkedShardId)
+            .boxed()
+            .collect(Collectors.toSet());
+        // The completed shards are recorded and their persistent tasks are gone, so only the parked one is left
+        assertBusy(() -> {
+            assertThat(DownsampleCompletedShards.completedShards(indexMetadata(TARGET)), equalTo(completedShards));
+            assertThat(shardTasks(), hasSize(1));
+        }, 60, TimeUnit.SECONDS);
+
+        final int lateShardId = randomFrom(completedShards);
+        final ShardId lateShard = new ShardId(indexMetadata(SOURCE).getIndex(), lateShardId);
+        final String lateTaskId = DOWNSAMPLED_INDEX_PREFIX + TARGET + "-" + lateShardId + "-" + config.getInterval();
+        final DownsampleShardTaskParams lateParams = new DownsampleShardTaskParams(
+            config,
+            TARGET,
+            0,
+            Long.MAX_VALUE,
+            lateShard,
+            Strings.EMPTY_ARRAY,
+            Strings.EMPTY_ARRAY,
+            Strings.EMPTY_ARRAY,
+            Map.of()
+        );
+        final PersistentTasksService persistentTasksService = internalCluster().getInstance(PersistentTasksService.class, coordinator);
+        try (var mockLog = MockLog.capture(DownsampleShardPersistentTaskExecutor.class, DownsampleShardIndexer.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "the late task completes without running",
+                    DownsampleShardPersistentTaskExecutor.class.getCanonicalName(),
+                    Level.INFO,
+                    "shard [" + lateShard + "] already completed downsampling into [" + TARGET + "]"
+                )
+            );
+            // The indexer logs through its own logger, so both have to be captured for this expectation to be able to fail
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation(
+                    "the late shard is not downsampled again",
+                    DownsampleShardIndexer.class.getCanonicalName(),
+                    Level.INFO,
+                    "on shard " + lateShard + " started"
+                )
+            );
+            safeAwait(
+                listener -> persistentTasksService.sendStartRequest(
+                    lateTaskId,
+                    DownsampleShardTask.TASK_NAME,
+                    lateParams,
+                    TimeValue.THIRTY_SECONDS,
+                    listener.map(task -> null)
+                )
+            );
+            // The task completes immediately, so it is removed again and only the parked shard is left
+            assertBusy(() -> assertThat(shardTasks(), hasSize(1)), 60, TimeUnit.SECONDS);
+            mockLog.assertAllExpectationsMatched();
+        }
+
+        DownsampleDisruptionPlugin.release();
+        assertDownsampleSucceeds(first);
         assertDownsampleCompleted(coordinator, TARGET);
     }
 

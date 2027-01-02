@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169833
+summary: Stage cast predicates in Parquet late-mat
+type: enhancement

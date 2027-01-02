@@ -77,6 +77,21 @@ public class AzureConfigurationTests extends ESTestCase {
         assertNull(AzureConfiguration.fromMap(new HashMap<>()));
     }
 
+    public void testFromMapWithPreexistingSecretsAndNoSettingsRejectsUnresolvedAuth() {
+        ValidationException forNull = expectThrows(ValidationException.class, () -> AzureConfiguration.fromMap(null, Set.of()));
+        assertThat(forNull.getMessage(), containsString(AzureConfiguration.UNRESOLVED_AUTH_MESSAGE));
+        ValidationException forEmpty = expectThrows(ValidationException.class, () -> AzureConfiguration.fromMap(Map.of(), Set.of()));
+        assertThat(forEmpty.getMessage(), containsString(AzureConfiguration.UNRESOLVED_AUTH_MESSAGE));
+    }
+
+    public void testFromMapWithNoSettingsAndCarriedForwardConnectionStringBuildsConfig() {
+        assertNotNull(AzureConfiguration.fromMap(Map.of(), Set.of("connection_string")));
+    }
+
+    public void testFromMapWithNoSettingsAndCarriedForwardKeyIsRejectedWithoutAccount() {
+        expectThrows(ValidationException.class, () -> AzureConfiguration.fromMap(Map.of(), Set.of("key")));
+    }
+
     public void testFromMapWithUnknownParamsThrows() {
         expectThrows(ValidationException.class, () -> AzureConfiguration.fromMap(Map.of("other_param", "value")));
     }

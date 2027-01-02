@@ -334,15 +334,15 @@ public class PushExpressionToLoadIT extends ESRestTestCase {
         String min = "192.168.0." + between(0, 255);
         String max = "192.168.3." + between(0, 255);
         testHighCardinality(
+            IndexVersions.COLUMNAR_IP_FIELD,
             b -> b.startObject("test").field("type", "ip").endObject(),
             b -> b.startArray("test").value(min).value(max).endArray(),
             "| EVAL test = MV_MIN(test)",
             matchesList().item(min),
-            // Like keyword, high-cardinality ip stores values as ArrayOrderInlineNull binary doc values, so MV_MIN must push down into
-            // the array-order reader. Reading these with the SeparateCount reader misparses the [valueLen+1] slot prefixes.
+            // Before COLUMNAR_IP_FIELD, high-cardinality ip stores values as ArrayOrderInlineNull binary doc values, so MV_MIN must push
+            // down into the array-order reader. Reading these with the SeparateCount reader misparses the [valueLen+1] slot prefixes.
             matchesMap().entry("test:column_at_a_time:MvMinBytesRefsFromBinary.ArrayOrderInlineNull", 1),
-            // The in-order column is what an ip field is written in whichever doc-values format the index uses.
-            matchesMap().entry("test:column_at_a_time:MvMinBytesRefsFromBinary.ArrayOrderInlineNull", 1)
+            matchesMap().entry("test:column_at_a_time:MinFromColumnarPayload", 1)
         );
     }
 
@@ -499,13 +499,13 @@ public class PushExpressionToLoadIT extends ESRestTestCase {
         String min = "192.168.0." + between(0, 255);
         String max = "192.168.3." + between(0, 255);
         testHighCardinality(
+            IndexVersions.COLUMNAR_IP_FIELD,
             b -> b.startObject("test").field("type", "ip").endObject(),
             b -> b.startArray("test").value(min).value(max).endArray(),
             "| EVAL test = MV_MAX(test)",
             matchesList().item(max),
             matchesMap().entry("test:column_at_a_time:MvMaxBytesRefsFromBinary.ArrayOrderInlineNull", 1),
-            // The in-order column is what an ip field is written in whichever doc-values format the index uses.
-            matchesMap().entry("test:column_at_a_time:MvMaxBytesRefsFromBinary.ArrayOrderInlineNull", 1)
+            matchesMap().entry("test:column_at_a_time:MvMaxBytesRefsFromColumnarPayload", 1)
         );
     }
 
@@ -1465,8 +1465,32 @@ public class PushExpressionToLoadIT extends ESRestTestCase {
         MapMatcher expectedInlineLoaders,
         MapMatcher expectedPayloadLoaders
     ) throws IOException {
+        testHighCardinality(
+            IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG,
+            mapping,
+            doc,
+            eval,
+            expectedValue,
+            expectedInlineLoaders,
+            expectedPayloadLoaders
+        );
+    }
+
+    /**
+     * As above, for a field type that moved to the ColumNAR payload at {@code columnarSince}, which is later than the codec itself for
+     * {@code ip}.
+     */
+    private void testHighCardinality(
+        IndexVersion columnarSince,
+        CheckedConsumer<XContentBuilder, IOException> mapping,
+        CheckedConsumer<XContentBuilder, IOException> doc,
+        String eval,
+        Matcher<?> expectedValue,
+        MapMatcher expectedInlineLoaders,
+        MapMatcher expectedPayloadLoaders
+    ) throws IOException {
         indexValue(mapping, doc, IndexMode.COLUMNAR.getName());
-        final MapMatcher expectedLoaders = usesColumnarCodec("test") ? expectedPayloadLoaders : expectedInlineLoaders;
+        final MapMatcher expectedLoaders = createdOnOrAfter("test", columnarSince) ? expectedPayloadLoaders : expectedInlineLoaders;
         assertPushdown(
             """
                 FROM test
@@ -1489,11 +1513,8 @@ public class PushExpressionToLoadIT extends ESRestTestCase {
         );
     }
 
-    /**
-     * Whether the strict-columnar {@code index} writes its doc values with the ColumNAR codec, which every such index created from
-     * {@link IndexVersions#COLUMNAR_CODEC_NO_FEATURE_FLAG} does.
-     */
-    private static boolean usesColumnarCodec(String index) throws IOException {
+    /** Whether {@code index} was created at {@code version} or later, which is when its doc values moved to the ColumNAR codec. */
+    private static boolean createdOnOrAfter(String index, IndexVersion version) throws IOException {
         Request request = new Request("GET", "/" + index + "/_settings/index.version.created");
         request.addParameter("flat_settings", "true");
         Map<String, Object> response = entityToMap(client().performRequest(request).getEntity(), XContentType.JSON);
@@ -1502,7 +1523,7 @@ public class PushExpressionToLoadIT extends ESRestTestCase {
         @SuppressWarnings("unchecked")
         Map<String, Object> settings = (Map<String, Object>) forIndex.get("settings");
         Object created = settings.get("index.version.created");
-        return IndexVersion.fromId(Integer.parseInt(created.toString())).onOrAfter(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG);
+        return IndexVersion.fromId(Integer.parseInt(created.toString())).onOrAfter(version);
     }
 
     private void test(

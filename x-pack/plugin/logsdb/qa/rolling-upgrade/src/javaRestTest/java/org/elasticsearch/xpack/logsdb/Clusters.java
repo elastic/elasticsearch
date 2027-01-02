@@ -12,6 +12,7 @@ import org.elasticsearch.test.cluster.local.LocalClusterSpecBuilder;
 import org.elasticsearch.test.cluster.local.distribution.DistributionType;
 import org.elasticsearch.test.cluster.util.Version;
 
+import java.util.UUID;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.test.ESTestCase.inFipsJvm;
@@ -51,6 +52,7 @@ public class Clusters {
 
         // define cluster
         var cluster = ElasticsearchCluster.local()
+            .name(uniqueClusterName())
             .distribution(DistributionType.DEFAULT)
             .setting("xpack.security.enabled", "true")
             .user(user, pass)
@@ -69,6 +71,16 @@ public class Clusters {
         }
 
         return cluster;
+    }
+
+    /**
+     * Builds a cluster name that is unique per cluster instance. The default name comes from the seeded test random, so suites that
+     * run in parallel with the same seed would all get the same {@code cluster.name}. Nodes with the same cluster name pass the
+     * transport handshake, so clusters on the same host can discover and try to join each other, which leaves them without a master.
+     * A name from {@link UUID#randomUUID()} does not depend on the test seed.
+     */
+    private static String uniqueClusterName() {
+        return "logsdb-rolling-upgrade-" + UUID.randomUUID().toString().substring(0, 8);
     }
 
     private static boolean supportRetryOnShardFailures(Version version) {

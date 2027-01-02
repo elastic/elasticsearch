@@ -225,6 +225,8 @@ public interface BlockLoaderFunctionConfig {
         V_L1NORM,
         V_L2NORM,
         TIME_SERIES_METADATA,
-        EXTRACT_FLATTENED_SUBFIELD
+        EXTRACT_FLATTENED_SUBFIELD,
+        /** Whether the field has a value, loaded without reading the value. Backs {@code field IS NOT NULL}. */
+        IS_NOT_NULL
     }
 }

@@ -212,7 +212,10 @@ public class PITAwareQueryClient extends BasicQueryClient {
         if (crossProject && projectRouting != null) {
             request.projectRouting(projectRouting);
         }
-        request.indexFilter(filter);
+        // Opening a PIT cannot see request runtime mappings. Only apply the filter here if it can be evaluated with index mappings.
+        if (cfg.runtimeMappings() == null || cfg.runtimeMappings().isEmpty()) {
+            request.indexFilter(filter);
+        }
 
         client.execute(TransportOpenPointInTimeAction.TYPE, request, listener.delegateFailureAndWrap((l, r) -> {
             pitId = r.getPointInTimeId();

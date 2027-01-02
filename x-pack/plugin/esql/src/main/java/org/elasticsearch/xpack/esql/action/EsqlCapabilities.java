@@ -4465,6 +4465,14 @@ public class EsqlCapabilities {
         FIX_PROMQL_WITHOUT_DROPS_METRIC_NAME(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
+         * PromQL arithmetic and comparison operators over operands that cannot share one aggregate, such as different
+         * {@code offset}s, different windows in an instant query, an aggregate beside a raw vector or {@code count_values},
+         * {@code topk}, {@code bottomk}, {@code limitk}, {@code limit_ratio}, and {@code scalar()} beside a labeled vector,
+         * and vector matching with {@code on}, {@code ignoring}, {@code group_left} or {@code group_right} over operands
+         * that keep their labels in the time series metadata. Gates csv-spec coverage of those shapes.
+         */
+        PROMQL_BINARY_INDEPENDENT_JOIN(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+        /**
          * Support for the PromQL {@code sort} and {@code sort_desc} functions, which order an instant vector by sample value.
          */
         PROMQL_SORT(PROMQL_COMMAND_V0.isEnabled()),

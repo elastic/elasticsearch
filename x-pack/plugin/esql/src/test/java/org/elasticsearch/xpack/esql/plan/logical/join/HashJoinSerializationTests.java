@@ -78,6 +78,18 @@ public class HashJoinSerializationTests extends AbstractLogicalPlanSerialization
         return new HashJoin(instance.source(), left, right, leftFields, rightFields, addedFields, kind, ExecuteLocation.ANY);
     }
 
+    /**
+     * {@link HashJoin.Kind} goes over the wire by ordinal, so every entry keeps its place and a new one goes at the end. An entry
+     * inserted in the middle makes a node of another version read a {@code LEFT OUTER JOIN} as an {@code INNER JOIN}.
+     */
+    public void testKindOrdinals() {
+        assertThat(HashJoin.Kind.PROMQL_ONE_TO_ONE.ordinal(), equalTo(0));
+        assertThat(HashJoin.Kind.PROMQL_MANY_TO_ONE.ordinal(), equalTo(1));
+        assertThat(HashJoin.Kind.ESQL_LEFT_OUTER_JOIN.ordinal(), equalTo(2));
+        assertThat(HashJoin.Kind.ESQL_INNER_JOIN.ordinal(), equalTo(3));
+        assertThat(HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER.ordinal(), equalTo(4));
+    }
+
     public void testNotSentToNodeThatCantRunIt() {
         HashJoin hashJoin = createTestInstance();
         IllegalStateException e = expectThrows(

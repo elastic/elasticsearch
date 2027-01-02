@@ -34,6 +34,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.inference.InferencePlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
@@ -289,9 +290,13 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
             // (which is a no-op against the constant-TRUE sentinel column anyway).
             // Nor do we copy a filter into the subquery of an IndependentSubqueryJoin: pushIntoSubquery has already moved there every
             // filter that may go, and the ones left must stay above the join.
+            // Nor into the build side of a HashJoin, a PromQL operand with projections of its own until the session swaps in its
+            // result: its own rules move the pushed filter below those projections, so the right side would never be recognized as
+            // already filtered, and the filter would be pushed again on every pass.
             if (scoped.rightFilters.isEmpty() == false
                 && join instanceof InlineJoin == false
                 && join instanceof IndependentSubqueryJoin == false
+                && join instanceof HashJoin == false
                 && right instanceof LocalRelation == false) {
                 List<Expression> rightPushableFilters = buildRightPushableFilters(scoped.rightFilters, foldCtx);
                 if (rightPushableFilters.isEmpty() == false) {

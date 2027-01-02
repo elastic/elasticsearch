@@ -65,6 +65,15 @@ public class TimeSeriesMetadataSetTests extends AbstractScalarFunctionTestCase {
                 "{\"job\":\"api\",\"pod\":[\"b\",\"c\"]}"
             )
         );
+        suppliers.add(
+            set(
+                "copies other values as text",
+                "{\"ok\":true,\"shard\":[1,2]}",
+                "pod",
+                "a",
+                "{\"ok\":\"true\",\"pod\":\"a\",\"shard\":[\"1\",\"2\"]}"
+            )
+        );
         // A missing value removes the key and a missing metadata is the empty one, each beside the other argument set.
         suppliers.add(set("null value removes the key", keys, "pod", null, "{\"job\":\"api\"}"));
         suppliers.add(set("null value of an absent key", keys, "env", null, keys));
@@ -100,6 +109,10 @@ public class TimeSeriesMetadataSetTests extends AbstractScalarFunctionTestCase {
                 "{\"labels\":{\"job\":\"web\"},\"region\":\"eu\"}"
             )
         );
+        // Removing a key leaves an object at its path alone: host.name is another label than host.
+        String nested = "{\"host\":{\"name\":\"p\"},\"region\":\"eu\"}";
+        suppliers.add(set("null value beside an object at its path", nested, "host", null, nested));
+        suppliers.add(set("empty value beside an object at its path", nested, "host", "", nested));
         return parameterSuppliersFromTypedData(suppliers);
     }
 

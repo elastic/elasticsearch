@@ -76,6 +76,9 @@ import static org.hamcrest.Matchers.startsWith;
  *     <li>{@code ne_rt_mix}: two indices, one defines {@code items.calc} as a runtime field and the other maps it as a child of
  *     nested {@code items}.</li>
  *     <li>{@code ne_rt_types}: as {@code ne_rt_mix}, but the child is a {@code keyword} and the runtime field a {@code long}.</li>
+ *     <li>{@code ne_rt_unmapped}: as {@code ne_rt_mix}, but the index with the runtime field does not map {@code items}, and field
+ *     caps reports {@code items} there as an {@code object}.</li>
+ *     <li>{@code ne_rt_absent}: as {@code ne_rt_unmapped}, but field caps does not report {@code items} in that index.</li>
  *     <li>{@code ne_rt_qty}: {@code id} and nested {@code items}, with a runtime {@code long} {@code items.qty}.</li>
  *     <li>{@code ne_rt_qty_mix}: {@code ne} and {@code ne_rt_qty}.</li>
  *     <li>{@code ne_rt_cross}: two indices, one defines {@code items.a} as a runtime field and maps {@code items.b} as a child of
@@ -824,14 +827,14 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     }
 
     public void testRuntimeFieldInOneIndexAndChildInAnotherDoesNotStopAnExpansionThatDoesNotUseIt() {
-        for (String index : List.of("ne_rt_mix", "ne_rt_types")) {
+        for (String index : List.of("ne_rt_mix", "ne_rt_types", "ne_rt_unmapped", "ne_rt_absent")) {
             LogicalPlan plan = nestedAnalyzer().query("FROM " + index + " | NESTED_EXPAND items | KEEP id");
             assertThat(index, names(plan.output()), contains("id"));
         }
     }
 
     public void testRuntimeFieldInOneIndexAndChildInAnotherIsKeptAsUnsupported() {
-        for (String index : List.of("ne_rt_mix", "ne_rt_types")) {
+        for (String index : List.of("ne_rt_mix", "ne_rt_types", "ne_rt_unmapped", "ne_rt_absent")) {
             LogicalPlan plan = nestedAnalyzer().query("FROM " + index + " | NESTED_EXPAND items | KEEP id, items.calc");
             assertThat(index, names(plan.output()), contains("id", "items.calc"));
             assertThat(index, types(plan.output()), contains(DataType.KEYWORD, DataType.UNSUPPORTED));
@@ -849,7 +852,9 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     public void testRuntimeFieldInOneIndexAndChildInAnotherIsAnErrorWhenUsed() {
         for (String query : List.of(
             "FROM ne_rt_mix | NESTED_EXPAND items | WHERE items.calc > 1 | KEEP id",
-            "FROM ne_rt_types | NESTED_EXPAND items | EVAL s = TO_STRING(items.calc) | KEEP s"
+            "FROM ne_rt_types | NESTED_EXPAND items | EVAL s = TO_STRING(items.calc) | KEEP s",
+            "FROM ne_rt_unmapped | NESTED_EXPAND items | WHERE items.calc > 1 | KEEP id",
+            "FROM ne_rt_absent | NESTED_EXPAND items | WHERE items.calc > 1 | KEEP id"
         )) {
             nestedAnalyzer().error(
                 query,
@@ -1052,6 +1057,47 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                         field("id", "keyword"),
                         field("items", "nested"),
                         new IndexFieldCapabilitiesBuilder("items.qty", "long").isRuntimeField(true).build()
+                    )
+                )
+            )
+            .addIndex(
+                "ne_rt_unmapped",
+                resolution(
+                    "ne_rt_unmapped",
+                    index(
+                        "ne_rt_unmapped_a",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "object"),
+                        new IndexFieldCapabilitiesBuilder("items.calc", "long").isRuntimeField(true).build()
+                    ),
+                    index(
+                        "ne_rt_unmapped_b",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.sku", "keyword"),
+                        field("items.calc", "long")
+                    )
+                )
+            )
+            .addIndex(
+                "ne_rt_absent",
+                resolution(
+                    "ne_rt_absent",
+                    index(
+                        "ne_rt_absent_a",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        new IndexFieldCapabilitiesBuilder("items.calc", "long").isRuntimeField(true).build()
+                    ),
+                    index(
+                        "ne_rt_absent_b",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.sku", "keyword"),
+                        field("items.calc", "long")
                     )
                 )
             )

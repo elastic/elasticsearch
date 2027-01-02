@@ -36,6 +36,13 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
           }
         }""";
 
+    private static final String RUNTIME_WITHOUT_THE_NESTED_FIELD = """
+        {
+          "dynamic": false,
+          "runtime": { "items.calc": { "type": "long" } },
+          "properties": { "id": { "type": "keyword" } }
+        }""";
+
     private static final String CHILD = """
         {
           "properties": {
@@ -225,6 +232,32 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
                 )
             );
         }
+    }
+
+    public void testRuntimeFieldInAnIndexWithoutTheNestedFieldAndChildInAnotherIsAnErrorOnlyWhenUsed() {
+        requireNestedExpand();
+        createIndex("rt", RUNTIME_WITHOUT_THE_NESTED_FIELD, randomBoolean());
+        createIndex("mp", CHILD, false);
+        assertRows(
+            "FROM rt, mp METADATA _index | NESTED_EXPAND items | KEEP _index, items.qty | SORT _index, items.qty",
+            List.of(List.of("mp", 1L), List.of("mp", 2L), Arrays.asList("rt", (Object) null))
+        );
+        assertRows("FROM rt, mp METADATA _index | WHERE NESTED_ANY(items.qty > 1) | KEEP _index, id", List.of(List.of("mp", "a")));
+        VerificationException expand = expectThrows(
+            VerificationException.class,
+            () -> run("FROM rt, mp | NESTED_EXPAND items | WHERE items.calc > 0 | KEEP id").close()
+        );
+        assertThat(
+            expand.getMessage(),
+            containsString(
+                "NESTED_EXPAND cannot read [items.calc]: it is a runtime field in some indices and a field of nested [items] in others"
+            )
+        );
+        VerificationException any = expectThrows(
+            VerificationException.class,
+            () -> run("FROM rt, mp | WHERE NESTED_ANY(items.calc > 0) | KEEP id").close()
+        );
+        assertThat(any.getMessage(), containsString("NESTED_ANY cannot read [items.calc]: it is a runtime field in some indices"));
     }
 
     private void createRuntimeAndChildIndices() {

@@ -1,0 +1,7 @@
+area: ES|QL
+issues:
+ - 169739
+pr: 171790
+summary: "[Nested] Reject a runtime field under a nested path that its own index does\
+  \ not map"
+type: bug

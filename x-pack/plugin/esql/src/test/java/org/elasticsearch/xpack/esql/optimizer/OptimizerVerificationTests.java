@@ -78,6 +78,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.startsWith;
 
 public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTests {
 
@@ -153,7 +154,7 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     /**
      * A hybrid-search FORK: retrieve lexically in one branch, by a structured filter in the other, and merge. The
      * top-N in each branch is deliberate - it is a pipeline breaker, which is what stops
-     * {@code PushDownFiltersIntoFork} moving a following filter into the branches and leaves it searching the
+     * {@code PushDownFilterAndLimitIntoUnionAll} moving a following filter into the branches and leaves it searching the
      * merged column.
      */
     private static final String HYBRID_FORK = """
@@ -167,7 +168,7 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
      * analyzes it with the standard analyzer. Where the column comes from a mapped {@code text} field, that
      * substitution silently ignores the field's own analyzer, so it is rejected rather than answered wrongly.
      * <p>
-     * Whether the substitution happens at all is decided by push-down: {@code PushDownFiltersIntoFork} moves the
+     * Whether the substitution happens at all is decided by push-down: {@code PushDownFilterAndLimitIntoUnionAll} moves the
      * filter into the branches when at least one of them has no pipeline breaker, which restores an index-backed
      * search. The top-N in each branch of {@link #HYBRID_FORK} is what keeps the filter above the merge.
      */
@@ -211,6 +212,21 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     public void testRuntimeKeywordSearchAllowedAfterFork() {
         // a keyword column is not analyzed, so there is no mapping analyzer for the merge to lose
         optimize(fullTextAnalyzer().query(HYBRID_FORK + "| KEEP tags | WHERE match(tags, \"data\")"));
+    }
+
+    /**
+     * A FORK over a subquery union whose subqueries end in an unbounded SORT. The union gets an implicit LIMIT in each
+     * subquery, and only then does the FORK decide whether it takes the filter. With the limits in place no branch can
+     * accept a pipeline breaker, so the filter stays above the FORK and the keyword search runs on the merged column.
+     * If the FORK decided before the limits were added, it would push the filter below them and reject the search as
+     * coming after SORT and LIMIT.
+     */
+    public void testRuntimeKeywordSearchAllowedAfterForkOverUnionWithUnboundedSort() {
+        optimize(fullTextAnalyzer().query("""
+            FROM (FROM test | SORT id), (FROM test | SORT id)
+            | FORK (WHERE id > 0) (WHERE id < 10)
+            | WHERE match(tags, "data")
+            """));
     }
 
     public void testRuntimeTextSearchAllowedAfterForkWithDeclaredValuesAnalyzer() {
@@ -274,7 +290,7 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     /**
      * A subquery union merges columns exactly as {@code FORK} does, but it does not share {@code FORK}'s exposure to
      * the analyzer substitution, because {@code PushDownFilterAndLimitIntoUnionAll} pushes the filter into every
-     * branch unconditionally - there is no pipeline-breaker bail-out like {@code PushDownFiltersIntoFork}'s. Pushed
+     * branch unconditionally - the pipeline-breaker bail-out applies to a {@code FORK} only. Pushed
      * this far, the filter lands positioned after each branch's own {@code SORT ... | LIMIT ...} (folded into a
      * {@code TopN}), which is rejected for the same reason a plain, non-union query in that shape would be: an
      * index-backed search cannot run after a command that has already reduced or reordered the rows. That rejection
@@ -310,6 +326,28 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
             assertThat(search.isRuntimeSearch(), is(false));
             assertThat(search.field(), instanceOf(FieldAttribute.class));
         }
+    }
+
+    /**
+     * The pushed filter's source is the behavior this rule has to keep. A FORK filter keeps the WHERE the user wrote
+     * after the FORK, so a search that lands above a branch LIMIT is reported there and the command is named "LIMIT".
+     * A UnionAll filter takes the branch source. That source is the LIMIT, so the same check prints the LIMIT text and
+     * the caret is on that LIMIT.
+     */
+    public void testPushedFilterKeepsForkWhereSourceAndUnionBranchSource() {
+        String fork = "FROM test | FORK (WHERE id > 0) (WHERE id < 10 | LIMIT 5) | WHERE match(title, \"data\")";
+        int whereColumn = fork.lastIndexOf("| WHERE match") + "| ".length() + 1;
+        assertThat(
+            error(fullTextAnalyzer().query(fork)),
+            startsWith("1:" + whereColumn + ": [MATCH] function cannot be used after LIMIT when it targets an indexed field")
+        );
+
+        String union = "FROM (FROM test | WHERE id > 0 | LIMIT 5), (FROM test | WHERE id < 10) | WHERE match(title, \"data\")";
+        int limitColumn = union.indexOf("LIMIT 5") + 1;
+        assertThat(
+            error(fullTextAnalyzer().query(union)),
+            startsWith("1:" + limitColumn + ": [MATCH] function cannot be used after LIMIT 5 when it targets an indexed field")
+        );
     }
 
     /**
@@ -695,6 +733,22 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         Knn knn = findKnn(plan);
         assertThat(knn.isRuntimeSearch(), is(false));
         assertThat(knn.field(), instanceOf(FieldAttribute.class));
+    }
+
+    /**
+     * A FORK over a subquery union whose subqueries end in an unbounded SORT, followed by a KNN. The union gets an implicit
+     * LIMIT in each subquery before the FORK decides whether it takes the filter, the same order as the FORK keyword search
+     * above. The KNN is accepted, and the filter stays above the FORK where the KNN is a runtime search on the merged column.
+     */
+    public void testKnnAfterForkOverUnionWithUnboundedSort() {
+        assumeKnnRuntimeEnabled();
+        // a runtime KNN needs every node to know it, so the test pins the current version in both version modes
+        var plan = optimizeWithMinimumVersion(subqueryAnalyzer(), TransportVersion.current(), """
+            FROM (FROM colors | SORT id), (FROM colors | SORT id)
+            | FORK (WHERE id > 0) (WHERE id < 10)
+            | WHERE KNN(rgb_vector, "007800")
+            """);
+        findKnn(plan);
     }
 
     // Older nodes don't support runtime MATCH options (see Match#writeTo)

@@ -23,11 +23,14 @@ import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.xpack.esql.SerializationTestUtils;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.expression.function.vector.CosineSimilarity;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 
@@ -71,7 +74,8 @@ public class FetchRequestTests extends AbstractWireSerializingTestCase<FetchRequ
             ),
             randomList(0, 5, FetchRequestTests::randomShardDocs),
             randomConfiguration(),
-            randomList(1, 4, FetchRequestTests::randomField)
+            randomList(1, 4, FetchRequestTests::randomField),
+            randomList(0, 2, FetchRequestTests::randomComputed)
         );
         request.setParentTask(randomAlphaOfLength(10), randomNonNegativeLong());
         return request;
@@ -83,11 +87,13 @@ public class FetchRequestTests extends AbstractWireSerializingTestCase<FetchRequ
         String clusterAlias = instance.clusterAlias();
         List<FetchRequest.ShardDocs> shards = instance.shardDocs();
         List<Attribute> attributes = instance.attributes();
-        switch (between(0, 3)) {
+        List<Alias> computed = instance.computed();
+        switch (between(0, 4)) {
             case 0 -> sessionId = randomValueOtherThan(sessionId, () -> randomAlphaOfLength(10));
             case 1 -> clusterAlias = randomValueOtherThan(clusterAlias, () -> randomAlphaOfLength(5));
             case 2 -> shards = randomValueOtherThan(shards, () -> randomList(0, 5, FetchRequestTests::randomShardDocs));
             case 3 -> attributes = randomValueOtherThan(attributes, () -> randomList(1, 4, FetchRequestTests::randomField));
+            case 4 -> computed = randomValueOtherThan(computed, () -> randomList(0, 2, FetchRequestTests::randomComputed));
             default -> throw new AssertionError("unknown mutation");
         }
         FetchRequest mutated = new FetchRequest(
@@ -96,7 +102,8 @@ public class FetchRequestTests extends AbstractWireSerializingTestCase<FetchRequ
             new OriginalIndices(instance.indices(), instance.indicesOptions()),
             shards,
             instance.configuration(),
-            attributes
+            attributes,
+            computed
         );
         mutated.setParentTask(instance.getParentTask());
         return mutated;
@@ -210,7 +217,8 @@ public class FetchRequestTests extends AbstractWireSerializingTestCase<FetchRequ
                 new OriginalIndices(new String[] { "index" }, IndicesOptions.strictExpandOpen()),
                 List.of(),
                 randomConfiguration(),
-                List.of(randomField(), doc)
+                List.of(randomField(), doc),
+                List.of()
             )
         );
         assertThat(e.getMessage(), containsString("a fetch can't load"));
@@ -226,7 +234,8 @@ public class FetchRequestTests extends AbstractWireSerializingTestCase<FetchRequ
             new OriginalIndices(new String[] { "index" }, IndicesOptions.strictExpandOpen()),
             List.of(),
             randomConfiguration("FROM index", randomValueOtherThanMany(Map::isEmpty, () -> randomTables())),
-            List.of(randomField())
+            List.of(randomField()),
+            List.of()
         );
         assertThat(request.configuration().tables(), anEmptyMap());
     }
@@ -261,6 +270,18 @@ public class FetchRequestTests extends AbstractWireSerializingTestCase<FetchRequ
         String name = randomAlphaOfLength(6);
         DataType type = randomFrom(DataType.KEYWORD, DataType.LONG, DataType.INTEGER, DataType.DOUBLE);
         return new FieldAttribute(Source.EMPTY, name, new EsField(name, type, Map.of(), true, EsField.TimeSeriesFieldType.NONE));
+    }
+
+    /** A call of a vector similarity function over a field, which the nodes compute while they load. */
+    private static Alias randomComputed() {
+        String name = randomAlphaOfLength(6);
+        EsField vector = new EsField(name, DataType.DENSE_VECTOR, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+        Literal query = new Literal(Source.EMPTY, List.of(randomFloat(), randomFloat()), DataType.DENSE_VECTOR);
+        return new Alias(
+            Source.EMPTY,
+            randomAlphaOfLength(4),
+            new CosineSimilarity(Source.EMPTY, new FieldAttribute(Source.EMPTY, name, vector), query)
+        );
     }
 
     private static FetchRequest.ShardDocs randomShardDocs() {

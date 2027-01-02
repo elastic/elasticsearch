@@ -33,6 +33,7 @@ import org.elasticsearch.xpack.esql.expression.Foldables;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.First;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FirstDocId;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
+import org.elasticsearch.xpack.esql.expression.function.blockloader.EvaluatedOnDataNodes;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
@@ -65,12 +66,14 @@ import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.stream.Collectors;
 
 import static org.elasticsearch.transport.RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
 import static org.elasticsearch.transport.RemoteClusterAware.isRemoteIndexName;
@@ -153,6 +156,9 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      */
     public static final TransportVersion PLANNER_MINIMUM = TransportVersion.fromName("esql_fetch_action");
 
+    /** The transport version every node needs before a coordinator plans columns that the nodes compute. */
+    public static final TransportVersion COMPUTED_MINIMUM = TransportVersion.fromName("esql_fetch_computed");
+
     /**
      * The transport version every node needs before a coordinator plans a fetch that reads the readers of the query's
      * snapshot. A data node without it refuses to send documents without fetch contexts of its own.
@@ -194,13 +200,16 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             return declined(plan, "the query is approximated");
         }
         Shape shape = shape(plan, context.minimumVersion(), context.configuration());
-        if (mode == FetchPhaseMode.AUTO && shape instanceof Candidate candidate) {
-            shape = paysOff(candidate);
+        boolean computeInTheFetch = context.configuration().pragmas().evaluateOnDataNodes()
+            && context.minimumVersion().supports(COMPUTED_MINIMUM);
+        if (shape instanceof Candidate candidate) {
+            LogicalPlan rewritten = rewrite(plan, candidate, computeInTheFetch);
+            if (mode == FetchPhaseMode.AUTO && paysOff(candidate, computesInTheFetch(rewritten)) instanceof Declined declined) {
+                return declined(plan, declined.reason());
+            }
+            return rewritten;
         }
-        return switch (shape) {
-            case Declined declined -> declined(plan, declined.reason());
-            case Candidate candidate -> rewrite(plan, candidate);
-        };
+        return declined(plan, ((Declined) shape).reason());
     }
 
     /**
@@ -1050,9 +1059,12 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * <p>
      * Once the round trip is paid, the fetch defers every column {@link #demand} allows, not only the large ones.
      * <p>
+     * A fetch that computes columns from inputs the nodes never send saves those inputs for every row the nodes keep. Where the
+     * cut sits over one relation, it still has to pass the shard check. After a {@code FORK} it pays off as it is.
+     * <p>
      * A fetch from a remote cluster costs more, see {@link #tooLittleAcrossClusters}, so it must pass that check too.
      */
-    private static Shape paysOff(Candidate candidate) {
+    private static Shape paysOff(Candidate candidate, boolean computesInTheFetch) {
         // the branches of a FORK read the same indices, so the relation of the first one tells for all of them
         if (isLocal(candidate.relation()) == false) {
             Declined tooLittle = tooLittleAcrossClusters(candidate);
@@ -1061,8 +1073,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             }
         }
         return candidate.branchRows().isPresent()
-            ? paysOffAfterAFork(candidate, candidate.branchRows().getAsLong())
-            : paysOffOverOneRelation(candidate);
+            ? paysOffAfterAFork(candidate, candidate.branchRows().getAsLong(), computesInTheFetch)
+            : paysOffOverOneRelation(candidate, computesInTheFetch);
     }
 
     /**
@@ -1101,18 +1113,18 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      *     load, stored or synthetic, so skipping it for the dropped rows is what pays for the round trip.</li>
      * </ul>
      */
-    private static Shape paysOffOverOneRelation(Candidate candidate) {
+    private static Shape paysOffOverOneRelation(Candidate candidate, boolean computesInTheFetch) {
         if (hasOneShard(candidate.relation())) {
             return new Declined("the relation has one shard, whose node loads the deferred columns of the winners only");
         }
-        if (candidate.fetched().stream().noneMatch(PlanFetch::isSource)) {
+        if (computesInTheFetch == false && candidate.fetched().stream().noneMatch(PlanFetch::isSource)) {
             return new Declined("the fetch defers no [_source], so it saves too little to pay for its round trip");
         }
         return candidate;
     }
 
     /**
-     * {@link #paysOff} for a cut over the rows of a {@code FORK}.
+     * {@link #paysOff} for a cut over the rows of a {@code FORK}. A fetch that computes columns pays off as it is, otherwise:
      * <ul>
      *     <li>The branches must keep at least twice the rows of the cut. When they fill their limits, the cut drops at least
      *     half of the rows whose columns the eager plan loads.</li>
@@ -1125,7 +1137,10 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      *
      * @param branchRows how many rows the branches keep together at most
      */
-    private static Shape paysOffAfterAFork(Candidate candidate, long branchRows) {
+    private static Shape paysOffAfterAFork(Candidate candidate, long branchRows, boolean computesInTheFetch) {
+        if (computesInTheFetch) {
+            return candidate;
+        }
         long rowsOfTheCut = limitOf(candidate.cut());
         if (branchRows < 2 * rowsOfTheCut) {
             return new Declined(
@@ -1140,6 +1155,24 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             return new Declined("the fetch loads no [_source] or [text] field, so it saves too little to pay for its round trip");
         }
         return candidate;
+    }
+
+    /** Whether the nodes compute a column from an input the fetch no longer loads. */
+    private static boolean computesInTheFetch(LogicalPlan plan) {
+        return plan.anyMatch(node -> {
+            if (node instanceof Fetch fetch) {
+                AttributeSet loaded = AttributeSet.of(fetch.fetchedAttributes());
+                return fetch.computed()
+                    .stream()
+                    .anyMatch(
+                        alias -> alias.child()
+                            .references()
+                            .stream()
+                            .anyMatch(read -> read instanceof FieldAttribute && loaded.contains(read) == false)
+                    );
+            }
+            return false;
+        });
     }
 
     private static boolean isLarge(Attribute fetched) {
@@ -1305,26 +1338,144 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         return indexExpression.startsWith("-") ? isRemoteIndexName(indexExpression.substring(1)) : isRemoteIndexName(indexExpression);
     }
 
-    private static LogicalPlan rewrite(LogicalPlan plan, Candidate candidate) {
+    private static LogicalPlan rewrite(LogicalPlan plan, Candidate candidate, boolean computeInTheFetch) {
         UnaryPlan cut = candidate.cut();
         Fetch fetch = new Fetch(
             cut.source(),
             candidate.rowsOfTheCut(),
             candidate.doc(),
             candidate.fetched(),
+            List.of(),
             candidate.relation().indexPattern(),
             indicesByCluster(candidate.relation())
         );
 
-        LogicalPlan afterTheFetch = candidate.relabeled().isEmpty() ? fetch : new Eval(cut.source(), fetch, candidate.relabeled());
-
         // the query returns what it returned before, never _doc
-        LogicalPlan rewritten = plan.transformDown(LogicalPlan.class, node -> node == cut ? afterTheFetch : node);
+        LogicalPlan rewritten = plan.transformDown(LogicalPlan.class, node -> node == cut ? fetch : node);
+        rewritten = computeInTheFetch
+            ? computeInTheFetch(rewritten, plan.output(), candidate.relabeled())
+            : relabelAfterTheFetch(rewritten, candidate.relabeled());
         if (sameIds(rewritten.output(), plan.output()) == false) {
             rewritten = new Project(plan.source(), rewritten, plan.output());
         }
         logger.debug("fetch phase planned: eager {}, deferred {}", candidate.eager(), candidate.fetched());
         return rewritten;
+    }
+
+    /**
+     * An {@code EVAL} after the fetch that holds a call a field loader evaluates moves into the fetch, so the columns it reads
+     * never leave the nodes. A column that nothing else reads is no longer fetched.
+     */
+    private static LogicalPlan computeInTheFetch(LogicalPlan plan, List<Attribute> output, List<Alias> relabeled) {
+        Set<String> relabeledNames = relabeled.stream().map(Alias::name).collect(Collectors.toSet());
+        LogicalPlan absorbed = plan.transformUp(Eval.class, eval -> absorbIntoTheFetchBelow(eval, relabeledNames));
+        LogicalPlan computing = relabelAfterTheFetch(absorbed, relabeled);
+        if (absorbed == plan) {
+            return computing;
+        }
+        AttributeSet.Builder read = AttributeSet.builder();
+        computing.forEachDown(node -> read.addAll(node.references()));
+        read.addAll(output);
+        AttributeSet reads = read.build();
+        return computing.transformDown(
+            Fetch.class,
+            fetch -> new Fetch(
+                fetch.source(),
+                fetch.child(),
+                fetch.doc(),
+                fetch.fetchedAttributes().stream().filter(reads::contains).toList(),
+                fetch.computed(),
+                fetch.indexPattern(),
+                fetch.originalIndices()
+            )
+        );
+    }
+
+    /** Puts the columns computed from the fetched ones right on top of the fetch, where the commands above read them. */
+    private static LogicalPlan relabelAfterTheFetch(LogicalPlan plan, List<Alias> relabeled) {
+        if (relabeled.isEmpty()) {
+            return plan;
+        }
+        return plan.transformUp(Fetch.class, fetch -> new Eval(fetch.source(), fetch, relabeled));
+    }
+
+    /**
+     * The aliases of an {@code EVAL} that the nodes can compute move into the fetch, and the others stay in an {@code EVAL}
+     * above. Below a {@code WHERE} or a {@code LIMIT} only the calls a field loader evaluates move, so the other columns never
+     * run on a row the {@code WHERE} or the {@code LIMIT} dropped.
+     */
+    private static LogicalPlan absorbIntoTheFetchBelow(Eval eval, Set<String> relabeledNames) {
+        List<UnaryPlan> rowDroppers = new ArrayList<>();
+        LogicalPlan below = eval.child();
+        while (below instanceof Filter || below instanceof Limit) {
+            rowDroppers.add((UnaryPlan) below);
+            below = ((UnaryPlan) below).child();
+        }
+        if (below instanceof Fetch fetch == false) {
+            return eval;
+        }
+        List<Alias> kept = new ArrayList<>();
+        LogicalPlan absorbed = absorb(eval, (Fetch) below, relabeledNames, rowDroppers.isEmpty() == false, kept);
+        if (absorbed == eval) {
+            return eval;
+        }
+        for (int i = rowDroppers.size() - 1; i >= 0; i--) {
+            absorbed = rowDroppers.get(i).replaceChild(absorbed);
+        }
+        return kept.isEmpty() ? absorbed : new Eval(eval.source(), absorbed, kept);
+    }
+
+    /**
+     * @param callsOnly whether only the calls a field loader evaluates move. The aliases that don't move, because the nodes can't
+     *                  compute them or because of {@code callsOnly}, are added to {@code kept}.
+     */
+    private static LogicalPlan absorb(Eval eval, Fetch fetch, Set<String> relabeledNames, boolean callsOnly, List<Alias> kept) {
+        // the nodes read fields of the documents, not columns that crossed the exchange
+        Map<NameId, Attribute> fields = new HashMap<>();
+        fetch.fetchedAttributes().stream().filter(FieldAttribute.class::isInstance).forEach(field -> fields.put(field.id(), field));
+        AttributeSet.Builder computedSoFar = AttributeSet.builder();
+        fetch.computed().forEach(alias -> computedSoFar.add(alias.toAttribute()));
+        // an alias named like a column of the fetch would hide it, which the fetch output cannot express
+        Set<String> names = new HashSet<>(relabeledNames);
+        fetch.output().forEach(column -> names.add(column.name()));
+        if (eval.fields().stream().anyMatch(alias -> names.contains(alias.name()))) {
+            return eval;
+        }
+        Set<String> seenNames = new HashSet<>();
+        List<Alias> absorbed = new ArrayList<>();
+        boolean hoistable = false;
+        // each alias moves into the fetch when the nodes can compute it from the fetched fields and the aliases before it
+        for (Alias alias : eval.fields()) {
+            AttributeSet computedNow = computedSoFar.build();
+            Expression child = alias.child().transformUp(Attribute.class, attribute -> fields.getOrDefault(attribute.id(), attribute));
+            boolean computable = child.references()
+                .stream()
+                .allMatch(read -> read instanceof FieldAttribute && fields.containsKey(read.id()) || computedNow.contains(read));
+            // the fetch output holds one column of a name, so an alias that redefines an earlier one stays above
+            if (seenNames.add(alias.name()) == false
+                || computable == false
+                || (callsOnly && EvaluatedOnDataNodes.hoistable(child) == false)) {
+                kept.add(alias);
+                continue;
+            }
+            hoistable |= child.anyMatch(EvaluatedOnDataNodes::hoistable);
+            absorbed.add(alias.replaceChild(child));
+            computedSoFar.add(alias.toAttribute());
+        }
+        if (hoistable == false) {
+            return eval;
+        }
+        List<Alias> computed = new ArrayList<>(fetch.computed());
+        computed.addAll(absorbed);
+        return new Fetch(
+            fetch.source(),
+            fetch.child(),
+            fetch.doc(),
+            fetch.fetchedAttributes(),
+            computed,
+            fetch.indexPattern(),
+            fetch.originalIndices()
+        );
     }
 
     /**

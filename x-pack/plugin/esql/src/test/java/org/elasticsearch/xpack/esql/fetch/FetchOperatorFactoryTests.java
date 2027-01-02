@@ -36,6 +36,7 @@ public class FetchOperatorFactoryTests extends ESTestCase {
             new ExchangeSourceExec(Source.EMPTY, List.of(doc), false),
             doc,
             fetched,
+            List.of(),
             "idx",
             Map.of("", List.of("idx")),
             null

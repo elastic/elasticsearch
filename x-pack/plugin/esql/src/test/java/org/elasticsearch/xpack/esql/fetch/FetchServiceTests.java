@@ -83,6 +83,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.FailedComputeUsageHeader;
 import org.elasticsearch.xpack.esql.plugin.QueryDriverExecutor;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
@@ -797,7 +798,8 @@ public class FetchServiceTests extends FetchContextsTestCase {
             new OriginalIndices(new String[] { FETCHED }, IndicesOptions.strictExpandOpen()),
             shuffledList(shardDocs),
             EsqlTestUtils.TEST_CFG,
-            List.of(ID, N)
+            List.of(ID, N),
+            List.of()
         );
     }
 
@@ -830,7 +832,8 @@ public class FetchServiceTests extends FetchContextsTestCase {
             new OriginalIndices(indices, request.indicesOptions()),
             shards,
             configuration,
-            request.attributes()
+            request.attributes(),
+            request.computed()
         );
     }
 
@@ -924,6 +927,7 @@ public class FetchServiceTests extends FetchContextsTestCase {
             getInstanceFromNode(BigArrays.class),
             blockFactory,
             () -> plannerSettings,
+            () -> EsqlFlags.DEFAULTS,
             driverExecutors
         );
         threadPool.executor(ThreadPool.Names.SEARCH)

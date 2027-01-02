@@ -37,6 +37,7 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
@@ -51,6 +52,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
+import java.util.stream.Stream;
 
 /**
  * The coordinator's operator for a {@link FetchExec}. It holds the rows of the cut until its input ends, then sends one
@@ -77,25 +79,34 @@ public final class FetchOperator implements Operator {
     /**
      * @param fetchedTypes the element type of each fetched column
      * @param attributes   the attributes each node loads, the fetched columns
+     * @param computed     the columns each node computes, after the fetched ones
      */
-    public record Factory(int docChannel, List<ElementType> fetchedTypes, List<Attribute> attributes, QueryFetchClient client)
-        implements
-            OperatorFactory {
+    public record Factory(
+        int docChannel,
+        List<ElementType> fetchedTypes,
+        List<Attribute> attributes,
+        List<Alias> computed,
+        QueryFetchClient client
+    ) implements OperatorFactory {
+        public Factory(int docChannel, List<ElementType> fetchedTypes, List<Attribute> attributes, QueryFetchClient client) {
+            this(docChannel, fetchedTypes, attributes, List.of(), client);
+        }
+
         /**
          * The operator of {@code exec}. The nodes that own the documents load the fetched columns without an extraction
          * preference, so each column gets the element type of its data type.
          */
         static Factory forExec(FetchExec exec, int docChannel, QueryFetchClient client) {
             List<Attribute> fetched = exec.fetchedAttributes();
-            List<ElementType> fetchedTypes = fetched.stream()
+            List<ElementType> fetchedTypes = Stream.concat(fetched.stream(), exec.computed().stream().map(Alias::toAttribute))
                 .map(a -> PlannerUtils.toElementType(a.dataType(), MappedFieldType.FieldExtractPreference.NONE))
                 .toList();
-            return new Factory(docChannel, fetchedTypes, fetched, client);
+            return new Factory(docChannel, fetchedTypes, fetched, exec.computed(), client);
         }
 
         @Override
         public Operator get(DriverContext driverContext) {
-            return new FetchOperator(driverContext, docChannel, fetchedTypes, attributes, client);
+            return new FetchOperator(driverContext, docChannel, fetchedTypes, attributes, computed, client);
         }
 
         @Override
@@ -117,6 +128,7 @@ public final class FetchOperator implements Operator {
     private final int docChannel;
     private final List<ElementType> fetchedTypes;
     private final List<Attribute> attributes;
+    private final List<Alias> computed;
     private final QueryFetchClient client;
     private final NodeRequests nodeRequests;
     /**
@@ -155,12 +167,14 @@ public final class FetchOperator implements Operator {
         int docChannel,
         List<ElementType> fetchedTypes,
         List<Attribute> attributes,
+        List<Alias> computed,
         QueryFetchClient client
     ) {
         this.driverContext = driverContext;
         this.docChannel = docChannel;
         this.fetchedTypes = fetchedTypes;
         this.attributes = attributes;
+        this.computed = computed;
         this.client = client;
         this.nodeRequests = new NodeRequests(driverContext, client.threadContext());
     }
@@ -382,7 +396,7 @@ public final class FetchOperator implements Operator {
                 l.onResponse(new NodeResponse(pages, response.completionInfo().warnings()));
             });
             // only a failure of the request skips the cluster of its node, not one of the listener that reads the response
-            client.fetch(target, request.shards(), attributes, new ActionListener<>() {
+            client.fetch(target, request.shards(), attributes, computed, new ActionListener<>() {
                 @Override
                 public void onResponse(QueryFetchClient.Fetched fetched) {
                     answered.onResponse(fetched);

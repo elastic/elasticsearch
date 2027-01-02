@@ -13,6 +13,8 @@ import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.optimizer.GoldenTestCase;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.util.EnumSet;
@@ -193,5 +195,248 @@ public class VectorSimilarityAfterCutGoldenTests extends GoldenTestCase {
             | LIMIT 10
             | KEEP long, s
             """);
+    }
+
+    /** The fetch phase loads the other columns for the winners, and the score is still computed below the cut. */
+    public void testRescoreWithTheFetchPhase() {
+        builder("""
+            FROM all_types
+            | SORT long DESC
+            | LIMIT 100
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+            | KEEP long, keyword, s
+            """).stages(STAGES)
+            .searchStats(new EsqlTestUtils.TestSearchStats())
+            .pragmas(PRAGMAS)
+            .flags(EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.ALWAYS))
+            // the coordinator plans the fetch only once every node can run it
+            .since(PlanFetch.PLANNER_MINIMUM)
+            .nestedPath("fetch")
+            .run();
+    }
+
+    /** The score after a FUSE is computed by the fetch, from the vector of each document that survived the cut. */
+    public void testScoreAfterAFuseWithTheFetchPhase() {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        builder("""
+            FROM all_types METADATA _id, _index, _score
+            | KEEP long, keyword, dense_vector, _id, _index, _score
+            | FORK (WHERE long > 1 | SORT long DESC | LIMIT 20) (WHERE long < 100 | SORT long ASC | LIMIT 20)
+            | FUSE
+            | SORT _score DESC, long
+            | LIMIT 10
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+            | KEEP long, keyword, s
+            """).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION, Stage.PHYSICAL_OPTIMIZATION))
+            .searchStats(new EsqlTestUtils.TestSearchStats())
+            .pragmas(PRAGMAS)
+            .flags(EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.ALWAYS))
+            .singleConcreteIndex()
+            .since(PlanFetch.COMPUTED_MINIMUM)
+            .nestedPath("fetch")
+            .run();
+    }
+
+    private static final String SCORE_AFTER_A_FUSE = """
+        FROM all_types METADATA _id, _index, _score
+        | KEEP long, dense_vector, _id, _index, _score
+        | FORK (WHERE long > 1 | SORT long DESC | LIMIT 20) (WHERE long < 100 | SORT long ASC | LIMIT 20)
+        | FUSE
+        | SORT _score DESC, long
+        | LIMIT 10
+        | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+        | KEEP long, s
+        """;
+
+    private void runWithTheAutoFetchPhase(QueryPragmas pragmas) {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        builder(SCORE_AFTER_A_FUSE).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION))
+            .searchStats(new EsqlTestUtils.TestSearchStats())
+            .pragmas(pragmas)
+            .flags(EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.AUTO))
+            .singleConcreteIndex()
+            .since(PlanFetch.COMPUTED_MINIMUM)
+            .nestedPath("fetch")
+            .run();
+    }
+
+    /** A fetch that computes the score saves the vector it reads, so the automatic mode plans it. */
+    public void testAutoPlansTheFetchThatComputesTheScore() {
+        runWithTheAutoFetchPhase(PRAGMAS);
+    }
+
+    /** Where the vector would still be fetched as a value, nothing else is large and the automatic mode keeps the plan eager. */
+    public void testAutoKeepsTheScoreEagerWithoutTheFetchComputing() {
+        runWithTheAutoFetchPhase(new QueryPragmas(Settings.EMPTY));
+    }
+
+    private void runSmallBranchesWithTheAutoFetchPhase(QueryPragmas pragmas) {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        builder(SCORE_AFTER_A_FUSE.replace("LIMIT 20", "LIMIT 5")).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION))
+            .searchStats(new EsqlTestUtils.TestSearchStats())
+            .pragmas(pragmas)
+            .flags(EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.AUTO))
+            .singleConcreteIndex()
+            .since(PlanFetch.COMPUTED_MINIMUM)
+            .nestedPath("fetch")
+            .run();
+    }
+
+    /** Branches that keep fewer rows than twice the cut don't stop a fetch that computes the score: the vectors never cross. */
+    public void testAutoPlansTheFetchThatComputesTheScoreOverSmallBranches() {
+        runSmallBranchesWithTheAutoFetchPhase(PRAGMAS);
+    }
+
+    /** Without the fetch computing, the same branches save too little, and the plan stays eager. */
+    public void testAutoKeepsSmallBranchesEagerWithoutTheFetchComputing() {
+        runSmallBranchesWithTheAutoFetchPhase(new QueryPragmas(Settings.EMPTY));
+    }
+
+    /** A fetch that still loads the vector the score reads saves nothing, so the automatic mode keeps the small branches eager. */
+    public void testAutoKeepsSmallBranchesEagerWhenTheVectorIsStillFetched() {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        builder(SCORE_AFTER_A_FUSE.replace("LIMIT 20", "LIMIT 5").replace("| KEEP long, s\n", "")).stages(
+            EnumSet.of(Stage.LOGICAL_OPTIMIZATION)
+        )
+            .searchStats(new EsqlTestUtils.TestSearchStats())
+            .pragmas(PRAGMAS)
+            .flags(EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.AUTO))
+            .singleConcreteIndex()
+            .since(PlanFetch.COMPUTED_MINIMUM)
+            .nestedPath("fetch")
+            .run();
+    }
+
+    /** FUSE turns a text column into a keyword, which the fetch converts above the columns it computes. */
+    public void testScoreMovesWithATextColumnAfterAFuse() {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        builder("""
+            FROM all_types METADATA _id, _index, _score
+            | KEEP long, text, dense_vector, _id, _index, _score
+            | FORK (WHERE long > 1 | SORT long DESC | LIMIT 20) (WHERE long < 100 | SORT long ASC | LIMIT 20)
+            | FUSE
+            | SORT _score DESC, long
+            | LIMIT 10
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+            | KEEP text, s
+            """).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION))
+            .searchStats(new EsqlTestUtils.TestSearchStats())
+            .pragmas(PRAGMAS)
+            .flags(EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.ALWAYS))
+            .singleConcreteIndex()
+            .since(PlanFetch.COMPUTED_MINIMUM)
+            .nestedPath("fetch")
+            .run();
+    }
+
+    /** Two aliases of one EVAL with the same name can't both be columns of the fetch. */
+    public void testAliasesWithTheSameNameStayAbove() {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        builder("""
+            FROM all_types METADATA _id, _index, _score
+            | KEEP long, text, dense_vector, _id, _index, _score
+            | FORK (WHERE long > 1 | SORT long DESC | LIMIT 20) (WHERE long < 100 | SORT long ASC | LIMIT 20)
+            | FUSE
+            | SORT _score DESC, long
+            | LIMIT 10
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265]), s = (s + 1) / 2
+            | KEEP long, s
+            """).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION))
+            .searchStats(new EsqlTestUtils.TestSearchStats())
+            .pragmas(PRAGMAS)
+            .flags(EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.ALWAYS))
+            .singleConcreteIndex()
+            .since(PlanFetch.COMPUTED_MINIMUM)
+            .nestedPath("fetch")
+            .run();
+    }
+
+    /** A filter after the cut only drops rows, so the score below it is computed by the fetch too. */
+    public void testScoreAfterAFilterWithTheFetchPhase() {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        builder("""
+            FROM all_types METADATA _id, _index, _score
+            | KEEP long, dense_vector, _id, _index, _score
+            | FORK (WHERE long > 1 | SORT long DESC | LIMIT 20) (WHERE long < 100 | SORT long ASC | LIMIT 20)
+            | FUSE
+            | SORT _score DESC, long
+            | LIMIT 10
+            | WHERE long > 5
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+            | KEEP long, s
+            """).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION))
+            .searchStats(new EsqlTestUtils.TestSearchStats())
+            .pragmas(PRAGMAS)
+            .flags(EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.ALWAYS))
+            .singleConcreteIndex()
+            .since(PlanFetch.COMPUTED_MINIMUM)
+            .nestedPath("fetch")
+            .run();
+    }
+
+    /** A column that can fail stays above the filter, so it never runs on a row the filter dropped. */
+    public void testOnlyTheScoreMovesBelowAFilter() {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        builder("""
+            FROM all_types METADATA _id, _index, _score
+            | KEEP long, integer, dense_vector, _id, _index, _score
+            | FORK (WHERE long > 1 | SORT long DESC | LIMIT 20) (WHERE long < 100 | SORT long ASC | LIMIT 20)
+            | FUSE
+            | SORT _score DESC, long
+            | LIMIT 10
+            | WHERE integer != 0
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265]), r = long / integer
+            | KEEP long, s, r
+            """).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION))
+            .searchStats(new EsqlTestUtils.TestSearchStats())
+            .pragmas(PRAGMAS)
+            .flags(EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.ALWAYS))
+            .singleConcreteIndex()
+            .since(PlanFetch.COMPUTED_MINIMUM)
+            .nestedPath("fetch")
+            .run();
+    }
+
+    /** A column the nodes can't compute stays above the fetch, and doesn't keep the score from moving into it. */
+    public void testScoreMovesWithAColumnTheNodesCannotCompute() {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        builder("""
+            FROM all_types METADATA _id, _index, _score
+            | KEEP long, integer, dense_vector, _id, _index, _score
+            | FORK (WHERE long > 1 | SORT long DESC | LIMIT 20) (WHERE long < 100 | SORT long ASC | LIMIT 20)
+            | FUSE
+            | SORT _score DESC, long
+            | LIMIT 10
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265]), r = long / integer
+            | KEEP long, s, r
+            """).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION))
+            .searchStats(new EsqlTestUtils.TestSearchStats())
+            .pragmas(PRAGMAS)
+            .flags(EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.ALWAYS))
+            .singleConcreteIndex()
+            .since(PlanFetch.COMPUTED_MINIMUM)
+            .nestedPath("fetch")
+            .run();
+    }
+
+    /** A query that ends with the score returns the columns the fetch loads. */
+    public void testScoreAsTheLastCommandWithTheFetchPhase() {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        builder("""
+            FROM all_types METADATA _id, _index, _score
+            | KEEP long, integer, dense_vector, _id, _index, _score
+            | FORK (WHERE long > 1 | SORT long DESC | LIMIT 20) (WHERE long < 100 | SORT long ASC | LIMIT 20)
+            | FUSE
+            | SORT _score DESC, long
+            | LIMIT 10
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+            """).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION))
+            .searchStats(new EsqlTestUtils.TestSearchStats())
+            .pragmas(PRAGMAS)
+            .flags(EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.ALWAYS))
+            .singleConcreteIndex()
+            .since(PlanFetch.COMPUTED_MINIMUM)
+            .nestedPath("fetch")
+            .run();
     }
 }

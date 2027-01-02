@@ -75,6 +75,7 @@ import org.elasticsearch.transport.TransportException;
 import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
@@ -83,6 +84,7 @@ import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders.Default
 import org.elasticsearch.xpack.esql.planner.FetchOperatorProvider;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlSearchExecutionContext;
 import org.elasticsearch.xpack.esql.plugin.FailedComputeUsageHeader;
 
@@ -100,7 +102,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
-import java.util.stream.IntStream;
 
 /**
  * The fetch action of this node: it loads the fetched columns of the documents this node holds, at the request of a
@@ -161,6 +162,7 @@ public final class FetchService {
     private final Supplier<PlannerSettings> plannerSettings;
     private final FetchDriverExecutors driverExecutors;
     private final LocalCircuitBreaker.SizeSettings localBreakerSettings;
+    private final Supplier<EsqlFlags> flags;
 
     /**
      * @param indexNameExpressionResolver resolves the indices a request names, to check that they hold its shards
@@ -178,6 +180,7 @@ public final class FetchService {
         BigArrays bigArrays,
         BlockFactory blockFactory,
         Supplier<PlannerSettings> plannerSettings,
+        Supplier<EsqlFlags> flags,
         FetchDriverExecutors driverExecutors
     ) {
         this.transportService = transportService;
@@ -190,6 +193,7 @@ public final class FetchService {
         this.plannerSettings = plannerSettings;
         this.driverExecutors = driverExecutors;
         this.localBreakerSettings = new LocalCircuitBreaker.SizeSettings(clusterService.getSettings());
+        this.flags = flags;
     }
 
     /**
@@ -421,7 +425,7 @@ public final class FetchService {
             try {
                 task.ensureNotCancelled();
                 ensureTheIndicesHoldEveryShard();
-                Set<String> unmappedFieldNames = unmappedFieldNames(request.attributes());
+                Set<String> unmappedFieldNames = unmappedFieldNames(request.attributes(), request.computed());
                 List<FetchDocsSourceOperator.ShardDocs> docs = new ArrayList<>(request.shardDocs().size());
                 for (int position = 0; position < request.shardDocs().size(); position++) {
                     FetchRequest.ShardDocs shard = request.shardDocs().get(position);
@@ -649,7 +653,21 @@ public final class FetchService {
                 searchService.getIndicesService().storeBytesReadSupplier(),
                 QueryWarnings.EMIT
             );
-            ValuesSourceReaderOperator.Factory reader = operationProviders.valuesSourceReader(request.attributes(), 0);
+            FetchComputation computation = FetchComputation.plan(
+                plannerSettings.get(),
+                flags.get(),
+                request.configuration(),
+                request.attributes(),
+                request.computed(),
+                contexts
+            );
+            ValuesSourceReaderOperator.Factory reader = operationProviders.valuesSourceReader(computation.loaded(), 0);
+            List<Operator.OperatorFactory> evaluators = computation.evaluators(
+                request.configuration().newFoldContext(),
+                shardContexts,
+                searchService.getIndicesService().getAnalysis(),
+                plannerSettings.get()
+            );
             int taskConcurrency = request.configuration().pragmas().taskConcurrency(clusterService.getSettings());
             // A driver gets at least about one full slice of documents, also when the documents lie in many small slices.
             // A slice holds at most SLICE_DOCS documents, so this never starts more drivers than slices.
@@ -659,7 +677,7 @@ public final class FetchService {
             boolean success = false;
             try {
                 for (int d = 0; d < driverCount; d++) {
-                    Driver driver = createDriver(shardContexts, reader, slices, pagesBySlice);
+                    Driver driver = createDriver(shardContexts, reader, evaluators, computation.responseChannels(), slices, pagesBySlice);
                     drivers.add(driver);
                     driver.loadTarget(shardsLoad);
                 }
@@ -681,6 +699,8 @@ public final class FetchService {
         private Driver createDriver(
             IndexedByShardIdFromList<DefaultShardContext> shardContexts,
             ValuesSourceReaderOperator.Factory readerFactory,
+            List<Operator.OperatorFactory> evaluatorFactories,
+            int[] responseChannels,
             FetchSliceQueue slices,
             List<List<Page>> pagesBySlice
         ) {
@@ -703,8 +723,16 @@ public final class FetchService {
                 built.add(source);
                 Operator reader = readerFactory.get(driverContext);
                 built.add(reader);
-                // the source emits the _doc column and the position of the slice, and the reader adds the attributes
-                int[] attributes = IntStream.rangeClosed(2, request.attributes().size() + 1).toArray();
+                List<Operator> operators = new ArrayList<>();
+                operators.add(reader);
+                for (Operator.OperatorFactory evaluator : evaluatorFactories) {
+                    Operator operator = evaluator.get(driverContext);
+                    built.add(operator);
+                    operators.add(operator);
+                }
+                // the source emits the _doc column and the position of the slice, the reader adds the loaded columns and the
+                // evaluators the computed ones
+                int[] attributes = responseChannels;
                 OutputOperator output = new OutputOperator(List.of(), Function.identity(), page -> {
                     try {
                         int slice = page.<IntBlock>getBlock(1).getInt(0);
@@ -727,7 +755,7 @@ public final class FetchService {
                     driverContext,
                     request::getDescription,
                     source,
-                    List.of(reader),
+                    operators,
                     output,
                     request.configuration().pragmas().statusInterval(),
                     localBreaker
@@ -868,13 +896,14 @@ public final class FetchService {
      * The fields among {@code attributes} that some shards may not map. Each shard resolves them to what it holds, like in
      * the query phase, so a fetched column has the values the query phase would have loaded.
      */
-    private static Set<String> unmappedFieldNames(List<Attribute> attributes) {
+    private static Set<String> unmappedFieldNames(List<Attribute> attributes, List<Alias> computed) {
         Set<String> names = new HashSet<>();
         for (Attribute attribute : attributes) {
             if (attribute instanceof FieldAttribute field) {
                 PlannerUtils.collectUnmappedFieldName(field, names);
             }
         }
+        computed.forEach(alias -> alias.forEachDown(FieldAttribute.class, field -> PlannerUtils.collectUnmappedFieldName(field, names)));
         return names;
     }
 }

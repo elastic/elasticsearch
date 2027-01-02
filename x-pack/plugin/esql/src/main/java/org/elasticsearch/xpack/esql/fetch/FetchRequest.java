@@ -27,6 +27,7 @@ import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.transport.AbstractTransportRequest;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
@@ -57,6 +58,9 @@ public final class FetchRequest extends AbstractTransportRequest
      * The version that introduced the fetch action. Nodes below it have no handler for it.
      */
     static final TransportVersion ESQL_FETCH = TransportVersion.fromName("esql_fetch_action");
+
+    /** The version that added the computed columns to the request. */
+    public static final TransportVersion ESQL_FETCH_COMPUTED = TransportVersion.fromName("esql_fetch_computed");
 
     /**
      * The documents to load from one shard, sorted by segment and then by doc, without duplicates. The node returns their
@@ -130,10 +134,13 @@ public final class FetchRequest extends AbstractTransportRequest
     private final List<ShardDocs> shards;
     private final Configuration configuration;
     private final List<Attribute> attributes;
+    private final List<Alias> computed;
 
     /**
      * @param indices    the index expressions of the query, wildcards included, with its indices options
-     * @param attributes the attributes to load, the columns of the response pages
+     * @param attributes the attributes to load, the first columns of the response pages
+     * @param computed   the columns the node computes, the last columns of the response pages. They read constants, one another
+     *                   and fields of the documents.
      */
     public FetchRequest(
         String sessionId,
@@ -141,7 +148,8 @@ public final class FetchRequest extends AbstractTransportRequest
         OriginalIndices indices,
         List<ShardDocs> shards,
         Configuration configuration,
-        List<Attribute> attributes
+        List<Attribute> attributes,
+        List<Alias> computed
     ) {
         this.sessionId = sessionId;
         this.clusterAlias = clusterAlias;
@@ -151,6 +159,7 @@ public final class FetchRequest extends AbstractTransportRequest
         // the fetch reads no lookup tables, so the request doesn't ship them
         this.configuration = configuration.withoutTables();
         this.attributes = checkAttributes(attributes);
+        this.computed = List.copyOf(computed);
     }
 
     public FetchRequest(StreamInput in) throws IOException {
@@ -174,11 +183,11 @@ public final class FetchRequest extends AbstractTransportRequest
                 BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker(CircuitBreaker.REQUEST)).build()
             )
         );
-        this.attributes = checkAttributes(
-            new PlanStreamInput(in, in.namedWriteableRegistry(), configuration, idMapper).readNamedWriteableCollectionAsList(
-                Attribute.class
-            )
-        );
+        PlanStreamInput planIn = new PlanStreamInput(in, in.namedWriteableRegistry(), configuration, idMapper);
+        this.attributes = checkAttributes(planIn.readNamedWriteableCollectionAsList(Attribute.class));
+        this.computed = in.getTransportVersion().supports(ESQL_FETCH_COMPUTED)
+            ? planIn.readCollectionAsImmutableList(Alias::new)
+            : List.of();
     }
 
     /**
@@ -202,7 +211,13 @@ public final class FetchRequest extends AbstractTransportRequest
         indicesOptions.writeIndicesOptions(out);
         out.writeCollection(shards);
         configuration.writeTo(out);
-        new PlanStreamOutput(out, configuration).writeNamedWriteableCollection(attributes);
+        PlanStreamOutput planOut = new PlanStreamOutput(out, configuration);
+        planOut.writeNamedWriteableCollection(attributes);
+        if (out.getTransportVersion().supports(ESQL_FETCH_COMPUTED)) {
+            planOut.writeCollection(computed);
+        } else if (computed.isEmpty() == false) {
+            throw new IllegalStateException("a node without [" + ESQL_FETCH_COMPUTED + "] can't compute columns of a fetch");
+        }
     }
 
     public String sessionId() {
@@ -231,6 +246,10 @@ public final class FetchRequest extends AbstractTransportRequest
 
     public List<Attribute> attributes() {
         return attributes;
+    }
+
+    public List<Alias> computed() {
+        return computed;
     }
 
     public int totalDocs() {
@@ -301,6 +320,7 @@ public final class FetchRequest extends AbstractTransportRequest
             && shards.equals(that.shards)
             && configuration.equals(that.configuration)
             && attributes.equals(that.attributes)
+            && computed.equals(that.computed)
             && getParentTask().equals(that.getParentTask());
     }
 
@@ -314,6 +334,7 @@ public final class FetchRequest extends AbstractTransportRequest
             shards,
             configuration,
             attributes,
+            computed,
             getParentTask()
         );
     }

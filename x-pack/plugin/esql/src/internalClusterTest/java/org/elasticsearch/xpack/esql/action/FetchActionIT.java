@@ -170,7 +170,8 @@ public class FetchActionIT extends AbstractEsqlIntegTestCase {
             new OriginalIndices(new String[] { INDEX }, IndicesOptions.strictExpandOpen()),
             shardDocs,
             EsqlTestUtils.TEST_CFG,
-            List.of(ID, N)
+            List.of(ID, N),
+            List.of()
         );
         request.setParentTask(new TaskId(clusterService(coordinator).localNode().getId(), randomNonNegativeLong()));
         PlainActionFuture<List<Tuple<String, Long>>> future = new PlainActionFuture<>();

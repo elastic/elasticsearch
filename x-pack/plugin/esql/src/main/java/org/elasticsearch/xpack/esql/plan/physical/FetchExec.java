@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.plan.physical;
 
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.data.DocVector;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
@@ -31,6 +32,7 @@ import java.util.Objects;
 public final class FetchExec extends UnaryExec implements EstimatesRowSize {
     private final Attribute doc;
     private final List<Attribute> fetchedAttributes;
+    private final List<Alias> computed;
     private final String indexPattern;
     private final Map<String, List<String>> originalIndices;
     private final Integer estimatedRowSize;
@@ -39,6 +41,7 @@ public final class FetchExec extends UnaryExec implements EstimatesRowSize {
     /**
      * @param doc               the {@code _doc} column of {@code child}
      * @param fetchedAttributes the columns the fetch appends to each row
+     * @param computed          columns the nodes compute, appended after the fetched columns
      * @param indexPattern      the index pattern of the relation the documents come from
      * @param originalIndices   the index expressions the user wrote for each cluster the documents come from, by its alias
      *                          and without it. A fetch request carries the ones of the cluster of its node, so it is
@@ -49,6 +52,7 @@ public final class FetchExec extends UnaryExec implements EstimatesRowSize {
         PhysicalPlan child,
         Attribute doc,
         List<Attribute> fetchedAttributes,
+        List<Alias> computed,
         String indexPattern,
         Map<String, List<String>> originalIndices,
         Integer estimatedRowSize
@@ -56,6 +60,7 @@ public final class FetchExec extends UnaryExec implements EstimatesRowSize {
         super(source, child);
         this.doc = doc;
         this.fetchedAttributes = fetchedAttributes;
+        this.computed = computed;
         this.indexPattern = indexPattern;
         this.originalIndices = originalIndices;
         this.estimatedRowSize = estimatedRowSize;
@@ -79,6 +84,10 @@ public final class FetchExec extends UnaryExec implements EstimatesRowSize {
         return fetchedAttributes;
     }
 
+    public List<Alias> computed() {
+        return computed;
+    }
+
     public String indexPattern() {
         return indexPattern;
     }
@@ -98,9 +107,10 @@ public final class FetchExec extends UnaryExec implements EstimatesRowSize {
     public List<Attribute> output() {
         if (lazyOutput == null) {
             List<Attribute> childOutput = child().output();
-            List<Attribute> output = new ArrayList<>(childOutput.size() + fetchedAttributes.size());
+            List<Attribute> output = new ArrayList<>(childOutput.size() + fetchedAttributes.size() + computed.size());
             output.addAll(childOutput);
             output.addAll(fetchedAttributes);
+            computed.forEach(alias -> output.add(alias.toAttribute()));
             lazyOutput = output;
         }
         return lazyOutput;
@@ -122,17 +132,27 @@ public final class FetchExec extends UnaryExec implements EstimatesRowSize {
         int size = Math.max(1, state.consumeAllFields(false));
         return Objects.equals(size, estimatedRowSize)
             ? this
-            : new FetchExec(source(), child(), doc, fetchedAttributes, indexPattern, originalIndices, size);
+            : new FetchExec(source(), child(), doc, fetchedAttributes, computed, indexPattern, originalIndices, size);
     }
 
     @Override
     public FetchExec replaceChild(PhysicalPlan newChild) {
-        return new FetchExec(source(), newChild, doc, fetchedAttributes, indexPattern, originalIndices, estimatedRowSize);
+        return new FetchExec(source(), newChild, doc, fetchedAttributes, computed, indexPattern, originalIndices, estimatedRowSize);
     }
 
     @Override
     protected NodeInfo<FetchExec> info() {
-        return NodeInfo.create(this, FetchExec::new, child(), doc, fetchedAttributes, indexPattern, originalIndices, estimatedRowSize);
+        return NodeInfo.create(
+            this,
+            FetchExec::new,
+            child(),
+            doc,
+            fetchedAttributes,
+            computed,
+            indexPattern,
+            originalIndices,
+            estimatedRowSize
+        );
     }
 
     @Override
@@ -147,6 +167,7 @@ public final class FetchExec extends UnaryExec implements EstimatesRowSize {
         return child().equals(other.child())
             && doc.equals(other.doc)
             && fetchedAttributes.equals(other.fetchedAttributes)
+            && computed.equals(other.computed)
             && indexPattern.equals(other.indexPattern)
             && originalIndices.equals(other.originalIndices)
             && Objects.equals(estimatedRowSize, other.estimatedRowSize);
@@ -154,6 +175,6 @@ public final class FetchExec extends UnaryExec implements EstimatesRowSize {
 
     @Override
     public int hashCode() {
-        return Objects.hash(child(), doc, fetchedAttributes, indexPattern, originalIndices, estimatedRowSize);
+        return Objects.hash(child(), doc, fetchedAttributes, computed, indexPattern, originalIndices, estimatedRowSize);
     }
 }

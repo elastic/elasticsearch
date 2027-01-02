@@ -14,6 +14,7 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.plugin.FailedComputeUsageHeader;
 
@@ -96,7 +97,13 @@ public final class QueryFetchClient {
      * response before it returns. The drivers of the request completed by then, so they all count once the fetch operator
      * heard from every request.
      */
-    void fetch(FetchNode node, List<FetchRequest.ShardDocs> shards, List<Attribute> attributes, ActionListener<Fetched> listener) {
+    void fetch(
+        FetchNode node,
+        List<FetchRequest.ShardDocs> shards,
+        List<Attribute> attributes,
+        List<Alias> computed,
+        ActionListener<Fetched> listener
+    ) {
         OriginalIndices indices = indicesByCluster.get(node.clusterAlias());
         if (indices == null) {
             listener.onFailure(
@@ -106,7 +113,15 @@ public final class QueryFetchClient {
             );
             return;
         }
-        FetchRequest request = new FetchRequest(scope.sessionId(), node.clusterAlias(), indices, shards, scope.configuration(), attributes);
+        FetchRequest request = new FetchRequest(
+            scope.sessionId(),
+            node.clusterAlias(),
+            indices,
+            shards,
+            scope.configuration(),
+            attributes,
+            computed
+        );
         // before finding the node, which may take a round trip: a query that is cancelled meanwhile must still wait for these
         ActionListener<DriverCompletionInfo> drivers = scope.completionInfo().get();
         ActionListener<Fetched> countingDrivers = ActionListener.notifyOnce(new ActionListener<>() {

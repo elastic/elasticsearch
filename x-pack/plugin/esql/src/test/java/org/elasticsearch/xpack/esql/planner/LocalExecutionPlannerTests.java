@@ -3539,6 +3539,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             new ExchangeSourceExec(Source.EMPTY, List.of(ts, doc), false),
             doc,
             List.of(message, location),
+            List.of(),
             "test",
             Map.of("", List.of("test")),
             64
@@ -3595,6 +3596,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             new ExchangeSourceExec(Source.EMPTY, List.of(doc), false),
             doc,
             List.of(message),
+            List.of(),
             "test",
             Map.of("", List.of("test")),
             64
@@ -3635,6 +3637,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             new ExchangeSourceExec(Source.EMPTY, List.of(ts), false),
             doc,
             List.of(message),
+            List.of(),
             "test",
             Map.of("", List.of("test")),
             64

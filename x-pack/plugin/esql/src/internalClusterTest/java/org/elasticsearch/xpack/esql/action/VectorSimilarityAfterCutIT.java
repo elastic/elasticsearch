@@ -16,6 +16,7 @@ import org.elasticsearch.compute.operator.OperatorStatus;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.fetch.FetchOperator;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.Before;
 
@@ -50,7 +51,7 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
     private static final String QUERY_VECTOR = "[0.5, 0.2, 0.9]";
 
     /** What a query returned, the vector fields the readers built, and the documents the similarity loaders scored. */
-    private record Run(List<List<Object>> rows, Set<String> loaders, long scored) {
+    private record Run(List<List<Object>> rows, Set<String> loaders, long scored, long fetched) {
         boolean loadedVectors() {
             return loaders.stream().anyMatch(key -> key.startsWith("vec:") && key.contains("V_") == false);
         }
@@ -440,6 +441,97 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
         assertThat(run.scored(), lessThanOrEqualTo((long) internalCluster().numDataNodes() * 10));
     }
 
+    public void testRescoreWithTheFetchPhase() {
+        String query = cut() + " | EVAL s = V_COSINE(vec, " + QUERY_VECTOR + ") | KEEP unique_sort, payload, s";
+        Settings fetch = Settings.builder().put(QueryPragmas.FETCH_PHASE.getKey(), true).build();
+        Run run = profiled(query, true, fetch);
+        assertThat(run.fetched(), equalTo(20L));
+        assertThat(run.rows(), equalTo(profiled(query, false).rows()));
+        assertThat(run.scored(), greaterThan(0L));
+        assertThat(run.scored(), lessThanOrEqualTo((long) internalCluster().numDataNodes() * 20));
+        assertFalse("a vector was loaded as a value: " + run.loaders(), run.loadedVectors());
+    }
+
+    private static String scoreAfterFuse(String index) {
+        return "FROM "
+            + index
+            + " METADATA _id, _index, _score | FORK (WHERE unique_sort > 10 | SORT unique_sort DESC | LIMIT 20)"
+            + " (WHERE unique_sort < 50 | SORT unique_sort ASC | LIMIT 20) | FUSE"
+            + " | SORT _score DESC, unique_sort | LIMIT 10"
+            + " | EVAL s = V_COSINE(vec, "
+            + QUERY_VECTOR
+            + ") | KEEP unique_sort, payload, s";
+    }
+
+    /** After a {@code FUSE} the hoist can't reach the nodes, so the fetch computes the score while it loads the documents. */
+    public void testFetchComputesTheScoreAfterAFuse() {
+        String query = scoreAfterFuse(INDEX);
+        Settings fetch = Settings.builder().put(QueryPragmas.FETCH_PHASE.getKey(), true).build();
+        Run run = profiled(query, true, fetch);
+        assertThat(run.fetched(), equalTo(10L));
+        assertOnlyTheScoreIsLoaded(run);
+        assertThat(run.rows(), equalTo(profiled(query, false).rows()));
+        assertScores(run);
+    }
+
+    /** A filter between the cut and the score only drops rows, so the fetch still computes the score. */
+    public void testFetchComputesTheScoreBelowAFilter() {
+        String query = scoreAfterFuse(INDEX).replace(" | EVAL s =", " | WHERE unique_sort > 20 | EVAL s =");
+        Settings fetch = Settings.builder().put(QueryPragmas.FETCH_PHASE.getKey(), true).build();
+        Run run = profiled(query, true, fetch);
+        assertThat(run.fetched(), equalTo(10L));
+        assertOnlyTheScoreIsLoaded(run);
+        assertThat(run.rows(), equalTo(profiled(query, false).rows()));
+        for (List<Object> row : run.rows()) {
+            assertThat(((Number) row.get(0)).intValue(), greaterThan(20));
+            assertThat(((Number) row.get(2)).doubleValue(), closeTo(cosine(((Number) row.get(0)).intValue()), 1e-5));
+        }
+    }
+
+    /** A shard whose loader can't compute the score leaves it to an evaluator after the load, with the same rows. */
+    public void testFetchEvaluatesTheScoreWhereTheLoaderCannot() throws IOException {
+        String unindexed = "vector_unindexed";
+        XContentBuilder mapping = XContentFactory.jsonBuilder()
+            .startObject()
+            .startObject("properties")
+            .startObject("unique_sort")
+            .field("type", "long")
+            .endObject()
+            .startObject("vec")
+            .field("type", "dense_vector")
+            .field("dims", 3)
+            .field("index", false)
+            .endObject()
+            .startObject("payload")
+            .field("type", "keyword")
+            .endObject()
+            .endObject()
+            .endObject();
+        assertAcked(indicesAdmin().prepareCreate(unindexed).setSettings(indexSettings(SHARDS, 0)).setMapping(mapping));
+        BulkRequestBuilder bulk = client().prepareBulk();
+        for (int i = 0; i < DOCS; i++) {
+            bulk.add(
+                prepareIndex(unindexed).setId(Integer.toString(i)).setSource(Map.of("unique_sort", i, "vec", vector(i), "payload", "p" + i))
+            );
+        }
+        bulk.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
+        String query = scoreAfterFuse(unindexed);
+        Settings fetch = Settings.builder().put(QueryPragmas.FETCH_PHASE.getKey(), true).build();
+        Run run = profiled(query, true, fetch);
+        assertThat(run.fetched(), equalTo(10L));
+        assertFalse("the loader should not compute the score: " + run.loaders(), run.computed("V_COSINE"));
+        assertThat(run.rows(), equalTo(profiled(query, false).rows()));
+        assertScores(run);
+    }
+
+    private static void assertScores(Run run) {
+        assertThat(run.rows().size(), equalTo(10));
+        for (List<Object> row : run.rows()) {
+            int doc = ((Number) row.get(0)).intValue();
+            assertThat(((Number) row.get(2)).doubleValue(), closeTo(cosine(doc), 1e-5));
+        }
+    }
+
     public void testScoreFeedsAnAggregation() {
         Run run = profiled(cut() + " | EVAL s = V_COSINE(vec, " + QUERY_VECTOR + ") | STATS best = MAX(s), n = COUNT(*)");
         assertThat(((Number) run.rows().getFirst().get(1)).longValue(), equalTo(20L));
@@ -723,8 +815,12 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
         try (EsqlQueryResponse response = client().execute(EsqlQueryAction.INSTANCE, request).actionGet(1, TimeUnit.MINUTES)) {
             Set<String> loaders = new HashSet<>();
             long scored = 0;
+            long fetched = 0;
             for (DriverProfile driver : response.profile().drivers()) {
                 for (OperatorStatus operator : driver.operators()) {
+                    if (operator.status() instanceof FetchOperator.Status status) {
+                        fetched += status.documents();
+                    }
                     if (operator.status() instanceof ValuesSourceReaderOperatorStatus status) {
                         loaders.addAll(status.readersBuilt().keySet());
                         if (status.readersBuilt().isEmpty() == false
@@ -734,7 +830,7 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
                     }
                 }
             }
-            return new Run(EsqlTestUtils.getValuesList(response), loaders, scored);
+            return new Run(EsqlTestUtils.getValuesList(response), loaders, scored, fetched);
         }
     }
 }

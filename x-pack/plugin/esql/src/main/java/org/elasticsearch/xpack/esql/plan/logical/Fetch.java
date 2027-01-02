@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.plan.logical;
 
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.transport.RemoteClusterAware;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
@@ -36,6 +37,7 @@ public final class Fetch extends UnaryPlan implements ExecutesOn.Coordinator {
 
     private final Attribute doc;
     private final List<Attribute> fetchedAttributes;
+    private final List<Alias> computed;
     private final String indexPattern;
     private final Map<String, List<String>> originalIndices;
     private volatile List<Attribute> lazyOutput;
@@ -43,6 +45,8 @@ public final class Fetch extends UnaryPlan implements ExecutesOn.Coordinator {
     /**
      * @param doc               the {@code _doc} column of {@code child}
      * @param fetchedAttributes the columns the fetch appends to each row
+     * @param computed          columns the nodes compute while they load, appended after the fetched columns. They read constants,
+     *                          one another and fields of the documents.
      * @param indexPattern      the index pattern of the relation the documents come from
      * @param originalIndices   the index expressions the user wrote for each cluster the documents come from, by its alias
      *                          and without it, so a fetch is authorized like the query that selected the documents
@@ -52,12 +56,14 @@ public final class Fetch extends UnaryPlan implements ExecutesOn.Coordinator {
         LogicalPlan child,
         Attribute doc,
         List<Attribute> fetchedAttributes,
+        List<Alias> computed,
         String indexPattern,
         Map<String, List<String>> originalIndices
     ) {
         super(source, child);
         this.doc = doc;
         this.fetchedAttributes = fetchedAttributes;
+        this.computed = computed;
         this.indexPattern = indexPattern;
         this.originalIndices = originalIndices;
     }
@@ -80,6 +86,10 @@ public final class Fetch extends UnaryPlan implements ExecutesOn.Coordinator {
         return fetchedAttributes;
     }
 
+    public List<Alias> computed() {
+        return computed;
+    }
+
     public String indexPattern() {
         return indexPattern;
     }
@@ -97,9 +107,10 @@ public final class Fetch extends UnaryPlan implements ExecutesOn.Coordinator {
     public List<Attribute> output() {
         if (lazyOutput == null) {
             List<Attribute> childOutput = child().output();
-            List<Attribute> output = new ArrayList<>(childOutput.size() + fetchedAttributes.size());
+            List<Attribute> output = new ArrayList<>(childOutput.size() + fetchedAttributes.size() + computed.size());
             output.addAll(childOutput);
             output.addAll(fetchedAttributes);
+            computed.forEach(alias -> output.add(alias.toAttribute()));
             lazyOutput = output;
         }
         return lazyOutput;
@@ -118,17 +129,17 @@ public final class Fetch extends UnaryPlan implements ExecutesOn.Coordinator {
 
     @Override
     public Fetch replaceChild(LogicalPlan newChild) {
-        return new Fetch(source(), newChild, doc, fetchedAttributes, indexPattern, originalIndices);
+        return new Fetch(source(), newChild, doc, fetchedAttributes, computed, indexPattern, originalIndices);
     }
 
     @Override
     protected NodeInfo<Fetch> info() {
-        return NodeInfo.create(this, Fetch::new, child(), doc, fetchedAttributes, indexPattern, originalIndices);
+        return NodeInfo.create(this, Fetch::new, child(), doc, fetchedAttributes, computed, indexPattern, originalIndices);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(child(), doc, fetchedAttributes, indexPattern, originalIndices);
+        return Objects.hash(child(), doc, fetchedAttributes, computed, indexPattern, originalIndices);
     }
 
     @Override
@@ -143,6 +154,7 @@ public final class Fetch extends UnaryPlan implements ExecutesOn.Coordinator {
         return child().equals(other.child())
             && doc.equals(other.doc)
             && fetchedAttributes.equals(other.fetchedAttributes)
+            && computed.equals(other.computed)
             && indexPattern.equals(other.indexPattern)
             && originalIndices.equals(other.originalIndices);
     }

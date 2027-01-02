@@ -3848,7 +3848,9 @@ public class LocalExecutionPlanner {
         if (doc == null || doc.type() != DataType.DOC_DATA_TYPE) {
             throw new IllegalStateException("fetch reads documents from [" + fetch.doc() + "] but the input has " + doc);
         }
-        Layout layout = source.layout.builder().append(fetch.fetchedAttributes()).build();
+        Layout.Builder fetchedLayout = source.layout.builder().append(fetch.fetchedAttributes());
+        fetch.computed().forEach(alias -> fetchedLayout.append(alias.toAttribute()));
+        Layout layout = fetchedLayout.build();
         return source.with(fetchOperators.fetchOperator(fetch, doc.channel()), layout);
     }
 

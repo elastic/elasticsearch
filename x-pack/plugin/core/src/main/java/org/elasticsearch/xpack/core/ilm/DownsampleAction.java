@@ -51,7 +51,6 @@ public class DownsampleAction implements LifecycleAction {
     public static final TransportVersion ADD_SAMPLE_METHOD_DOWNSAMPLE_ILM = TransportVersion.fromName("add_sample_method_downsample_ilm");
 
     public static final String NAME = "downsample";
-    public static final String DOWNSAMPLED_INDEX_PREFIX = "downsample-";
     public static final String CONDITIONAL_TIME_SERIES_CHECK_KEY = BranchingStep.NAME + "-on-timeseries-check";
     public static final String CONDITIONAL_DATASTREAM_CHECK_KEY = BranchingStep.NAME + "-on-datastream-check";
     public static final TimeValue DEFAULT_WAIT_TIMEOUT = new TimeValue(1, TimeUnit.DAYS);
@@ -223,7 +222,7 @@ public class DownsampleAction implements LifecycleAction {
                     return false;
                 }
 
-                if (index.getName().equals(generateDownsampleIndexName(DOWNSAMPLED_INDEX_PREFIX, indexMetadata, fixedInterval))) {
+                if (index.getName().equals(generateDownsampleIndexName(indexMetadata, fixedInterval))) {
                     var downsampleStatus = IndexMetadata.INDEX_DOWNSAMPLE_STATUS.get(indexMetadata.getSettings());
                     if (downsampleStatus == IndexMetadata.DownsampleTaskStatus.UNKNOWN) {
                         // This isn't a downsample index, but it has the name of our target downsample index - very bad, we'll skip the

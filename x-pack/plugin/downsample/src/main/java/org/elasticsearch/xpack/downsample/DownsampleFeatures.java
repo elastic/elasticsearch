@@ -37,6 +37,12 @@ public class DownsampleFeatures implements FeatureSpecification {
      */
     public static final NodeFeature TARGET_INDEX_CHECKS = new NodeFeature("downsample.target_index_checks");
 
+    /**
+     * Marks the nodes that require the {@code create_index} privilege on a downsample target that does not exist yet, unless its name
+     * is a generated downsample index name.
+     */
+    public static final NodeFeature TARGET_CREATION_CHECK = new NodeFeature("downsample.target_creation_check");
+
     @Override
     public Set<NodeFeature> getFeatures() {
         return Set.of(CUMULATIVE_HISTOGRAM_CONSECUTIVE_RESETS_FIX, COMPLETED_SHARDS);
@@ -44,6 +50,6 @@ public class DownsampleFeatures implements FeatureSpecification {
 
     @Override
     public Set<NodeFeature> getTestFeatures() {
-        return Set.of(TARGET_INDEX_CHECKS);
+        return Set.of(TARGET_INDEX_CHECKS, TARGET_CREATION_CHECK);
     }
 }

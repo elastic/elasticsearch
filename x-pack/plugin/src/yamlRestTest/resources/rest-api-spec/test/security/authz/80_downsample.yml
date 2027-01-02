@@ -134,7 +134,7 @@ setup:
           {
             "indices": [
               {
-                "names": ["source"],
+                "names": ["source", "target"],
                 "privileges": ["all"],
                 "field_security": {
                   "grant": ["@timestamp", "k8s.pod.network.*"]
@@ -222,7 +222,7 @@ setup:
           {
             "indices": [
               {
-                "names": ["source"],
+                "names": ["source", "target"],
                 "privileges": ["all"]
               }
             ]

@@ -62,10 +62,10 @@ GET my-index-000001/_search
 3. The `city.raw` field can be used for sorting and aggregations
 
 
-You can add multi-fields to an existing field using the [update mapping API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-mapping).
+You can add multi-fields to an existing field using the [update mapping API]({{es-apis}}operation/operation-indices-put-mapping).
 
 ::::{warning}
-If an index (or data stream) contains documents when you add a multi-field, those documents will not have values for the new multi-field. You can populate the new multi-field with the [update by query API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-update-by-query).
+If an index (or data stream) contains documents when you add a multi-field, those documents will not have values for the new multi-field. You can populate the new multi-field with the [update by query API]({{es-apis}}operation/operation-update-by-query).
 ::::
 
 

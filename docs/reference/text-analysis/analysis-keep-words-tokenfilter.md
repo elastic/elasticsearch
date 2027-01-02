@@ -22,7 +22,7 @@ To remove a list of words from a token stream, use the [`stop`](/reference/text-
 
 ## Example [analysis-keep-words-tokenfilter-analyze-ex]
 
-The following [analyze API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-analyze) request uses the `keep` filter to keep only the `fox` and `dog` tokens from `the quick fox jumps over the lazy dog`.
+The following [analyze API]({{es-apis}}operation/operation-indices-analyze) request uses the `keep` filter to keep only the `fox` and `dog` tokens from `the quick fox jumps over the lazy dog`.
 
 ```console
 GET _analyze
@@ -69,7 +69,7 @@ Either this parameter or `keep_words` must be specified.
 
 To customize the `keep` filter, duplicate it to create the basis for a new custom token filter. You can modify the filter using its configurable parameters.
 
-The following [create index API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create) request configures a [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md) with a `keep` filter that uses an inline list.
+The following [create index API]({{es-apis}}operation/operation-indices-create) request configures a [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md) with a `keep` filter that uses an inline list.
 
 ```console
 PUT keep_words_example

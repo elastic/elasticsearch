@@ -36,7 +36,7 @@ The filter produces the following tokens:
 
 ## Add to an analyzer [analysis-stemmer-tokenfilter-analyzer-ex]
 
-The following [create index API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create) request uses the `stemmer` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
+The following [create index API]({{es-apis}}operation/operation-indices-create) request uses the `stemmer` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
 
 ```console
 PUT /my-index-000001

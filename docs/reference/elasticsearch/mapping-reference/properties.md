@@ -10,8 +10,8 @@ mapped_pages:
 
 Type mappings, [`object` fields](/reference/elasticsearch/mapping-reference/object.md) and [`nested` fields](/reference/elasticsearch/mapping-reference/nested.md) contain sub-fields, called `properties`. These properties may be of any [data type](/reference/elasticsearch/mapping-reference/field-data-types.md), including `object` and `nested`. Properties can be added:
 
-* explicitly by defining them when [creating an index](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create).
-* explicitly by defining them when adding or updating a mapping type with the [update mapping](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-mapping) API.
+* explicitly by defining them when [creating an index]({{es-apis}}operation/operation-indices-create).
+* explicitly by defining them when adding or updating a mapping type with the [update mapping]({{es-apis}}operation/operation-indices-put-mapping) API.
 * [dynamically](docs-content://manage-data/data-store/mapping/dynamic-mapping.md) just by indexing documents containing new fields.
 
 Below is an example of adding `properties` to a mapping type, an `object` field, and a `nested` field:
@@ -65,7 +65,7 @@ PUT my-index-000001/_doc/1 <4>
 
 
 ::::{tip}
-The `properties` setting is allowed to have different settings for fields of the same name in the same index. New properties can be added to existing fields using the [update mapping API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-mapping).
+The `properties` setting is allowed to have different settings for fields of the same name in the same index. New properties can be added to existing fields using the [update mapping API]({{es-apis}}operation/operation-indices-put-mapping).
 ::::
 
 

@@ -8,7 +8,7 @@ navigation_title: Query API key information
 
 # Query API key information examples
 
-The [Query API key information API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-query-api-keys) retrieves API key metadata in a paginated fashion. This page shows examples to demonstrate how to retrieve, filter, sort, and aggregate API key data using query DSL and aggregation features.
+The [Query API key information API]({{es-apis}}operation/operation-security-query-api-keys) retrieves API key metadata in a paginated fashion. This page shows examples to demonstrate how to retrieve, filter, sort, and aggregate API key data using query DSL and aggregation features.
 
 You can learn how to:
 
@@ -196,7 +196,7 @@ A successful call returns a JSON structure that contains the information retriev
 % NOTCONSOLE
 
 1. The list of API keys that were retrieved for this request
-2. The role descriptors that are assigned to this API key when it was [created](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-create-api-key#operation-security-create-api-key-body-application-json-role_descriptors) or last [updated](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-update-api-key#operation-security-update-api-key-body-application-json-role_descriptors) The API key’s effective permissions are the intersection of its assigned privileges and a point-in-time snapshot of the owner user’s permissions.
+2. The role descriptors that are assigned to this API key when it was [created]({{es-apis}}operation/operation-security-create-api-key#req-role_descriptors) or last [updated]({{es-apis}}operation/operation-security-update-api-key#req-role_descriptors) The API key’s effective permissions are the intersection of its assigned privileges and a point-in-time snapshot of the owner user’s permissions.
 3. An empty role descriptors means the API key inherits the owner user's permissions.
 
 If you create an API key with the following details:
@@ -291,8 +291,8 @@ A successful call returns a JSON structure for API key information including its
 % NOTCONSOLE
 
 1. The owner user's permissions associated with the API key.
-It is a point-in-time snapshot captured at [creation](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-create-api-key#operation-security-create-api-key-body-application-json-role_descriptors) and
-subsequent [updates](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-update-api-key#operation-security-update-api-key-body-application-json-role_descriptors). An API key's
+It is a point-in-time snapshot captured at [creation]({{es-apis}}operation/operation-security-create-api-key#req-role_descriptors) and
+subsequent [updates]({{es-apis}}operation/operation-security-update-api-key#req-role_descriptors). An API key's
 effective permissions are an intersection of its assigned privileges and
 the owner user's permissions.
 

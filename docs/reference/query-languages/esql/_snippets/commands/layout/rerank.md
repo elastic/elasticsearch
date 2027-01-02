@@ -123,7 +123,7 @@ Learn more about using [ES|QL for search use cases](docs-content://solutions/sea
 ## Requirements
 
 The `RERANK` command requires an
-[inference endpoint](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-put)
+[inference endpoint]({{es-apis}}operation/operation-inference-put)
 configured with the `rerank` task type. If you omit the `inference_id` option,
 `RERANK` uses the preconfigured `.rerank-v1-elasticsearch` endpoint, which is
 available by default.

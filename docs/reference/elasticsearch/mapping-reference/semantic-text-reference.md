@@ -29,7 +29,7 @@ endpoint will only be used at index time. Learn more about [configuring this par
 ::::{applies-item} stack: ga 9.3+
 
 You can update this parameter by using
-the [Update mapping API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-mapping).
+the [Update mapping API]({{es-apis}}operation/operation-indices-put-mapping).
 You can update the {{infer}} endpoint if no values have been indexed or if the new endpoint is compatible with the current one.
 
 :::{important}
@@ -46,11 +46,11 @@ This parameter cannot be updated.
 
 `search_inference_id`
 :   (Optional, string) The {{infer}} endpoint that will be used to generate
-embeddings at query time. Use the [Create {{infer}} API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-put) to create the endpoint. If not specified, the {{infer}} endpoint defined by
+embeddings at query time. Use the [Create {{infer}} API]({{es-apis}}operation/operation-inference-put) to create the endpoint. If not specified, the {{infer}} endpoint defined by
 `inference_id` will be used at both index and query time.
 
     You can update this parameter by using
-the [Update mapping API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-mapping).
+the [Update mapping API]({{es-apis}}operation/operation-indices-put-mapping).
 
     Learn how to [use dedicated endpoints for ingestion and search](./semantic-text-setup-configuration.md#dedicated-endpoints-for-ingestion-and-search).
 
@@ -137,7 +137,7 @@ The following {{infer}} endpoint configurations are available:
 
 - [Third-party models on EIS](./semantic-text-setup-configuration.md#using-eis-models): Use other embedding models available through Elastic {{infer-cap}} Service.
 
-- [External {{infer}}](./semantic-text-setup-configuration.md#using-external-inference): Create an {{infer}} endpoint for a third-party model provider with the [Create {{infer}} API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-put).
+- [External {{infer}}](./semantic-text-setup-configuration.md#using-external-inference): Create an {{infer}} endpoint for a third-party model provider with the [Create {{infer}} API]({{es-apis}}operation/operation-inference-put).
 
 If you use an {{infer}} endpoint through your ML node and not through Elastic {{infer-cap}} Service (EIS), the recommended method is to [use dedicated endpoints for ingestion and search](./semantic-text-setup-configuration.md#dedicated-endpoints-for-ingestion-and-search).
 
@@ -147,7 +147,7 @@ If you use an {{infer}} endpoint through your ML node and not through Elastic {{
 Removing an {{infer}} endpoint will cause ingestion of documents and semantic
 queries to fail on indices that define `semantic_text` fields with that
 {{infer}} endpoint as their `inference_id`. Trying
-to [delete an {{infer}} endpoint](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-delete)
+to [delete an {{infer}} endpoint]({{es-apis}}operation/operation-inference-delete)
 that is used on a `semantic_text` field will result in an error.
 ::::
 
@@ -168,7 +168,7 @@ original input text.
 
 You can [pre-chunk content](./semantic-text-ingestions.md#pre-chunking) by providing text as arrays before indexing.
 
-Refer to the [{{infer-cap}} API documentation](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-put#operation-inference-put-body-application-json-chunking_settings) for values for `chunking_settings` and to [Configuring chunking](docs-content://explore-analyze/elastic-inference/inference-api.md#infer-chunking-config) to learn about different chunking strategies.
+Refer to the [{{infer-cap}} API documentation]({{es-apis}}operation/operation-inference-put#req-chunking_settings) for values for `chunking_settings` and to [Configuring chunking](docs-content://explore-analyze/elastic-inference/inference-api.md#infer-chunking-config) to learn about different chunking strategies.
 
 ## Pre-filtering for dense vector queries
 ```{applies_to}
@@ -250,7 +250,7 @@ POST /_query
 
 ## Document count discrepancy in `_cat/indices` [document-count-discrepancy]
 
-When an index contains a `semantic_text` field, the `docs.count` value returned by the [`_cat/indices`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cat-indices) API may be higher than the number of documents you indexed.
+When an index contains a `semantic_text` field, the `docs.count` value returned by the [`_cat/indices`]({{es-apis}}operation/operation-cat-indices) API may be higher than the number of documents you indexed.
 This occurs because `semantic_text` stores embeddings in [nested documents](/reference/elasticsearch/mapping-reference/nested.md), one per chunk. The `_cat/indices` API counts all documents in the Lucene index, including these hidden nested documents.
 
 To count only top-level documents, excluding the nested documents that store embeddings, use one of the following APIs:

@@ -8,7 +8,7 @@ applies_to:
 
 # Update by query API examples
 
-The [Update by query API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-update-by-query) updates all documents that match a specified query, enabling bulk modification of the document source or metadata via a script.
+The [Update by query API]({{es-apis}}operation/operation-update-by-query) updates all documents that match a specified query, enabling bulk modification of the document source or metadata via a script.
 
 You can learn how to:
 
@@ -37,7 +37,7 @@ POST my-index-000001/_update_by_query?conflicts=proceed
 ```
 % TEST[setup:my_index]
 
-1. The query must be passed as a value to the `query` key, in the same way as the [Search API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search). You can also use the `q` parameter in the same way as the search API.
+1. The query must be passed as a value to the `query` key, in the same way as the [Search API]({{es-apis}}operation/operation-search). You can also use the `q` parameter in the same way as the search API.
 
 ### Target multiple indices
 
@@ -117,7 +117,7 @@ POST my-index-000001/_update_by_query
 
 Note that `conflicts=proceed` is not specified in this example. In this case, a version conflict should halt the process so you can handle the failure.
 
-As with the [Update API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-update), you can set `ctx.op` to change the operation that is performed:
+As with the [Update API]({{es-apis}}operation/operation-update), you can set `ctx.op` to change the operation that is performed:
 
 `noop`
 :   Set `ctx.op = "noop"` if your script decides that it doesn't have to make any changes.
@@ -151,7 +151,7 @@ POST my-index-000001/_update_by_query?pipeline=set-foo
 
 ### Get the status of update by query operations
 
-You can fetch the status of all running update by query requests with the [Task API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-tasks):
+You can fetch the status of all running update by query requests with the [Task API]({{es-apis}}group/endpoint-tasks):
 
 ```console
 GET _tasks?detailed=true&actions=*byquery
@@ -213,13 +213,13 @@ The advantage of this API is that it integrates with `wait_for_completion=false`
 
 ### Cancel an update by query operation
 
-Any update by query can be cancelled using the [Cancel API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-tasks):
+Any update by query can be cancelled using the [Cancel API]({{es-apis}}group/endpoint-tasks):
 
 ```console
 POST _tasks/r1A2WoRbTwKZ516z6NEs5A:36619/_cancel
 ```
 
-The task ID can be found using the [Task API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-tasks).
+The task ID can be found using the [Task API]({{es-apis}}group/endpoint-tasks).
 
 Cancellation should happen quickly but might take a few seconds. The task status API above will continue to list the update by query task until this task checks that it has been cancelled and terminates itself.
 
@@ -231,7 +231,7 @@ The value of `requests_per_second` can be changed on a running update by query u
 POST _update_by_query/r1A2WoRbTwKZ516z6NEs5A:36619/_rethrottle?requests_per_second=-1
 ```
 
-The task ID can be found using the [Task API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-tasks).
+The task ID can be found using the [Task API]({{es-apis}}group/endpoint-tasks).
 
 Similarly to setting `requests_per_second` in the `_update_by_query` request, `requests_per_second` can be either `-1` to turn off throttling or any decimal number like `1.7` or `12` to throttle to that level. Rethrottling that speeds up the query takes effect immediately, but rethrotting that slows down the query will take effect after completing the current batch. This prevents scroll timeouts.
 
@@ -322,7 +322,7 @@ Setting `slices` to `auto` will let Elasticsearch choose the number of slices to
 
 Adding `slices` to `_update_by_query` just automates the manual process used in the section above, creating sub-requests which means it has some quirks:
 
-- You can see these requests in the [Tasks APIs](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-update-by-query). These sub-requests are "child" tasks of the task for the request with `slices`.
+- You can see these requests in the [Tasks APIs]({{es-apis}}operation/operation-update-by-query). These sub-requests are "child" tasks of the task for the request with `slices`.
 - Fetching the status of the task for the request with `slices` only contains the status of completed slices.
 - These sub-requests are individually addressable for things like cancellation and rethrottling.
 - Rethrottling the request with `slices` will rethrottle the unfinished sub-request proportionally.

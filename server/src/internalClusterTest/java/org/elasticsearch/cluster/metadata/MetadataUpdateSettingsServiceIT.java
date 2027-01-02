@@ -343,7 +343,7 @@ public class MetadataUpdateSettingsServiceIT extends ESIntegTestCase {
         );
     }
 
-    private static final String REINDEX_DOCS_URL = "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-reindex";
+    private static final String REINDEX_DOCS_URL = "https://www.elastic.co/docs/api/elasticsearch/operation/operation-reindex";
     private static final Pattern NON_FINAL_MESSAGE_PATTERN = Pattern.compile(
         "^Can't update non dynamic setting\\(s\\) \\[\\[(?<skipped>[^]]+)]] for open indices \\[\\[(?<indices>.+)]]\\. "
             + "You can either resubmit the update with `\\?reopen=true`, or create a new index with the desired setting\\(s\\) "

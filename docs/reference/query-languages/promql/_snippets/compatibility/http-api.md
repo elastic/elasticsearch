@@ -76,7 +76,7 @@ They apply only to the [{{prom}}-compatible HTTP API](/reference/query-languages
 
 **Supported**
 
-{applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` [Exemplar queries]({{es-apis}}operation/operation-prometheus-query-exemplars) for the expressions that the query endpoints accept, such as `GET /api/v1/query_exemplars?query=rate(http_requests_total{job="api"}[5m])&start=...&end=...`.
+{applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` [Exemplar queries]({{es-serverless-apis}}operation/operation-prometheus-query-exemplars) for the expressions that the query endpoints accept, such as `GET /api/v1/query_exemplars?query=rate(http_requests_total{job="api"}[5m])&start=...&end=...`.
 
 **Behaves differently**
 

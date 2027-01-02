@@ -10,7 +10,7 @@ products:
 
 # Update by query context [painless-update-by-query-context]
 
-Use a Painless script in an [update by query](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-update-by-query) operation to add, modify, or delete fields within each of a set of documents collected as the result of query.
+Use a Painless script in an [update by query]({{es-apis}}operation/operation-update-by-query) operation to add, modify, or delete fields within each of a set of documents collected as the result of query.
 
 Check out the [document update tutorial](docs-content://explore-analyze/scripting/modules-scripting-document-update-tutorial.md) for related examples.
 

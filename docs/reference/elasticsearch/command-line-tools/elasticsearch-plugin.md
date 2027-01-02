@@ -62,7 +62,7 @@ If you run {{es}} using the [official {{es}} Docker images](https://www.docker.e
 :   Installs one or more plugins. Each `<plugin_id>` can be the name of a core plugin or a custom location, as described in [Plugin IDs](#elasticsearch-plugin-ids). Installing several plugins in one invocation is treated as a single transaction, so either all of them are installed, or none are if any one installation fails.
 
 `list`
-:   Lists the plugins installed on this node. To find out which plugins are installed on every node in the cluster, use the [node info API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-nodes-info) instead.
+:   Lists the plugins installed on this node. To find out which plugins are installed on every node in the cluster, use the [node info API]({{es-apis}}operation/operation-nodes-info) instead.
 
 `-p, --purge`
 :   Used with the `remove` command. Deletes the plugin's configuration files along with the plugin. Configuration files are preserved by default so that they survive a plugin upgrade. You can also run `remove --purge` for a plugin you have already removed, to clear configuration files it left behind.

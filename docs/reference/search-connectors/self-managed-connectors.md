@@ -69,7 +69,7 @@ In order to set up, configure, and run a content crawler you’ll be moving betw
 1. Satisfy any data source prerequisites (e.g., create an OAuth application).
 2. Create a content crawler.
    - Use the UI. Search for **{{content-crawlers-app}}** (or **Content connectors** in earlier versions) in the [global search field](docs-content://explore-analyze/find-and-organize/find-apps-and-objects.md).
-   - Use the API. Refer to [create connector API]({{es-apis}}/operation/operation-connector-post).
+   - Use the API. Refer to [create connector API]({{es-apis}}operation/operation-connector-post).
 3. Deploy the content crawler service:
     - [Option 1: Run with Docker](es-connectors-run-from-docker.md) (recommended)
     - [Option 2: Run from source](es-connectors-run-from-source.md)
@@ -90,7 +90,7 @@ You can run the content crawler service from source or use Docker:
 ## Tutorials [es-build-connector-example]
 
 * Follow our [UI-based tutorial](/reference/search-connectors/es-postgresql-connector-client-tutorial.md) to learn how to run the self-managed content crawler service and set up a self-managed content crawler, **using the UI**.
-* Follow our [API-based tutorial](/reference/search-connectors/api-tutorial.md) to learn how to set up a self-managed content crawler **using the** [**connector APIs**](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector).
+* Follow our [API-based tutorial](/reference/search-connectors/api-tutorial.md) to learn how to set up a self-managed content crawler **using the** [**connector APIs**]({{es-apis}}group/endpoint-connector).
 
 These examples use the PostgreSQL content crawler but the basic process is the same for all self-managed content crawlers.
 

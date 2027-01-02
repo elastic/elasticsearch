@@ -23,7 +23,7 @@ This filter uses Lucene’s [ShingleFilter](https://lucene.apache.org/core/10_0_
 
 ## Example [analysis-shingle-tokenfilter-analyze-ex]
 
-The following [analyze API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-analyze) request uses the `shingle` filter to add two-word shingles to the token stream for `quick brown fox jumps`:
+The following [analyze API]({{es-apis}}operation/operation-indices-analyze) request uses the `shingle` filter to add two-word shingles to the token stream for `quick brown fox jumps`:
 
 ```console
 GET /_analyze
@@ -93,7 +93,7 @@ The filter produces the following tokens:
 
 ## Add to an analyzer [analysis-shingle-tokenfilter-analyzer-ex]
 
-The following [create index API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create) request uses the `shingle` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
+The following [create index API]({{es-apis}}operation/operation-indices-create) request uses the `shingle` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
 
 ```console
 PUT /my-index-000001
@@ -143,7 +143,7 @@ The filter subtracts `min_shingle_size` from `max_shingle_size` and adds `1` if 
 :   (Optional, string) String used to fill gaps when building shingles. A position increment greater than `1` indicates a gap, which can occur when the `stop` filter removes a stop word. The filler appears only in shingles. Defaults to an underscore (`_`).
 
 ::::{dropdown} Filler token example
-In the following [analyze API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-analyze) request, the `stop` filter removes the stop word `a` from `fox jumps a lazy dog`, creating an empty position. The subsequent `shingle` filter replaces this empty position with a plus sign (`+`) in shingles.
+In the following [analyze API]({{es-apis}}operation/operation-indices-analyze) request, the `stop` filter removes the stop word `a` from `fox jumps a lazy dog`, creating an empty position. The subsequent `shingle` filter replaces this empty position with a plus sign (`+`) in shingles.
 
 ```console
 GET /_analyze
@@ -176,7 +176,7 @@ The filter produces the following tokens:
 
 To customize the `shingle` filter, duplicate it to create the basis for a new custom token filter. You can modify the filter using its configurable parameters.
 
-For example, the following [create index API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create) request uses a custom `shingle` filter, `my_shingle_filter`, to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
+For example, the following [create index API]({{es-apis}}operation/operation-indices-create) request uses a custom `shingle` filter, `my_shingle_filter`, to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
 
 The filter produces shingles of two to five tokens. It sets `output_unigrams` to `false`, so the size difference of `3` fits the default limit.
 

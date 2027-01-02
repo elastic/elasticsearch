@@ -7,7 +7,7 @@ applies_to:
 
 # Paginate search results [paginate-search-results]
 
-By default, searches return the top 10 matching hits. To page through a larger set of results, you can use the [search API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search)'s [`from`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search#operation-search-from) and [`size`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search#operation-search-size) parameters. The `from` parameter defines the number of hits to skip, defaulting to `0`. The `size` parameter is the maximum number of hits to return. Together, these two parameters define a page of results.
+By default, searches return the top 10 matching hits. To page through a larger set of results, you can use the [search API]({{es-apis}}operation/operation-search)'s [`from`]({{es-apis}}operation/operation-search#query-from) and [`size`]({{es-apis}}operation/operation-search#query-size) parameters. The `from` parameter defines the number of hits to skip, defaulting to `0`. The `size` parameter is the maximum number of hits to return. Together, these two parameters define a page of results.
 
 ```console
 GET /_search
@@ -135,7 +135,7 @@ GET twitter/_search
 ```
 % TEST[continued]
 
-Repeat this process by updating the `search_after` array every time you retrieve a new page of results. If a [refresh](docs-content://manage-data/data-store/near-real-time-search.md) occurs between these requests, the order of your results may change, causing inconsistent results across pages. To prevent this, you can create a [point in time (PIT)](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-open-point-in-time) to preserve the current index state over your searches.
+Repeat this process by updating the `search_after` array every time you retrieve a new page of results. If a [refresh](docs-content://manage-data/data-store/near-real-time-search.md) occurs between these requests, the order of your results may change, causing inconsistent results across pages. To prevent this, you can create a [point in time (PIT)]({{es-apis}}operation/operation-open-point-in-time) to preserve the current index state over your searches.
 
 ```console
 POST /my-index-000001/_pit?keep_alive=1m
@@ -407,7 +407,7 @@ To prevent against issues caused by having too many scrolls open, the user is no
 ::::
 
 
-You can check how many search contexts are open with the [nodes stats API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-nodes-stats):
+You can check how many search contexts are open with the [nodes stats API]({{es-apis}}operation/operation-nodes-stats):
 
 ```console
 GET /_nodes/stats/indices/search
@@ -497,7 +497,7 @@ If the number of slices is bigger than the number of shards the slice filter is 
 ::::
 
 
-The [point-in-time](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-open-point-in-time) API supports a more efficient partitioning strategy and does not suffer from this problem. When possible, it’s recommended to use a point-in-time search with slicing instead of a scroll.
+The [point-in-time]({{es-apis}}operation/operation-open-point-in-time) API supports a more efficient partitioning strategy and does not suffer from this problem. When possible, it’s recommended to use a point-in-time search with slicing instead of a scroll.
 
 Another way to avoid this high cost is to use the `doc_values` of another field to do the slicing. The field must have the following properties:
 

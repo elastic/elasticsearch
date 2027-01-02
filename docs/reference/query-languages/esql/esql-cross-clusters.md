@@ -73,9 +73,9 @@ POST /_security/role/remote1
 
 1. The `cross_cluster_search` cluster privilege is required for the *local* cluster.
 2. {{esql}} authorizes the query at the local node before resolving which clusters it will target. A role used only for remote queries must therefore still grant `read` in the local `indices` block. Setting `names` to an empty string satisfies that check while matching no real index, so the user cannot read any local data. This requirement is specific to {{esql}}; classic {{ccs}} authorizes per resolved index and does not need a local grant.
-3. The indices allowed read access to the remote cluster. The configured [cross-cluster API key](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-create-cross-cluster-api-key) must also allow this index to be read.
+3. The indices allowed read access to the remote cluster. The configured [cross-cluster API key]({{es-apis}}operation/operation-security-create-cross-cluster-api-key) must also allow this index to be read.
 4. The `read_cross_cluster` privilege is always required when using {{esql}} across clusters with the API key-based security model.
-5. The remote clusters to which these privileges apply. This remote cluster must be configured with a [cross-cluster API key](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-create-cross-cluster-api-key) and connected to the local cluster before the remote index can be queried. Verify connection using the [Remote cluster info](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-remote-info) API.
+5. The remote clusters to which these privileges apply. This remote cluster must be configured with a [cross-cluster API key]({{es-apis}}operation/operation-security-create-cross-cluster-api-key) and connected to the local cluster before the remote index can be queried. Verify connection using the [Remote cluster info]({{es-apis}}operation/operation-cluster-remote-info) API.
 6. Required to allow remote enrichment. Without this, the user cannot read from the `.enrich` indices on the remote cluster. The `remote_cluster` security privilege was introduced in version **8.15.0**.
 
 
@@ -236,13 +236,13 @@ Which returns:
 % TEST[skip: cross-cluster testing env not set up]
 
 1. How long the entire search (across all clusters) took, in milliseconds.
-2. This section of counters shows all possible cluster search states and how many cluster searches are currently in that state. The clusters can have one of the following statuses: **running**, **successful** (searches on all shards were successful), **skipped** (the search failed on a cluster marked with `skip_unavailable`=`true`), **failed** (the search failed on a cluster marked with `skip_unavailable`=`false`) or **partial** (the search was [interrupted](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-esql) before finishing or has partially failed).
+2. This section of counters shows all possible cluster search states and how many cluster searches are currently in that state. The clusters can have one of the following statuses: **running**, **successful** (searches on all shards were successful), **skipped** (the search failed on a cluster marked with `skip_unavailable`=`true`), **failed** (the search failed on a cluster marked with `skip_unavailable`=`false`) or **partial** (the search was [interrupted]({{es-apis}}group/endpoint-esql) before finishing or has partially failed).
 3. The `_clusters/details` section shows metadata about the search on each cluster.
 4. If you included indices from the local cluster you sent the request to in your {{ccs}}, it is identified as "(local)".
 5. How long (in milliseconds) the search took on each cluster. This can be useful to determine which clusters have slower response times than others.
 6. The shard details for the search on that cluster, including a count of shards that were skipped due to the can-match phase results. Shards are skipped when they cannot have any matching data and therefore are not included in the full ES|QL query.
 7. The `is_partial` field is set to `true` if the search has partial results for any reason, for example due to partial shard failures,
-failures in remote clusters, or if the async query was stopped by calling the [async query stop API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-esql).
+failures in remote clusters, or if the async query was stopped by calling the [async query stop API]({{es-apis}}group/endpoint-esql).
 
 ### Identify skipped clusters [esql-ccs-identify-skipped-clusters]
 

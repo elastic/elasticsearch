@@ -822,7 +822,7 @@ Refer to [Reindex settings](/reference/elasticsearch/configuration-reference/ind
 serverless: ga
 ```
 
-When [{{cps}}](docs-content://explore-analyze/cross-project-search.md) is enabled, the [Reindex API](https://www.elastic.co/docs/api/doc/elasticsearch/v9/operation/operation-reindex) can pull documents from indices across linked {{serverless-short}} projects.
+When [{{cps}}](docs-content://explore-analyze/cross-project-search.md) is enabled, the [Reindex API]({{es-apis}}v9/operation/operation-reindex) can pull documents from indices across linked {{serverless-short}} projects.
 The `source.index` field resolves across the origin project and all its linked projects.
 You can narrow the scope of the source using [project routing](docs-content://explore-analyze/cross-project-search/cross-project-search-project-routing.md) or [qualified index expressions](docs-content://explore-analyze/cross-project-search/cross-project-search-search.md#search-expressions).
 Documents are always written to the destination index on the origin project.

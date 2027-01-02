@@ -55,7 +55,7 @@ Which returns:
 }
 ```
 
-Which is the request that SQL will run to provide the results. In this case, SQL will use the [scroll](/reference/elasticsearch/rest-apis/paginate-search-results.md#scroll-search-results) API. If the result contained an aggregation then SQL would use the normal [search API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search).
+Which is the request that SQL will run to provide the results. In this case, SQL will use the [scroll](/reference/elasticsearch/rest-apis/paginate-search-results.md#scroll-search-results) API. If the result contained an aggregation then SQL would use the normal [search API]({{es-apis}}operation/operation-search).
 
-The request body accepts the same [parameters](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-sql-query) as the [SQL search API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-sql-query), excluding `cursor`.
+The request body accepts the same [parameters]({{es-apis}}operation/operation-sql-query) as the [SQL search API]({{es-apis}}operation/operation-sql-query), excluding `cursor`.
 

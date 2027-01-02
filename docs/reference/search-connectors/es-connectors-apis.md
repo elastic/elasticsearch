@@ -14,8 +14,8 @@ mapped_pages:
 
 In 8.12 we introduced a set of APIs to create and manage Elastic content crawlers and sync jobs. Learn more in the {{es}} REST API documentation:
 
-* [Connector APIs](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector)
-* [Sync job APIs](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector#sync-job-apis)
+* [Connector APIs]({{es-apis}}group/endpoint-connector)
+* [Sync job APIs]({{es-apis}}group/endpoint-connector)
 
 ::::{admonition} Connector API tutorial
 Check out this concrete [tutorial](/reference/search-connectors/api-tutorial.md) to get started with the Connector APIs.

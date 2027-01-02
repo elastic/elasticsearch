@@ -8,7 +8,7 @@ applies_to:
 
 # Shared file system repository settings [repository-fs-settings]
 
-You can use a shared file system as a repository for [Snapshot and restore](docs-content://deploy-manage/tools/snapshot-and-restore.md). You register repositories via the [Create or update a snapshot repository](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-create-repository) API.
+You can use a shared file system as a repository for [Snapshot and restore](docs-content://deploy-manage/tools/snapshot-and-restore.md). You register repositories via the [Create or update a snapshot repository]({{es-apis}}operation/operation-snapshot-create-repository) API.
 
 There are two categories of settings:
 

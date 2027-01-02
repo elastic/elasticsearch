@@ -162,7 +162,7 @@ The `time_zone` parameter does **not** affect the [date math](/reference/elastic
 
 ### Query string syntax [query-string-syntax]
 
-The query string mini-language is used by the Query string and by the `q` query string parameter in the [`search` API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search).
+The query string mini-language is used by the Query string and by the `q` query string parameter in the [`search` API]({{es-apis}}operation/operation-search).
 
 The query string is parsed into a series of *terms* and *operators*. A term can be a single word — `quick` or `brown` — or a phrase, surrounded by double quotes — `"quick brown"` — which searches for all the words in the phrase, in the same order.
 

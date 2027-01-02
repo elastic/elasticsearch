@@ -75,7 +75,7 @@ Use `ids` when searching over a single index, and `docs` when searching over mul
 
 ## Manage query rules [manage-query-rules]
 
-You can add query rules using the [Create or update query ruleset](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-query-rules-put-ruleset) call. This adds a ruleset containing one or more query rules that will be applied to queries that match their specified criteria.
+You can add query rules using the [Create or update query ruleset]({{es-apis}}operation/operation-query-rules-put-ruleset) call. This adds a ruleset containing one or more query rules that will be applied to queries that match their specified criteria.
 
 The following command will create a query ruleset called `my-ruleset` with two query rules:
 
@@ -156,9 +156,9 @@ There is a limit of 100 rules per ruleset. This can be increased up to 1000 usin
 ```
 % TEST[continued]
 
-If a ruleset with the same ID already exists, this call replaces the whole ruleset and deletes any rules that aren't in the request body. To add or update one rule without changing the others, use the [Create or update query rule](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-query-rules-put-rule) call.
+If a ruleset with the same ID already exists, this call replaces the whole ruleset and deletes any rules that aren't in the request body. To add or update one rule without changing the others, use the [Create or update query rule]({{es-apis}}operation/operation-query-rules-put-rule) call.
 
-You can use the [Get query ruleset](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-query-rules-get-ruleset) call to retrieve the ruleset you just created, the [List query rulesets](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-query-rules-list-rulesets) call to retrieve a summary of all query rulesets, and the [Delete query ruleset](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-query-rules-delete-ruleset) call to delete a query ruleset.
+You can use the [Get query ruleset]({{es-apis}}operation/operation-query-rules-get-ruleset) call to retrieve the ruleset you just created, the [List query rulesets]({{es-apis}}operation/operation-query-rules-list-rulesets) call to retrieve a summary of all query rulesets, and the [Delete query ruleset]({{es-apis}}operation/operation-query-rules-delete-ruleset) call to delete a query ruleset.
 
 To manage rules using the Query Rules UI, refer to [Manage query rules](https://www.elastic.co/docs/solutions/search/query-rules-ui#manage-existing-rules).
 
@@ -204,7 +204,7 @@ It’s possible to have multiple rules in a ruleset match a single [rule query](
 * If multiple documents are specified in a single rule, in the order they are specified
 * If a document is matched by both a `pinned` rule and an `exclude` rule, the `exclude` rule will take precedence
 
-If a rule has no `priority`, updating it with the [Create or update query rule](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-query-rules-put-rule) call moves it to the end of the ruleset. If the order of these rules matters, set a `priority` on them.
+If a rule has no `priority`, updating it with the [Create or update query rule]({{es-apis}}operation/operation-query-rules-put-rule) call moves it to the end of the ruleset. If the order of these rules matters, set a `priority` on them.
 
 You can specify reranking retrievers such as [rrf](/reference/elasticsearch/rest-apis/retrievers/rrf-retriever.md) or [text_similarity_reranker](/reference/elasticsearch/rest-apis/retrievers/text-similarity-reranker-retriever.md) in the rule query to apply query rules on already-reranked results. Here is an example:
 

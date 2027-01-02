@@ -17,7 +17,7 @@ IP_LOCATION prefix = expression [WITH { option = value [, ...] }]
 ## WITH options
 
 `database_file`
-:   The name of the IP location database to use. Default: `GeoLite2-City.mmdb`. Supported databases include GeoLite2 and GeoIP2 variants (City, Country, ASN) as well as IPinfo databases. To use a custom database, register it via the [Create or update IP geolocation database configuration](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ingest-put-ip-location-database) API first.
+:   The name of the IP location database to use. Default: `GeoLite2-City.mmdb`. Supported databases include GeoLite2 and GeoIP2 variants (City, Country, ASN) as well as IPinfo databases. To use a custom database, register it via the [Create or update IP geolocation database configuration]({{es-apis}}operation/operation-ingest-put-ip-location-database) API first.
 
 `properties`
 :   List of database property names to include in the output. Each value maps to one output column. Default: the database's default property set (for GeoLite2-City: `country_iso_code`, `country_name`, `continent_name`, `region_iso_code`, `region_name`, `city_name`, `location`). Pass a subset to reduce the output schema. The list must contain at least one property; an empty list is not supported.
@@ -95,7 +95,7 @@ The available `properties` depend on the `database_file`. Properties listed unde
 **GeoIP2-ISP**
 :   **default (all):** `ip`, `asn`, `organization_name`, `network`, `isp`, `isp_organization_name`, `mobile_country_code`, `mobile_network_code`
 
-Custom databases registered via the [IP geolocation database configuration](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ingest-put-ip-location-database) API have properties determined by their database type metadata.
+Custom databases registered via the [IP geolocation database configuration]({{es-apis}}operation/operation-ingest-put-ip-location-database) API have properties determined by their database type metadata.
 
 ## Examples
 

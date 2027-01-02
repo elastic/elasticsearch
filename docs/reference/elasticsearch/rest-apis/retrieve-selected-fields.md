@@ -37,7 +37,7 @@ The `fields` option returns values in the way that matches how {{es}} indexes th
 
 The following search request uses the `fields` parameter to retrieve values for the `user.id` field, all fields starting with `http.response.`, and the `@timestamp` field.
 
-Using object notation, you can pass a [`format`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search) argument to customize the format of returned date or geospatial values.
+Using object notation, you can pass a [`format`]({{es-apis}}operation/operation-search) argument to customize the format of returned date or geospatial values.
 
 ```console
 POST my-index-000001/_search
@@ -621,7 +621,7 @@ GET /_search
 ```
 
 ::::{note}
-[`_source`](#source-filtering) and [`version`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search) parameters cannot be activated if `_none_` is used.
+[`_source`](#source-filtering) and [`version`]({{es-apis}}operation/operation-search) parameters cannot be activated if `_none_` is used.
 ::::
 
 

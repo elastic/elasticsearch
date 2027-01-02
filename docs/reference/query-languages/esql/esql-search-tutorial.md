@@ -126,7 +126,7 @@ Full-text search is powered by [text analysis](docs-content://solutions/search/f
 
 ## Step 2: Add sample blog posts to your index [full-text-filter-tutorial-index-data]
 
-Next, you’ll need to index some example blog posts using the [Bulk API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-settings). Note that `text` fields are analyzed and multi-fields are generated at index time.
+Next, you’ll need to index some example blog posts using the [Bulk API]({{es-apis}}operation/operation-indices-put-settings). Note that `text` fields are analyzed and multi-fields are generated at index time.
 
 ```console
 POST /cooking_blog/_bulk?refresh=wait_for

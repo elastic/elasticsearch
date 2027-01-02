@@ -8,11 +8,11 @@ applies_to:
 
 # _source field [mapping-source-field]
 
-The `_source` field contains the original JSON document body that was passed at index time. The `_source` field itself is not indexed (and thus is not searchable), but it is stored so that it can be returned when executing *fetch* requests, like [get](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-get) or [search](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search).
+The `_source` field contains the original JSON document body that was passed at index time. The `_source` field itself is not indexed (and thus is not searchable), but it is stored so that it can be returned when executing *fetch* requests, like [get]({{es-apis}}operation/operation-get) or [search]({{es-apis}}operation/operation-search).
 
 If disk usage is important to you, then consider the following options:
 
-* Using [synthetic `_source`](#synthetic-source), which reconstructs source content at the time of retrieval instead of storing it on disk. This shrinks disk usage, at the cost of slower access to `_source` in [Get](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-get) and [Search](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search) queries.
+* Using [synthetic `_source`](#synthetic-source), which reconstructs source content at the time of retrieval instead of storing it on disk. This shrinks disk usage, at the cost of slower access to `_source` in [Get]({{es-apis}}operation/operation-get) and [Search]({{es-apis}}operation/operation-search) queries.
 * [Disabling the `_source` field completely](#disable-source-field). This shrinks disk usage but disables features that rely on `_source`.
 
 ## Synthetic `_source` [synthetic-source]
@@ -368,7 +368,7 @@ PUT my-index-000001
 
 Do not disable the `_source` field, unless absolutely necessary. If you disable it, the following critical features will not be supported:
 
-* The [`update`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-update), [`update_by_query`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-update-by-query), and [`reindex`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-reindex) APIs.
+* The [`update`]({{es-apis}}operation/operation-update), [`update_by_query`]({{es-apis}}operation/operation-update-by-query), and [`reindex`]({{es-apis}}operation/operation-reindex) APIs.
 * Display of field data in the {{kib}} [Discover](docs-content://explore-analyze/discover.md) application.
 * On the fly [highlighting](/reference/elasticsearch/rest-apis/highlighting.md).
 * The ability to reindex from one Elasticsearch index to another, either to change mappings or analysis, or to upgrade an index to a new major version.

@@ -21,7 +21,7 @@ To help you decide, refer to the [AutoOps and Stack Monitoring comparison](docs-
 
 By default, {{es}} {{monitor-features}} are enabled but data collection is disabled. To enable data collection, use the `xpack.monitoring.collection.enabled` setting.
 
-Except where noted otherwise, these settings can be dynamically updated on a live cluster with the [cluster-update-settings](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-put-settings) API.
+Except where noted otherwise, these settings can be dynamically updated on a live cluster with the [cluster-update-settings]({{es-apis}}operation/operation-cluster-put-settings) API.
 
 To adjust how monitoring data is displayed in the monitoring UI, configure [`xpack.monitoring` settings](kibana://reference/configuration-reference/monitoring-settings.md) in `kibana.yml`. To control how monitoring data is collected from {{ls}}, configure monitoring settings in `logstash.yml`.
 

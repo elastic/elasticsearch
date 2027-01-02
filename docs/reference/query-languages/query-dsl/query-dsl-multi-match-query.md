@@ -318,7 +318,7 @@ In practice, `first_name:smith` will be treated as though it has the same freque
 
 Note that `cross_fields` is usually only useful on short string fields that all have a `boost` of `1`. Otherwise boosts, term freqs and length normalization contribute to the score in such a way that the blending of term statistics is not meaningful anymore.
 
-If you run the above query through the [Validate](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-validate-query), it returns this explanation:
+If you run the above query through the [Validate]({{es-apis}}operation/operation-indices-validate-query), it returns this explanation:
 
 ```
 +blended("will",  fields: [first_name, last_name])

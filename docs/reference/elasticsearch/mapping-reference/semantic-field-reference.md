@@ -14,12 +14,12 @@ This page provides technical reference information for the `semantic` field type
 `inference_id`
 :   (Required, string) ID of the `embedding` {{infer}} endpoint used to generate embeddings at index time. If you don't specify `search_inference_id`, the same endpoint is also used at query time.
 
-    You can update `inference_id` with the [Update mapping API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-mapping) if the field contains no indexed values or if the new endpoint produces embeddings compatible with the existing endpoint. Compatible endpoints use the same dimensions, similarity measure, and element type, and should use the same underlying model.
+    You can update `inference_id` with the [Update mapping API]({{es-apis}}operation/operation-indices-put-mapping) if the field contains no indexed values or if the new endpoint produces embeddings compatible with the existing endpoint. Compatible endpoints use the same dimensions, similarity measure, and element type, and should use the same underlying model.
 
 `search_inference_id`
 :   (Optional, string) ID of the `embedding` {{infer}} endpoint used to generate embeddings at query time. If omitted, `inference_id` is used at both index and query time.
 
-    You can update `search_inference_id` with the [Update mapping API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-mapping). The search endpoint must produce embeddings that are compatible with those produced by `inference_id`.
+    You can update `search_inference_id` with the [Update mapping API]({{es-apis}}operation/operation-indices-put-mapping). The search endpoint must produce embeddings that are compatible with those produced by `inference_id`.
 
 `chunking_settings`
 :   (Optional, object) Settings that control how text input is divided into chunks before {{infer}}. These settings override the chunking settings configured on `inference_id`. Chunking does not apply to non-text input; each non-text value produces one embedding.
@@ -120,7 +120,7 @@ Provide non-text input as an object with the following properties:
 `format`
 :   (Optional, string) Input format. The only supported format for non-text input is `base64`, which is also the default.
 
-Each non-text value has a default maximum decoded size of 1 MB. Elasticsearch rejects larger values with an HTTP `400` response. On self-managed deployments and Elastic Cloud Hosted, you can change the limit with the dynamic [`indices.inference.max_binary_input_size`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-put-settings) cluster setting, up to 20 MB. In Elasticsearch Serverless, the limit is fixed at 1 MB.
+Each non-text value has a default maximum decoded size of 1 MB. Elasticsearch rejects larger values with an HTTP `400` response. On self-managed deployments and Elastic Cloud Hosted, you can change the limit with the dynamic [`indices.inference.max_binary_input_size`]({{es-apis}}operation/operation-cluster-put-settings) cluster setting, up to 20 MB. In Elasticsearch Serverless, the limit is fixed at 1 MB.
 
 The following example indexes an image:
 
@@ -165,7 +165,7 @@ Elasticsearch stores each embedding in a hidden nested document:
 
 At query time, Elasticsearch searches the individual embeddings and uses the best matching embedding to score the top-level document.
 
-Because chunks are stored as nested documents, the `docs.count` value from the [`_cat/indices`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cat-indices) API can be higher than the number of documents you indexed. Use the Count API or `_cat/count` to count only top-level documents.
+Because chunks are stored as nested documents, the `docs.count` value from the [`_cat/indices`]({{es-apis}}operation/operation-cat-indices) API can be higher than the number of documents you indexed. Use the Count API or `_cat/count` to count only top-level documents.
 
 ## Query a `semantic` field [query-semantic-field]
 

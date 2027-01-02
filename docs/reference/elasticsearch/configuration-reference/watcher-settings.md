@@ -14,7 +14,7 @@ applies_to:
 $$$notification-settings-description$$$
 You configure {{watcher}} settings to set up {{watcher}} and send notifications via [email](#email-notification-settings), [Slack](#slack-notification-settings), and [PagerDuty](#pagerduty-notification-settings).
 
-All of these settings can be added to the `elasticsearch.yml` configuration file, with the exception of the secure settings, which you add to the {{es}} keystore. For more information about creating and updating the {{es}} keystore, see [Secure settings](docs-content://deploy-manage/security/secure-settings.md). Dynamic settings can also be updated across a cluster with the [cluster update settings API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-put-settings).
+All of these settings can be added to the `elasticsearch.yml` configuration file, with the exception of the secure settings, which you add to the {{es}} keystore. For more information about creating and updating the {{es}} keystore, see [Secure settings](docs-content://deploy-manage/security/secure-settings.md). Dynamic settings can also be updated across a cluster with the [cluster update settings API]({{es-apis}}operation/operation-cluster-put-settings).
 
 ## General Watcher Settings [general-notification-settings]
 

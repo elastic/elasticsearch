@@ -268,12 +268,12 @@ public class MetadataUpdateSettingsService {
                     if (canUseReopen) {
                         suggestedPathForwardForUser = "You can either resubmit the update with `?reopen=true`, "
                             + "or create a new index with the desired setting(s) and reindex your data. "
-                            + "See https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-reindex";
+                            + "See https://www.elastic.co/docs/api/elasticsearch/operation/operation-reindex";
                     } else {
                         suggestedPathForwardForUser = Strings.format(
                             "The setting(s) [%s] cannot be modified on an index once it is created. You will need to create a "
                                 + "new index with the desired setting(s) and reindex your data. "
-                                + "See https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-reindex",
+                                + "See https://www.elastic.co/docs/api/elasticsearch/operation/operation-reindex",
                             finalSkippedSettings
                         );
                     }

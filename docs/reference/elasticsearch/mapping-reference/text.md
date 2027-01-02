@@ -260,7 +260,7 @@ PUT my-index-000001
 
 ## Enabling fielddata on `text` fields [enable-fielddata-text-fields]
 
-You can enable fielddata on an existing `text` field using the [update mapping API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-mapping) as follows:
+You can enable fielddata on an existing `text` field using the [update mapping API]({{es-apis}}operation/operation-indices-put-mapping) as follows:
 
 ```console
 PUT my-index-000001/_mapping

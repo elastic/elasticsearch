@@ -7,10 +7,10 @@ applies_to:
 ---
 # Suggester examples [search-suggesters]
 
-The [suggest parameter of the search API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search#operation-search-body-application-json-suggest) suggests similar looking terms based on a provided text by using a suggester. The suggest request part is defined alongside the query part in a `_search` request. If the query part is left out, only suggestions are returned.
+The [suggest parameter of the search API]({{es-apis}}operation/operation-search#req-suggest) suggests similar looking terms based on a provided text by using a suggester. The suggest request part is defined alongside the query part in a `_search` request. If the query part is left out, only suggestions are returned.
 
 ::::{note}
-For the most up-to-date details, refer to [Search APIs](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-search).
+For the most up-to-date details, refer to [Search APIs]({{es-apis}}group/endpoint-search).
 ::::
 
 Several suggestions can be specified per request. Each suggestion is identified with an arbitrary name. In the example below two suggestions are requested. Both `my-suggest-1` and `my-suggest-2` suggestions use the `term` suggester, but have a different `text`.
@@ -575,7 +575,7 @@ PUT music/_doc/1?refresh
 
 ### Querying [querying]
 
-Suggesting works as usual, except that you have to specify the suggest type as `completion`. Suggestions are near real-time, which means new suggestions can be made visible by [refresh](https://www.elastic.co/docs/api/doc/elasticsearch/v8/operation/operation-indices-refresh) and documents once deleted are never shown. This request:
+Suggesting works as usual, except that you have to specify the suggest type as `completion`. Suggestions are near real-time, which means new suggestions can be made visible by [refresh]({{es-apis}}v8/operation/operation-indices-refresh) and documents once deleted are never shown. This request:
 
 ```console
 POST music/_search?pretty
@@ -885,7 +885,7 @@ PUT place_path_category
 
 
 ::::{note} 
-Adding context mappings increases the index size for completion field. The completion index is entirely heap resident, you can monitor the completion field index size using [index statistics](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-stats).
+Adding context mappings increases the index size for completion field. The completion index is entirely heap resident, you can monitor the completion field index size using [index statistics]({{es-apis}}operation/operation-indices-stats).
 ::::
 
 ### Category context [suggester-context-category] 

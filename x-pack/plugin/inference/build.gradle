@@ -162,8 +162,8 @@ dependencies {
   }
   api "jakarta.activation:jakarta.activation-api:1.2.1"
   api "jakarta.xml.bind:jakarta.xml.bind-api:2.3.3"
-  api "net.minidev:accessors-smart:2.5.2"
-  api "net.minidev:json-smart:2.5.2"
+  api "net.minidev:accessors-smart:2.6.1"
+  api "net.minidev:json-smart:2.6.1"
 
   /* SLF4J (via AWS SDKv2) */
   api "org.slf4j:slf4j-api:${versions.slf4j}"

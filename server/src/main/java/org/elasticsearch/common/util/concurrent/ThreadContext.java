@@ -53,7 +53,7 @@ import static org.elasticsearch.tasks.Task.HEADERS_TO_COPY;
  * a thread. It allows to store and retrieve header information across method calls, network calls as well as threads spawned from a
  * thread that has a {@link ThreadContext} associated with. Threads spawned from a {@link org.elasticsearch.threadpool.ThreadPool}
  * have out of the box support for {@link ThreadContext} and all threads spawned will inherit the {@link ThreadContext} from the thread
- * that it is forking from.". Network calls will also preserve the senders headers automatically.
+ * that it is forking from. Network calls will also preserve the senders headers automatically.
  * <p>
  * Consumers of ThreadContext usually don't need to interact with adding or stashing contexts. Every elasticsearch thread is managed by
  * a thread pool or executor being responsible for stashing and restoring the threads context. For instance if a network request is
@@ -94,6 +94,7 @@ public final class ThreadContext implements Writeable {
     private static final Logger logger = LogManager.getLogger(ThreadContext.class);
     private static final ThreadContextStruct DEFAULT_CONTEXT = new ThreadContextStruct();
     private final Map<String, String> defaultHeader;
+    private final Set<String> localClusterRequestHeadersToCopy;
     private final ThreadLocal<ThreadContextStruct> threadLocal;
     private final int maxWarningHeaderCount;
     private final long maxWarningHeaderSize;
@@ -103,15 +104,27 @@ public final class ThreadContext implements Writeable {
      * @param settings the settings to read the default request headers from
      */
     public ThreadContext(Settings settings) {
+        this(settings, Set.of());
+    }
+
+    /**
+     * Creates a new ThreadContext instance
+     * @param settings the settings to read the default request headers from
+     * @param localHeadersToPreserve request headers that are preserved like {@link Task#HEADERS_TO_COPY} when the context is stashed,
+     *                               but only for work within the local cluster
+     */
+    public ThreadContext(Settings settings, Set<String> localHeadersToPreserve) {
         this.defaultHeader = buildDefaultHeaders(settings);
+        this.localClusterRequestHeadersToCopy = Sets.union(HEADERS_TO_COPY, localHeadersToPreserve);
         this.threadLocal = ThreadLocal.withInitial(() -> DEFAULT_CONTEXT);
         this.maxWarningHeaderCount = SETTING_HTTP_MAX_WARNING_HEADER_COUNT.get(settings);
         this.maxWarningHeaderSize = SETTING_HTTP_MAX_WARNING_HEADER_SIZE.get(settings).getBytes();
     }
 
     /**
-     * Removes the current context and resets a default context except for headers involved in task tracing and project awareness.
-     * The removed context can be restored by closing the returned {@link StoredContext}.
+     * Removes the current context and resets a default context except for headers involved in task tracing and project awareness,
+     * and the local headers this context was created to preserve. The removed context can be restored by closing the returned
+     * {@link StoredContext}.
      * @return a stored context that will restore the current context to its state at the point this method was called
      */
     public StoredContext stashContext() {
@@ -132,6 +145,7 @@ public final class ThreadContext implements Writeable {
          * X-Opaque-ID should be preserved in a threadContext in order to propagate this across threads.
          * This is needed so the DeprecationLogger in another thread can see the value of X-Opaque-ID provided by a user.
          * The same is applied to Task.TRACE_ID and other values specified in `Task.HEADERS_TO_COPY`.
+         * For the local cluster, the local headers this context was created to preserve are copied as well.
          */
         final Set<String> requestHeadersToCopy = getRequestHeadersToCopy(headersFor, requestHeaders);
         boolean hasHeadersToCopy = false;
@@ -326,11 +340,13 @@ public final class ThreadContext implements Writeable {
         return () -> threadLocal.set(originalContext);
     }
 
-    private static Set<String> getRequestHeadersToCopy(HeadersFor headersFor, Set<String> requestHeaders) {
+    private Set<String> getRequestHeadersToCopy(HeadersFor headersFor, Set<String> requestHeaders) {
         if (requestHeaders.isEmpty() && headersFor == HeadersFor.LOCAL_CLUSTER) {
-            return HEADERS_TO_COPY;
+            return localClusterRequestHeadersToCopy;
         }
-        final Set<String> allRequestHeadersToCopy = new HashSet<>(HEADERS_TO_COPY);
+        final Set<String> allRequestHeadersToCopy = new HashSet<>(
+            headersFor == HeadersFor.LOCAL_CLUSTER ? localClusterRequestHeadersToCopy : HEADERS_TO_COPY
+        );
         if (headersFor == HeadersFor.REMOTE_CLUSTER) {
             // Don't send the current project id to a remote cluster/project
             allRequestHeadersToCopy.remove(Task.X_ELASTIC_PROJECT_ID_HTTP_HEADER);

@@ -7,27 +7,52 @@
 
 package org.elasticsearch.xpack.inference.mapper;
 
+import org.apache.lucene.index.LeafReaderContext;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.mapper.DummyBlockLoaderContext;
+import org.elasticsearch.index.mapper.InferenceMetadataFieldsMapper;
+import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.MapperService;
+import org.elasticsearch.index.mapper.MapperServiceTestCase;
+import org.elasticsearch.index.mapper.ParsedDocument;
+import org.elasticsearch.index.mapper.SourceFieldMapper;
+import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.inference.InferenceString;
-import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.search.lookup.Source;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.inference.InferencePlugin;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 import static org.elasticsearch.xpack.inference.mapper.OffsetSourceFieldMapper.OffsetSource;
 import static org.elasticsearch.xpack.inference.mapper.SemanticTextFieldTests.randomInferenceString;
 import static org.elasticsearch.xpack.inference.mapper.SemanticTextFieldTests.randomSemanticInput;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.instanceOf;
 
-public class SemanticFieldContentTests extends ESTestCase {
+public class SemanticFieldContentTests extends MapperServiceTestCase {
+
+    @Override
+    protected Collection<? extends Plugin> getPlugins() {
+        return List.of(new InferencePlugin(Settings.EMPTY));
+    }
 
     public void testNullValue() {
         SemanticFieldContent content = new SemanticFieldContent(null);
@@ -91,6 +116,118 @@ public class SemanticFieldContentTests extends ESTestCase {
 
         // Out-of-bounds text offset propagates as IndexOutOfBoundsException
         assertThrows(IndexOutOfBoundsException.class, () -> content.resolve(new OffsetSource(fieldName, 100, 101)));
+    }
+
+    public void testLoadFromSourceIgnoresCopyToValues() throws IOException {
+        assertLoadsOnlyDirectValues(SourceFieldMapper.Mode.STORED, false);
+    }
+
+    public void testLoadFromDocValuesIgnoresCopyToValues() throws IOException {
+        assertLoadsOnlyDirectValues(SourceFieldMapper.Mode.SYNTHETIC, true);
+    }
+
+    /**
+     * Loads the values of a field that also receives {@code copy_to} values, with the overload that takes a search execution context and
+     * the one that takes a block loader context, and checks that both see only the field's own values.
+     */
+    private void assertLoadsOnlyDirectValues(SourceFieldMapper.Mode sourceMode, boolean originalValuesInDocValues) throws IOException {
+        MapperService mapperService = createMapperService(currentFormatSettings(sourceMode), """
+            {
+              "_doc": {
+                "properties": {
+                  "body": { "type": "keyword", "copy_to": ["sem"] },
+                  "other": { "type": "keyword", "copy_to": ["sem"] },
+                  "sem": {
+                    "type": "semantic_text",
+                    "inference_id": "endpoint",
+                    "model_settings": { "task_type": "sparse_embedding" }
+                  }
+                }
+              }
+            }
+            """);
+        var fieldType = (SemanticTextFieldMapper.SemanticTextFieldType) mapperService.fieldType("sem");
+        var blContext = new DummyBlockLoaderContext.MapperServiceBlockLoaderContext(mapperService);
+        assertThat(fieldType.readsOriginalValuesFromDocValues(blContext), equalTo(originalValuesInDocValues));
+        assertThat("the loader's source paths include the copy_to sources", blContext.sourcePaths("sem"), hasItem("body"));
+
+        ParsedDocument doc = mapperService.documentMapper().parse(source(b -> {
+            b.field("body", "alpha");
+            b.field("other", "beta");
+            b.array("sem", "gamma", "delta");
+        }));
+        Source source = originalValuesInDocValues ? Source.empty(XContentType.JSON) : Source.fromBytes(doc.source().originalBytes());
+        assertBothLoads(mapperService, fieldType, blContext, doc, source, content -> {
+            assertEquals("gamma", content.resolve(new OffsetSource("sem", 0, 5)));
+            assertEquals("delta", content.resolve(new OffsetSource("sem", 6, 11)));
+            // "alpha" and "beta" were copied in, so the offsets that would reach them are out of bounds
+            assertThrows(IndexOutOfBoundsException.class, () -> content.resolve(new OffsetSource("sem", 12, 17)));
+        });
+    }
+
+    /**
+     * A {@code semantic_text} multi-field has no values of its own in {@code _source}: its chunk offsets point into its parent's values,
+     * so both overloads must load those.
+     */
+    public void testLoadMultiFieldFromParentSource() throws IOException {
+        MapperService mapperService = createMapperService(currentFormatSettings(SourceFieldMapper.Mode.STORED), Strings.format("""
+            {
+              "_doc": {
+                "properties": {
+                  "article": {
+                    "type": "%s",
+                    "fields": {
+                      "semantic": {
+                        "type": "semantic_text",
+                        "inference_id": "endpoint",
+                        "model_settings": { "task_type": "sparse_embedding" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            """, randomFrom("text", "keyword")));
+        var fieldType = (SemanticTextFieldMapper.SemanticTextFieldType) mapperService.fieldType("article.semantic");
+        var blContext = new DummyBlockLoaderContext.MapperServiceBlockLoaderContext(mapperService);
+        assertFalse("the values are loaded from _source", fieldType.readsOriginalValuesFromDocValues(blContext));
+
+        ParsedDocument doc = mapperService.documentMapper().parse(source(b -> b.array("article", "gamma", "delta")));
+        Source source = Source.fromBytes(doc.source().originalBytes());
+        assertBothLoads(mapperService, fieldType, blContext, doc, source, content -> {
+            assertEquals("gamma", content.resolve(new OffsetSource("article", 0, 5)));
+            assertEquals("delta", content.resolve(new OffsetSource("article", 6, 11)));
+        });
+    }
+
+    /**
+     * Indexes the document, loads the field's content with the overload that takes a search execution context and with the one that
+     * takes a block loader context, and runs the same assertions on both.
+     */
+    private void assertBothLoads(
+        MapperService mapperService,
+        MappedFieldType fieldType,
+        MappedFieldType.BlockLoaderContext blContext,
+        ParsedDocument doc,
+        Source source,
+        Consumer<SemanticFieldContent> assertions
+    ) throws IOException {
+        SearchExecutionContext searchContext = createSearchExecutionContext(mapperService);
+        withLuceneIndex(mapperService, iw -> iw.addDocuments(doc.docs()), reader -> {
+            LeafReaderContext leaf = reader.leaves().get(0);
+            // The parent of the document's block is the last document
+            int docId = leaf.reader().maxDoc() - 1;
+            assertions.accept(SemanticFieldContent.load(fieldType, searchContext, leaf, source, docId));
+            assertions.accept(SemanticFieldContent.load(fieldType, blContext, leaf, source, docId));
+        });
+    }
+
+    private static Settings currentFormatSettings(SourceFieldMapper.Mode sourceMode) {
+        return Settings.builder()
+            .put(IndexMetadata.SETTING_INDEX_VERSION_CREATED.getKey(), IndexVersion.current())
+            .put(InferenceMetadataFieldsMapper.USE_LEGACY_SEMANTIC_TEXT_FORMAT.getKey(), false)
+            .put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), sourceMode)
+            .build();
     }
 
     /**

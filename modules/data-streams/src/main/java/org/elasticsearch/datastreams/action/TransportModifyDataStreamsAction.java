@@ -16,20 +16,28 @@ import org.elasticsearch.action.support.master.AcknowledgedTransportMasterNodePr
 import org.elasticsearch.cluster.ProjectState;
 import org.elasticsearch.cluster.block.ClusterBlockException;
 import org.elasticsearch.cluster.block.ClusterBlockLevel;
+import org.elasticsearch.cluster.metadata.DataStreamAction;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.MetadataDataStreamsService;
 import org.elasticsearch.cluster.project.ProjectResolver;
+import org.elasticsearch.cluster.routing.RerouteService;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.Priority;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.injection.guice.Inject;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 
 public class TransportModifyDataStreamsAction extends AcknowledgedTransportMasterNodeProjectAction<ModifyDataStreamsAction.Request> {
 
+    private static final Logger logger = LogManager.getLogger(TransportModifyDataStreamsAction.class);
+
     private final IndexNameExpressionResolver indexNameExpressionResolver;
     private final MetadataDataStreamsService metadataDataStreamsService;
+    private final RerouteService rerouteService;
 
     @Inject
     public TransportModifyDataStreamsAction(
@@ -39,7 +47,8 @@ public class TransportModifyDataStreamsAction extends AcknowledgedTransportMaste
         ActionFilters actionFilters,
         ProjectResolver projectResolver,
         IndexNameExpressionResolver indexNameExpressionResolver,
-        MetadataDataStreamsService metadataDataStreamsService
+        MetadataDataStreamsService metadataDataStreamsService,
+        RerouteService rerouteService
     ) {
         super(
             ModifyDataStreamsAction.NAME,
@@ -53,6 +62,7 @@ public class TransportModifyDataStreamsAction extends AcknowledgedTransportMaste
         );
         this.indexNameExpressionResolver = indexNameExpressionResolver;
         this.metadataDataStreamsService = metadataDataStreamsService;
+        this.rerouteService = rerouteService;
     }
 
     @Override
@@ -62,7 +72,25 @@ public class TransportModifyDataStreamsAction extends AcknowledgedTransportMaste
         ProjectState state,
         ActionListener<AcknowledgedResponse> listener
     ) {
-        metadataDataStreamsService.modifyDataStream(state.projectId(), request, listener);
+        final boolean deletesIndices = request.getActions()
+            .stream()
+            .anyMatch(action -> action.getType() == DataStreamAction.Type.DELETE_BACKING_INDEX);
+        metadataDataStreamsService.modifyDataStream(
+            state.projectId(),
+            request,
+            deletesIndices ? listener.delegateFailureAndWrap((l, response) -> {
+                // Deleting backing indices may free up capacity for shards that are waiting to be allocated
+                rerouteService.reroute(
+                    "deleted backing indices",
+                    Priority.NORMAL,
+                    ActionListener.wrap(
+                        r -> logger.trace("reroute after deleting backing indices completed"),
+                        e -> logger.debug("reroute after deleting backing indices failed", e)
+                    )
+                );
+                l.onResponse(response);
+            }) : listener
+        );
     }
 
     @Override

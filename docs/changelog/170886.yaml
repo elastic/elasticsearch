@@ -1,0 +1,7 @@
+area: Allocation
+issues:
+ - 170883
+pr: 170886
+summary: "Reroute after deleting data streams, backing indices and indices by alias\
+  \ action"
+type: bug

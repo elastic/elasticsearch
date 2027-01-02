@@ -25,6 +25,7 @@ import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.MetadataDataStreamsService;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.project.ProjectResolver;
+import org.elasticsearch.cluster.routing.RerouteService;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Priority;
 import org.elasticsearch.common.Strings;
@@ -53,6 +54,7 @@ public class TransportDeleteDataStreamAction extends AcknowledgedTransportMaster
     private final IndexNameExpressionResolver indexNameExpressionResolver;
     private final SystemIndices systemIndices;
     private final ProjectResolver projectResolver;
+    private final RerouteService rerouteService;
 
     @Inject
     public TransportDeleteDataStreamAction(
@@ -62,7 +64,8 @@ public class TransportDeleteDataStreamAction extends AcknowledgedTransportMaster
         ActionFilters actionFilters,
         IndexNameExpressionResolver indexNameExpressionResolver,
         SystemIndices systemIndices,
-        ProjectResolver projectResolver
+        ProjectResolver projectResolver,
+        RerouteService rerouteService
     ) {
         super(
             DeleteDataStreamAction.NAME,
@@ -76,6 +79,7 @@ public class TransportDeleteDataStreamAction extends AcknowledgedTransportMaster
         this.indexNameExpressionResolver = indexNameExpressionResolver;
         this.systemIndices = systemIndices;
         this.projectResolver = projectResolver;
+        this.rerouteService = rerouteService;
     }
 
     @Override
@@ -119,6 +123,17 @@ public class TransportDeleteDataStreamAction extends AcknowledgedTransportMaster
 
                 @Override
                 public void clusterStateProcessed(ClusterState oldState, ClusterState newState) {
+                    if (oldState != newState) {
+                        // Deleting the backing indices may free up capacity for shards that are waiting to be allocated
+                        rerouteService.reroute(
+                            "deleted data streams",
+                            Priority.NORMAL,
+                            ActionListener.wrap(
+                                r -> LOGGER.trace("reroute after deleting data streams completed"),
+                                e -> LOGGER.debug("reroute after deleting data streams failed", e)
+                            )
+                        );
+                    }
                     listener.onResponse(AcknowledgedResponse.TRUE);
                 }
             }

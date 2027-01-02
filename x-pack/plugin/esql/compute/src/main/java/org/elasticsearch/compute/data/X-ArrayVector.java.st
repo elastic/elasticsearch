@@ -172,6 +172,35 @@ $endif$
     }
 
 $if(BytesRef)$
+    // A null result lets the enclosing block retain itself, including its position metadata.
+    BytesRefArray compactValues() {
+        BytesRefArray compact = values.compact();
+        if (compact == values) {
+            compact.close();
+            return null;
+        }
+        return compact;
+    }
+
+    static BytesRefVector compactIfNeeded(BytesRefVector vector) {
+        if (vector instanceof BytesRefArrayVector array) {
+            BytesRefArray compactedValues = array.compactValues();
+            if (compactedValues != null) {
+                boolean success = false;
+                try {
+                    var result = vector.blockFactory().newBytesRefArrayVector(compactedValues, vector.getPositionCount());
+                    success = true;
+                    return result;
+                } finally {
+                    if (success == false) {
+                        compactedValues.close();
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     @Override
     public long estimateTotalValueBytes() {
         // The array sums its values as they are appended. When it holds more than this vector, scale its average.

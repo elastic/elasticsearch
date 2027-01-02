@@ -9,11 +9,14 @@ package org.elasticsearch.compute.data;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.io.stream.ByteBufferStreamInput;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BytesRefArray;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.test.EqualsHashCodeTestUtils;
@@ -35,6 +38,104 @@ public class BasicPageTests extends SerializationTestCase {
 
     static final Class<NullPointerException> NPE = NullPointerException.class;
     static final Class<IllegalArgumentException> IAE = IllegalArgumentException.class;
+
+    public void testCompactPreservesOrdinalsAndNulls() throws IOException {
+        int pageSize = PageCacheRecycler.BYTE_PAGE_SIZE;
+        BytesRef first = new BytesRef("a");
+        BytesRef second = new BytesRef(randomByteArrayOfLength(512));
+        try (var nullable = blockFactory.newBytesRefBlockBuilder(4, pageSize)) {
+            nullable.appendNull();
+            nullable.appendBytesRef(first).appendBytesRef(second);
+            nullable.appendNull();
+            var ords = blockFactory.newIntArrayVector(new int[] { 0, 1, 0, 1 }, 4).asBlock();
+            var dictionary = new BytesRefArray(2, bigArrays, pageSize);
+            dictionary.append(first);
+            dictionary.append(second);
+            var terms = blockFactory.newBytesRefArrayVector(dictionary, 2);
+            var ordinal = new OrdinalBytesRefBlock(ords, terms);
+            try (Page page = new Page(ordinal, nullable.build(), blockFactory.newConstantIntBlockWith(1, 4))) {
+                page.allowPassingToDifferentDriver();
+                long before = page.ramBytesUsedByBlocks();
+                long perBlock = pageSize - first.length - second.length;
+                try (Page shared = page.shallowCopy(); Page compact = page.compact()) {
+                    assertEquals(before, page.ramBytesUsedByBlocks());
+                    assertEquals(before, shared.ramBytesUsedByBlocks());
+                    assertEquals(before - 2 * perBlock, compact.ramBytesUsedByBlocks());
+                    assertEquals(page, compact);
+                    OrdinalBytesRefBlock copy = compact.getBlock(0);
+                    assertNotSame(ordinal, copy);
+                    assertSame(ords, copy.getOrdinalsBlock());
+                    assertNotSame(terms, copy.getDictionaryVector());
+                    assertNotSame(page.getBlock(1), compact.getBlock(1));
+                    assertSame(page.getBlock(2), compact.getBlock(2));
+                    page.releaseBlocks();
+                    assertEquals(second, copy.getBytesRef(3, new BytesRef()));
+                    assertTrue(compact.getBlock(1).isNull(0));
+                    try (Page again = compact.compact(); Page roundTrip = serializeDeserializePage(compact)) {
+                        for (int i = 0; i < compact.getBlockCount(); i++) {
+                            assertSame(compact.getBlock(i), again.getBlock(i));
+                        }
+                        assertEquals(compact, roundTrip);
+                    }
+                }
+            }
+        }
+    }
+
+    public void testCompactSharedValuesAndRamOverestimate() {
+        BlockFactory factory = BlockFactory.builder(bigArrays).bytesRefRamOverestimateThreshold(4096).build();
+        var values = new BytesRefArray(2, bigArrays, PageCacheRecycler.BYTE_PAGE_SIZE);
+        values.append(new BytesRef("one"));
+        values.append(new BytesRef("two"));
+        try (Block original = factory.newBytesRefArrayVector(values, 2).asBlock()) {
+            long before = original.ramBytesUsed();
+            values.incRef();
+            try (values; Block compact = original.compact()) {
+                assertNotSame(original, compact);
+                assertEquals(original, compact);
+                assertEquals(before, original.ramBytesUsed());
+                // The smaller array also drops below the threshold for the multiplier.
+                assertTrue(before - compact.ramBytesUsed() > PageCacheRecycler.BYTE_PAGE_SIZE);
+                assertEquals(before + compact.ramBytesUsed(), factory.breaker().getUsed());
+            }
+            assertEquals(before, factory.breaker().getUsed());
+        }
+    }
+
+    public void testCompactReleasesPartialPageOnBreakerFailure() {
+        checkCompactReleasesPartialPageOnBreakerFailure(false);
+        checkCompactReleasesPartialPageOnBreakerFailure(true);
+    }
+
+    private void checkCompactReleasesPartialPageOnBreakerFailure(boolean nullable) {
+        ByteSizeValue limit = ByteSizeValue.ofMb(1);
+        var breaker = newLimitedBreaker(limit);
+        var factory = BlockFactory.builder(bigArrays).breaker(breaker).build();
+        BytesRefBlock block;
+        try (var builder = factory.newBytesRefBlockBuilder(2, PageCacheRecycler.BYTE_PAGE_SIZE)) {
+            builder.appendBytesRef(new BytesRef("one"));
+            if (nullable) {
+                builder.appendNull();
+            } else {
+                builder.appendBytesRef(new BytesRef("two"));
+            }
+            block = builder.build();
+        }
+        try (Page page = new Page(factory.newConstantIntBlockWith(1, 2), block)) {
+            long before = page.ramBytesUsedByBlocks();
+            // Let BigArrays allocate the copy, then refuse the new block or vector after retaining the first block.
+            long padding = limit.getBytes() - breaker.getUsed();
+            breaker.addWithoutBreaking(padding);
+            try {
+                expectThrows(CircuitBreakingException.class, page::compact);
+            } finally {
+                breaker.addWithoutBreaking(-padding);
+            }
+            assertEquals(before, page.ramBytesUsedByBlocks());
+            assertEquals(before, breaker.getUsed() + blockFactory.breaker().getUsed());
+        }
+        assertEquals(0, breaker.getUsed());
+    }
 
     public void testExceptions() {
         expectThrows(NPE, () -> new Page((Block[]) null));

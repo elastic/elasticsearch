@@ -104,6 +104,24 @@ public final class $Type$ArrayBlock extends AbstractArrayBlock implements $Type$
 
 $if(BytesRef)$
     @Override
+    public Block compact() {
+        BytesRefArray compactedValues = vector.compactValues();
+        if (compactedValues == null) {
+            return BytesRefBlock.super.compact();
+        }
+        boolean success = false;
+        try {
+            var result = blockFactory().newBytesRefArrayBlock(compactedValues, positionCount, firstValueIndexes, nullsMask, mvOrdering());
+            success = true;
+            return result;
+        } finally {
+            if (success == false) {
+                compactedValues.close();
+            }
+        }
+    }
+
+    @Override
     public long estimateTotalValueBytes() {
         return vector.estimateTotalValueBytes();
     }

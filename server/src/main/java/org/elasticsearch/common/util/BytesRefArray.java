@@ -257,7 +257,8 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
      * Deep copy this array and return a new independent instance
      */
     public BytesRefArray deepCopy() {
-        final BytesRefArray copy = new BytesRefArray(size, bigArrays, lastOffset);
+        // A zero hint would reserve three bytes per entry even when all values are empty.
+        final BytesRefArray copy = new BytesRefArray(size, bigArrays, Math.max(1, lastOffset));
         boolean success = false;
         try {
             long remaining = bytes.size();
@@ -402,6 +403,26 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
 
     public long totalBytes() {
         return lastOffset;
+    }
+
+    /**
+     * Returns an owned reference. Copy only when both buffers fit on one page each and replacing an
+     * oversized page will save at least half of their combined capacity.
+     */
+    public BytesRefArray compact() {
+        if (bytes.pageCount == 1 && (intOffsets == null || intOffsets.pageCount == 1) && longOffsets == null) {
+            int valueCapacity = bytes.currentPage.length;
+            int offsetCapacity = intOffsets == null ? 0 : intOffsets.currentPage.length;
+            // At half a page the Bytes constructor allocates a full recycler page.
+            int valueBytes = bytes.currentPagePos < HALF_PAGE_SIZE ? Math.max(1, bytes.currentPagePos) : PageCacheRecycler.BYTE_PAGE_SIZE;
+            int offsetBytes = intOffsets == null ? 0 : intOffsets.posInPage;
+            if (Math.max(valueCapacity, offsetCapacity) == PageCacheRecycler.BYTE_PAGE_SIZE
+                && valueBytes + offsetBytes <= (valueCapacity + offsetCapacity) / 2) {
+                return deepCopy();
+            }
+        }
+        incRef();
+        return this;
     }
 
     /** Returns the fixed byte length of all entries, or {@code -1} if entry lengths vary. */

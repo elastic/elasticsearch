@@ -94,6 +94,151 @@ public class BytesRefArrayTests extends ESTestCase {
         array.close();
     }
 
+    public void testCompactSinglePage() throws IOException {
+        int page = PageCacheRecycler.BYTE_PAGE_SIZE;
+        var service = newLimitedBreakerService(ByteSizeValue.ofMb(1));
+        BigArrays arrays = new MockBigArrays(new MockPageCacheRecycler(Settings.EMPTY), service, true);
+        CircuitBreaker breaker = service.getBreaker(CircuitBreaker.REQUEST);
+        for (int fullPages : new int[] { 0, 1, 3 }) {
+            for (int tail : new int[] { 0, 512, page / 2 - 1, page / 2, page - 1 }) {
+                BytesRef value = new BytesRef(randomByteArrayOfLength(fullPages * page + tail));
+                boolean shrink = fullPages == 0 && tail < page / 2;
+                BytesRefArray compact;
+                try (BytesRefArray array = new BytesRefArray(1, arrays, page)) {
+                    array.append(value);
+                    long before = array.ramBytesUsed();
+                    compact = array.compact();
+                    assertEquals(shrink, compact != array);
+                    assertEquals(before, array.ramBytesUsed());
+                    assertEquals(value, array.get(0, new BytesRef()));
+                    if (shrink) {
+                        assertEquals(before - page + Math.max(1, tail), compact.ramBytesUsed());
+                    }
+                }
+                try (compact) {
+                    assertEquals(compact.bigArraysRamBytesUsed(), breaker.getUsed());
+                    assertEquals(value, compact.get(0, new BytesRef()));
+                    assertTrue(compact.bytesEqual(0, value));
+                    try (BytesRefArray same = compact.compact()) {
+                        assertSame(compact, same);
+                    }
+                    try (
+                        BytesRefArray copy = copyInstance(
+                            compact,
+                            writableRegistry(),
+                            StreamOutput::writeWriteable,
+                            in -> new BytesRefArray(in, arrays),
+                            TransportVersion.current()
+                        )
+                    ) {
+                        assertEquality(compact, copy);
+                    }
+                    compact.append(new BytesRef("more"));
+                    assertEquals(value, compact.get(0, new BytesRef()));
+                    assertEquals(new BytesRef("more"), compact.get(1, new BytesRef()));
+                    try (BytesRefArray trimmed = compact.compact()) {
+                        trimmed.truncateTo(0);
+                    }
+                    assertEquals(compact.bigArraysRamBytesUsed(), breaker.getUsed());
+                }
+                assertEquals(0, breaker.getUsed());
+            }
+        }
+    }
+
+    public void testCompactRequiresHalfTheCombinedCapacity() {
+        BytesRefArray.MAX_INT_OFFSET = Integer.MAX_VALUE;
+        int page = PageCacheRecycler.BYTE_PAGE_SIZE;
+        // Two variable-length values need three offsets. Those offsets are the same size in the copy.
+        int threshold = (page - 3 * Integer.BYTES) / 2;
+        for (int length : new int[] { threshold - 1, threshold, threshold + 1, page / 2 }) {
+            try (BytesRefArray array = new BytesRefArray(2, mockBigArrays(), page)) {
+                array.append(new BytesRef());
+                array.append(new BytesRef(new byte[length]));
+                try (BytesRefArray compact = array.compact()) {
+                    assertEquals(length <= threshold, compact != array);
+                    assertEquality(array, compact);
+                }
+            }
+        }
+    }
+
+    public void testCompactEmptyStrings() {
+        int count = PageCacheRecycler.INT_PAGE_SIZE;
+        try (BytesRefArray array = new BytesRefArray(count, mockBigArrays())) {
+            BytesRef empty = new BytesRef();
+            for (int i = 0; i < count; i++) {
+                array.append(empty);
+            }
+            try (BytesRefArray compact = array.compact()) {
+                assertEquals(PageCacheRecycler.BYTE_PAGE_SIZE - 1, array.ramBytesUsed() - compact.ramBytesUsed());
+                assertEquality(array, compact);
+            }
+        }
+    }
+
+    public void testCompactOffsets() {
+        BytesRefArray.MAX_INT_OFFSET = Integer.MAX_VALUE;
+        int page = PageCacheRecycler.BYTE_PAGE_SIZE;
+        for (int payload : new int[] { 1, page + 1 }) {
+            try (BytesRefArray array = new BytesRefArray(PageCacheRecycler.INT_PAGE_SIZE - 1, mockBigArrays(), payload)) {
+                array.append(new BytesRef());
+                array.append(new BytesRef(new byte[payload]));
+                try (BytesRefArray compact = array.compact()) {
+                    assertEquals(payload == 1, compact != array);
+                    assertEquals(payload == 1 ? page - 3 * Integer.BYTES : 0, array.ramBytesUsed() - compact.ramBytesUsed());
+                    assertEquality(array, compact);
+                }
+            }
+        }
+    }
+
+    public void testCompactSkipsMultipleOffsetPages() {
+        BytesRefArray.MAX_INT_OFFSET = Integer.MAX_VALUE;
+        int entries = PageCacheRecycler.INT_PAGE_SIZE;
+        var arrays = new MockBigArrays(new MockPageCacheRecycler(Settings.EMPTY), ByteSizeValue.ofMb(1));
+        try (BytesRefArray array = new BytesRefArray(entries, arrays, PageCacheRecycler.BYTE_PAGE_SIZE)) {
+            array.append(new BytesRef());
+            BytesRef value = new BytesRef("a");
+            for (int i = 1; i < entries; i++) {
+                array.append(value);
+            }
+            // The values would qualify, but the extra offset needs a second page.
+            try (BytesRefArray copy = array.compact()) {
+                assertSame(array, copy);
+                assertEquals(2, array.refCount());
+            }
+            array.append(value);
+            assertEquals(value, array.get(entries, new BytesRef()));
+            array.truncateTo(entries);
+            assertEquals(entries, array.size());
+            assertEquals(array.bigArraysRamBytesUsed(), arrays.breakerService().getBreaker(CircuitBreaker.REQUEST).getUsed());
+        }
+    }
+
+    public void testCompactRefusedByBreaker() {
+        int page = PageCacheRecycler.BYTE_PAGE_SIZE;
+        ByteSizeValue limit = ByteSizeValue.ofMb(1);
+        var arrays = new MockBigArrays(new MockPageCacheRecycler(Settings.EMPTY), limit);
+        CircuitBreaker breaker = arrays.breakerService().getBreaker(CircuitBreaker.REQUEST);
+        try (BytesRefArray array = new BytesRefArray(1, arrays, page)) {
+            BytesRef value = new BytesRef(randomByteArrayOfLength(512));
+            array.append(value);
+            long before = array.ramBytesUsed();
+            long padding = limit.getBytes() - breaker.getUsed();
+            breaker.addWithoutBreaking(padding);
+            try {
+                expectThrows(CircuitBreakingException.class, array::compact);
+            } finally {
+                breaker.addWithoutBreaking(-padding);
+            }
+            assertEquals(before, array.ramBytesUsed());
+            assertEquals(value, array.get(0, new BytesRef()));
+            assertEquals(array.bigArraysRamBytesUsed(), breaker.getUsed());
+        }
+        assertEquals(0, breaker.getUsed());
+    }
+
     public void testOwnership() {
         BytesRefArray array = randomArray();
         long size = array.size();

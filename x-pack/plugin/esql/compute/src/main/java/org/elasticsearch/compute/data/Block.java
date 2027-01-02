@@ -450,6 +450,15 @@ public interface Block extends Accountable, BlockLoader.Block, Writeable, RefCou
     Block deepCopy(BlockFactory blockFactory);
 
     /**
+     * Returns an owned reference to the same values, using less storage where possible. Implementations
+     * that cannot shrink retain this block. The caller must release the result even when it is this block.
+     */
+    default Block compact() {
+        incRef();
+        return this;
+    }
+
+    /**
      * Builds {@link Block}s. Typically, you use one of it's direct supinterfaces like {@link IntBlock.Builder}.
      * This is {@link Releasable} and should be released after building the block or if building the block fails.
      */

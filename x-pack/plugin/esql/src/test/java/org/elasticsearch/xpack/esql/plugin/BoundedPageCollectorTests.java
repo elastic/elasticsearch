@@ -7,10 +7,13 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -76,6 +79,72 @@ public class BoundedPageCollectorTests extends ESTestCase {
         );
         assertThat(collector.pages(), hasSize(2));
         release(collector);
+    }
+
+    public void testCompactOnlyOnOverflow() {
+        Page first = bytesPage(512);
+        Page second = bytesPage(PageCacheRecycler.BYTE_PAGE_SIZE + 512);
+        BytesRefBlock multiPage = second.getBlock(0);
+        long firstBytes = first.ramBytesUsedByBlocks();
+        long secondBytes = second.ramBytesUsedByBlocks();
+        long savings = PageCacheRecycler.BYTE_PAGE_SIZE - 512;
+        long limit = firstBytes + secondBytes - savings;
+        var resultLimit = new SubPlanResultLimit(ByteSizeValue.ofBytes(limit), Source.EMPTY);
+        var collector = new BoundedPageCollector(resultLimit);
+        try {
+            collector.accept(first);
+            assertSame(first, collector.pages().get(0));
+            assertEquals(firstBytes, first.ramBytesUsedByBlocks());
+            collector.accept(second);
+            assertNotSame(first, collector.pages().get(0));
+            assertNotSame(second, collector.pages().get(1));
+            assertEquals(firstBytes - savings, collector.pages().get(0).ramBytesUsedByBlocks());
+            assertSame(multiPage, collector.pages().get(1).getBlock(0));
+            assertEquals(secondBytes, collector.pages().get(1).ramBytesUsedByBlocks());
+            assertEquals(limit, collector.pages().stream().mapToLong(Page::ramBytesUsedByBlocks).sum());
+
+            // The next overflow must include only the new page's savings.
+            Page third = bytesPage(512);
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> collector.accept(third));
+            long total = limit + firstBytes - savings;
+            assertEquals(firstBytes - savings, collector.pages().get(2).ramBytesUsedByBlocks());
+            assertEquals(resultLimit.exceededMessage(total, true), e.getMessage());
+            assertThat(collector.pages(), hasSize(3));
+        } finally {
+            release(collector);
+        }
+    }
+
+    public void testConcurrentCompaction() {
+        int count = 32;
+        long retained;
+        try (Page sample = bytesPage(512)) {
+            retained = sample.ramBytesUsedByBlocks() - (PageCacheRecycler.BYTE_PAGE_SIZE - 512);
+        }
+        long limit = count * retained;
+        var collector = new BoundedPageCollector(new SubPlanResultLimit(ByteSizeValue.ofBytes(limit), Source.EMPTY));
+        try {
+            startInParallel(4, driver -> {
+                for (int i = 0; i < count / 4; i++) {
+                    Page page = bytesPage(512);
+                    page.allowPassingToDifferentDriver();
+                    collector.accept(page);
+                }
+            });
+            assertThat(collector.pages(), hasSize(count));
+            assertEquals(limit, collector.pages().stream().mapToLong(Page::ramBytesUsedByBlocks).sum());
+        } finally {
+            release(collector);
+        }
+    }
+
+    private Page bytesPage(int payload) {
+        int byteHint = Math.max(PageCacheRecycler.BYTE_PAGE_SIZE, payload);
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(2, byteHint)) {
+            BytesRef value = new BytesRef(new byte[payload / 2]);
+            builder.appendBytesRef(value).appendBytesRef(value);
+            return new Page(builder.build());
+        }
     }
 
     private Page page(int positions) {

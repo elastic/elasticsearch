@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.plan.logical.promql;
 
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -18,7 +19,11 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.promql.function.FunctionType;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDefinition;
+import org.elasticsearch.xpack.esql.parser.promql.PromqlLogicalPlanBuilder;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult;
 
 import java.util.List;
@@ -74,9 +79,45 @@ public final class ScalarConversionFunction extends PromqlFunctionCall {
             return new IntermediateResult(child.plan(), TranslationSchema.EMPTY, value, child.step(), child.pendingFilter());
         }
         var scalarExpr = new Scalar(source(), child.value());
-        return child.kind().afterInitialAggregation
+        IntermediateResult collapsed = child.kind().afterInitialAggregation
             ? context.regroup(child, TranslationSchema.EMPTY, false, scalarExpr)
             : context.collapse(child, TranslationSchema.EMPTY, scalarExpr);
+        // scalar() is defined at every step: NaN where the child has no
+        // element. The aggregation above only produces rows for steps the
+        // child produced, so left-join it onto the full step range (as
+        // absent() anti-joins) and coalesce missing values to NaN. See #171993.
+        // The step range is only known when the command carries explicit
+        // bounds; without them there is nothing to fill against.
+        if (context.cmd().hasTimeRange() == false) {
+            return collapsed;
+        }
+        LogicalPlan steps = PromqlLogicalPlanBuilder.buildLocalRelation(context.cmd());
+        Attribute stepsKey = steps.output().getFirst();
+        LogicalPlan joined = new HashJoin(
+            source(),
+            steps,
+            collapsed.plan(),
+            List.of(stepsKey),
+            List.of(collapsed.step()),
+            List.of(collapsed.valueColumn()),
+            HashJoin.Kind.ESQL_LEFT_OUTER_JOIN
+        );
+        Alias value = new Alias(
+            source(),
+            context.cmd().valueColumnName(),
+            new Coalesce(source(), collapsed.valueColumn(), List.of(new Literal(source(), Double.NaN, DataType.DOUBLE)))
+        );
+        Alias step = new Alias(source(), context.cmd().stepColumnName(), stepsKey, context.stepAttr().id());
+        LogicalPlan plan = new Eval(source(), joined, List.of(value, step));
+        plan = new Project(source(), plan, List.of(value.toAttribute(), step.toAttribute()));
+        return new IntermediateResult(
+            plan,
+            collapsed.schema(),
+            value.toAttribute(),
+            step.toAttribute(),
+            collapsed.pendingFilter(),
+            collapsed.kind()
+        );
     }
 
     /** Whether the child's value is a constant or an expression of the step, not yet aggregated. */

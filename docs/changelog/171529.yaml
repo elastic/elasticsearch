@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+  - 171415
+pr: 171529
+summary: Avoid rendering the full response when truncating ES|QL warning context in tests
+type: bug

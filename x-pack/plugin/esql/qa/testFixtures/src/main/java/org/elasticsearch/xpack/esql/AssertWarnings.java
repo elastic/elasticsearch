@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Pattern;
 
 import static org.elasticsearch.test.ListMatcher.matchesList;
@@ -26,14 +27,60 @@ public interface AssertWarnings {
         if (context == null) {
             return "";
         }
-        StringBuilder contextBuilder = new StringBuilder();
-        contextBuilder.append("Context: ").append(context);
-        if (contextBuilder.length() > 1000) {
-            contextBuilder.setLength(1000);
+        StringBuilder contextBuilder = new StringBuilder("Context: ");
+        if (appendContext(contextBuilder, context, 1000) == false) {
             contextBuilder.append("...(truncated)");
         }
-        contextBuilder.append("\n");
-        return contextBuilder.toString();
+        return contextBuilder.append('\n').toString();
+    }
+
+    /**
+     * Returns whether the entire value fit. Rendering a response collection with toString() can exhaust the test heap.
+     */
+    private static boolean appendContext(StringBuilder out, Object value, int limit) {
+        if (out.length() == limit) {
+            return false;
+        }
+        Iterable<?> items;
+        String closing;
+        if (value instanceof Map<?, ?> map) {
+            out.append('{');
+            items = map.entrySet();
+            closing = "}";
+        } else if (value instanceof List<?> list) {
+            out.append('[');
+            items = list;
+            closing = "]";
+        } else if (value instanceof Map.Entry<?, ?> entry) {
+            return appendContext(out, entry.getKey(), limit)
+                && appendContext(out, "=", limit)
+                && out.length() < limit
+                && appendContext(out, entry.getValue(), limit);
+        } else {
+            String text = String.valueOf(value);
+            int length = Math.min(text.length(), limit - out.length());
+            out.append(text, 0, length);
+            return length == text.length();
+        }
+
+        if (out.length() == limit) {
+            return false;
+        }
+        var iterator = items.iterator();
+        boolean first = true;
+        while (iterator.hasNext()) {
+            if (first == false) {
+                appendContext(out, ", ", limit);
+                if (out.length() == limit) {
+                    return false;
+                }
+            }
+            if (appendContext(out, iterator.next(), limit) == false || out.length() == limit) {
+                return false;
+            }
+            first = false;
+        }
+        return appendContext(out, closing, limit);
     }
 
     record NoWarnings() implements AssertWarnings {

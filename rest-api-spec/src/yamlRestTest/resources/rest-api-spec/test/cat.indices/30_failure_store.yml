@@ -1,0 +1,95 @@
+---
+teardown:
+  - do:
+      indices.delete_data_stream:
+        name: cat-failure-store
+        ignore: 404
+
+---
+"Cat indices lists failure store indices":
+  - requires:
+      reason: "The data stream template must support enabling the failure store"
+      test_runner_features: [capabilities, contains]
+      capabilities:
+        - method: POST
+          path: /_index_template/{template}
+          capabilities: [data_stream_options.failure_store]
+
+  - do:
+      indices.put_index_template:
+        name: cat-failure-store
+        body:
+          index_patterns: [cat-failure-store]
+          data_stream: {}
+          template:
+            settings:
+              number_of_replicas: 0
+            mappings:
+              properties:
+                count:
+                  type: long
+            data_stream_options:
+              failure_store:
+                enabled: true
+
+  - do:
+      indices.create_data_stream:
+        name: cat-failure-store
+
+  - do:
+      index:
+        index: cat-failure-store
+        refresh: true
+        body:
+          '@timestamp': '2025-01-01T00:00:00Z'
+          count: invalid
+  - match: { failure_store: used }
+
+  - do:
+      indices.get_data_stream:
+        name: cat-failure-store
+  - set:
+      data_streams.0.indices.0.index_name: backing_index
+      data_streams.0.failure_store.indices.0.index_name: failure_index
+
+  - do:
+      cat.indices:
+        index: .fs-cat-failure-store-*
+        format: json
+        h: [index, docs.count, store.size, pri.store.size]
+  - length: { $body: 1 }
+  - match: { '0.index': $failure_index }
+  - match: { '0.docs\.count': '1' }
+  - is_true: '0.store\.size'
+  - is_true: '0.pri\.store\.size'
+
+  - do:
+      cat.indices:
+        index: '*'
+        expand_wildcards: all
+        format: json
+        h: index
+  - contains: { $body: { index: $failure_index } }
+  - contains: { $body: { index: $backing_index } }
+
+  - do:
+      cat.indices:
+        expand_wildcards: all
+        format: json
+        h: index
+  - contains: { $body: { index: $failure_index } }
+
+  - do:
+      cat.indices:
+        index: cat-failure-store
+        format: json
+        h: index
+  - length: { $body: 1 }
+  - match: { '0.index': $backing_index }
+
+  - do:
+      cat.indices:
+        index: .fs-cat-failure-store-missing-*
+        format: json
+        h: index
+  - length: { $body: 0 }

@@ -1106,21 +1106,6 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         }
 
         /**
-         * Arms the registry, once: builds the codec, whose decoder is an operator with a hash and aggregators of its
-         * own, which a query that never arms does without, and cuts the bounds from the configured shape. Null when
-         * the breaker refuses the decoder, which leaves the registry as it was: nothing has been written that needs
-         * it. The driver asks again only once the operator holds more than {@code own}, by how much see
-         * {@link #armIfDue}, so that the query may still spill if room is made, and an operator that does not grow
-         * trips the breaker once. Null also once the registry has closed: the decoder is an asynchronous action of a
-         * driver that may have finished by then.
-         * <p>
-         * The bounds are sized from what a group takes and from the rows of a page. An operator promoted on groups of
-         * its own knows both. One promoted by a received partitioned block has no group and may have seen no page: a
-         * group then takes what the generations admitted so far, and the batch or block at hand, hold for each of
-         * their keys, which is a split's copy and so no less than a hash's own estimate, and an input page is taken
-         * to have an output page's rows.
-         */
-        /**
          * Where a decoder refused with {@code own} bytes held is asked for again: past what was held, whatever the
          * budget, as an eighth of a budget of a few bytes is nothing.
          */
@@ -1128,6 +1113,21 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
             return Math.max(own + 1, Math.min(2 * own, own + scope.budgetBytes() / 8));
         }
 
+        /**
+         * Arms the registry, once: builds the codec, whose decoder is an operator with a hash and aggregators of its
+         * own, which a query that never arms does without, and cuts the bounds from the configured shape. Null when
+         * the breaker refuses the decoder, which leaves the registry as it was: nothing has been written that needs
+         * it. The driver asks again only past the point {@link #askAgainAt} gives, taken from what the first question
+         * after the refusal measures, whose page is sized, see {@link #armIfDue}, so that the query may still spill
+         * if room is made, and an operator that does not grow trips the breaker once. Null also once the registry has
+         * closed: the decoder is an asynchronous action of a driver that may have finished by then.
+         * <p>
+         * The bounds are sized from what a group takes and from the rows of a page. An operator promoted on groups of
+         * its own knows both. One promoted by a received partitioned block has no group and may have seen no page: a
+         * group then takes what the generations admitted so far, and the batch or block at hand, hold for each of
+         * their keys, which is a split's copy and so no less than a hash's own estimate, and an input page is taken
+         * to have an output page's rows.
+         */
         @Nullable
         synchronized Armed arm(long own, long unsplitBytes, long unsplitKeys) {
             if (armed != null || closed) {

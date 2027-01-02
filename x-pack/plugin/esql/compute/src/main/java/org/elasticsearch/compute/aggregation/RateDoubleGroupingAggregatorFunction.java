@@ -72,6 +72,11 @@ public final class RateDoubleGroupingAggregatorFunction extends AbstractRateGrou
         }
 
         @Override
+        public boolean groupingSupportsPartitioning(AggregatorMode mode) {
+            return mode.isInputPartial();
+        }
+
+        @Override
         public String describe() {
             return "rate of double";
         }

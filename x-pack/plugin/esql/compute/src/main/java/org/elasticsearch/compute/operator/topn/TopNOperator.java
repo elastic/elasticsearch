@@ -10,15 +10,25 @@ package org.elasticsearch.compute.operator.topn;
 import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.DocOriginTable;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.BreakingBytesRefBuilder;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.compute.operator.IsBlockedResult;
+import org.elasticsearch.compute.operator.KeyedSpill;
 import org.elasticsearch.compute.operator.Operator;
+import org.elasticsearch.compute.spill.DriverSpillOperation;
+import org.elasticsearch.compute.spill.QueryScope;
+import org.elasticsearch.compute.spill.SpillStatus;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.ReleasableIterator;
 import org.elasticsearch.core.Releasables;
 
@@ -225,7 +235,9 @@ public class TopNOperator implements Operator, Accountable {
                 inputOrdering,
                 minCompetitive,
                 globalTopKMerge,
-                parallelWorkerConfig
+                parallelWorkerConfig,
+                driverContext,
+                null
             );
         }
 
@@ -340,6 +352,29 @@ public class TopNOperator implements Operator, Accountable {
 
     private final InputOrdering inputOrdering;
 
+    // ---- spilling: the value run, see TopNValueStore
+
+    /**
+     * Where the value store appears, present exactly when the query may spill. Null otherwise, and the operator is then
+     * the one that never spills: no path below reads anything else of the value run.
+     */
+    @Nullable
+    private final LazyValueStore valueStore;
+    /** Whether {@link #valueStore} is this operator's to close, rather than the parallel operator's it is a worker of. */
+    private final boolean ownsValueStore;
+    /**
+     * The value run and all it knows, null until the query is half way to its budget: an operator of a query that
+     * stays clear of its budget makes neither a store nor a lane, and its rows are plain {@link TopNRow}s.
+     */
+    @Nullable
+    private ValueRun run;
+    /**
+     * Whether every page reaches this operator after {@link #needsInput} said it may, as a driver feeds its operators:
+     * the value run may then keep the rest of a page for later. Not so for the workers and the merge target of the
+     * parallel operator, which take the pages of an exchange buffer as they come.
+     */
+    private boolean pagesFollowNeedsInput;
+
     public TopNOperator(
         BlockFactory blockFactory,
         CircuitBreaker breaker,
@@ -364,10 +399,18 @@ public class TopNOperator implements Operator, Accountable {
             inputOrdering,
             minCompetitiveSupplier,
             null,
+            null,
+            null,
             null
         );
     }
 
+    /**
+     * @param driverContext the driver's, for the value store's operations; null keeps the values in memory whatever the
+     *                      query's scope
+     * @param sharedStore the store of the operator this one is a worker of, under the parallel operator: sharing it, a
+     *                    row keeps its pointer through the merge; null for a store of this operator's own
+     */
     private TopNOperator(
         BlockFactory blockFactory,
         CircuitBreaker breaker,
@@ -380,7 +423,9 @@ public class TopNOperator implements Operator, Accountable {
         InputOrdering inputOrdering,
         @Nullable SharedMinCompetitive.Supplier minCompetitiveSupplier,
         @Nullable GlobalTopKMergeConfig globalTopKMergeConfig,
-        @Nullable ParallelWorkerConfig parallelWorkerConfig
+        @Nullable ParallelWorkerConfig parallelWorkerConfig,
+        @Nullable DriverContext driverContext,
+        @Nullable LazyValueStore sharedStore
     ) {
         TopNQueue inputQueue = null;
         SharedMinCompetitive minCompetitive = null;
@@ -422,15 +467,53 @@ public class TopNOperator implements Operator, Accountable {
             channelInKey[so.channel] = true;
         }
         this.parallelWorkerConfig = parallelWorkerConfig;
+        if (sharedStore != null) {
+            this.valueStore = sharedStore;
+            this.ownsValueStore = false;
+        } else {
+            QueryScope scope = driverContext == null ? null : driverContext.queryScope();
+            this.valueStore = scope != null && scope.spillEnabled() ? new LazyValueStore(driverContext, scope) : null;
+            this.ownsValueStore = valueStore != null;
+        }
+        this.pagesFollowNeedsInput = sharedStore == null;
     }
 
     @Override
     public boolean needsInput() {
-        return output == null;
+        return run == null ? output == null : run.needsInput();
+    }
+
+    /**
+     * The value store, for tests of what went to it; null until a value run was armed.
+     */
+    @Nullable
+    TopNValueStore valueStore() {
+        return valueStore == null ? null : valueStore.created();
+    }
+
+    /**
+     * The records a segment of the value store takes, see {@link TopNValueStore#SEGMENT_RECORDS}, for a test that fills
+     * segments with a heap it can afford. Before the first page: the store is made by the page that arms a run.
+     */
+    void valueSegmentRecords(int segmentRecords) {
+        assert valueStore.created() == null : "the store exists";
+        valueStore.segmentRecords = segmentRecords;
     }
 
     @Override
     public void addInput(Page page) {
+        // A switch and no more: the two methods are compiled apart, and an operator that never spills runs the first.
+        if (valueStore == null || addInputWithRun(page) == false) {
+            addInputResident(page);
+        }
+    }
+
+    /**
+     * {@link #addInput} for a page that no value run takes, all of it, from the clock to the release of the page. It
+     * is the method an operator has that never spills, to the letter, and stays so: what is compiled for a query
+     * that does not spill is then what is compiled without the feature, with nothing of spilling to grow it.
+     */
+    private void addInputResident(Page page) {
         long start = System.nanoTime();
         boolean modified = false;
         /*
@@ -519,6 +602,113 @@ public class TopNOperator implements Operator, Accountable {
         }
     }
 
+    /**
+     * {@link #addInput} for an operator whose query may spill. Returns false, the page untouched, when no value run
+     * is armed for the page, which is then {@link #addInputResident}'s: an operator far from arming pays one question
+     * here, {@link #mayArmRun}, and not the clock. Otherwise the page is this method's, to its release: the run's own
+     * loop after the switch, and before it the loop of {@link #addInputResident} with the backstop of
+     * {@link #spillAfterTrip} at the three places a row can trip the breaker before it enters the heap. The three
+     * loops change together.
+     */
+    private boolean addInputWithRun(Page page) {
+        if (inputQueue.topCount <= 0 || (run == null && mayArmRun() == false)) {
+            return false;
+        }
+        long start = System.nanoTime();
+        boolean taken = true;
+        try {
+            boolean toRun = startPage(page);
+            if (run == null) {
+                // the heap is not worth a run
+                taken = false;
+                return false;
+            }
+            RowFiller rowFiller = new RowFiller(elementTypes, encoders, sortOrders, channelInKey, page);
+            if (toRun) {
+                // the second regime: the rows this page adds hand their values to the lane
+                if (run.addRows(page, rowFiller, 0)) {
+                    updateMinCompetitive();
+                }
+                return true;
+            }
+
+            boolean modified = false;
+            for (int i = 0; i < page.getPositionCount(); i++) {
+                try {
+                    if (spare == null) {
+                        spare = new TopNRow(breaker, rowFiller.preAllocatedKeysSize(), rowFiller.preAllocatedValueSize());
+                    } else {
+                        spare.clear();
+                    }
+                    rowFiller.writeKey(i, spare);
+                } catch (CircuitBreakingException e) {
+                    modified |= spillAfterTrip(e, page, rowFiller, i);
+                    break;
+                }
+
+                // As in addInputResident, the values are written before the queue is modified.
+                if (inputQueue.size() < inputQueue.topCount) {
+                    try {
+                        rowFiller.writeValues(i, spare);
+                    } catch (CircuitBreakingException e) {
+                        modified |= spillAfterTrip(e, page, rowFiller, i);
+                        break;
+                    }
+                    if (globalTopK != null) {
+                        spare.contributed = false;
+                        uncontributedGlobalKeys++;
+                    }
+                    inputQueue.add(spare);
+                    spare = null;
+                    modified = true;
+                    if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
+                        flushPendingGlobalKeys();
+                    }
+                } else if (inputQueue.lessThan(inputQueue.top(), spare)) {
+                    TopNRow nextSpare = inputQueue.top();
+                    try {
+                        rowFiller.writeValues(i, spare);
+                    } catch (CircuitBreakingException e) {
+                        modified |= spillAfterTrip(e, page, rowFiller, i);
+                        break;
+                    }
+                    if (globalTopK != null) {
+                        boolean evictedWasUncontributed = nextSpare.contributed == false;
+                        spare.contributed = false;
+                        if (evictedWasUncontributed == false) {
+                            uncontributedGlobalKeys++;
+                        }
+                    }
+                    inputQueue.updateTop(spare);
+                    spare = nextSpare;
+                    modified = true;
+                    if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
+                        flushPendingGlobalKeys();
+                    }
+                } else if (inputOrdering == InputOrdering.SORTED) {
+                    // see addInputResident: nothing after this row competes
+                    break;
+                }
+            }
+
+            if (modified) {
+                updateMinCompetitive();
+            }
+            return true;
+        } finally {
+            if (taken) {
+                page.releaseBlocks();
+                pagesReceived++;
+                rowsReceived += page.getPositionCount();
+                try {
+                    maybeMergeGlobalTopK();
+                } finally {
+                    receiveNanos += System.nanoTime() - start;
+                }
+            }
+        }
+    }
+
     private void maybeMergeGlobalTopK() {
         if (globalTopK == null || globalTopKBatchPages <= 0 || pagesReceived % globalTopKBatchPages != 0) {
             return;
@@ -579,6 +769,11 @@ public class TopNOperator implements Operator, Accountable {
         long start = System.nanoTime();
         try {
             flushPendingGlobalKeys();
+            if (run != null) {
+                // the result is built by getOutput, once the lane's segment is sealed and what is in flight has landed
+                run.finish();
+                return;
+            }
             if (output == null) {
                 output = buildResult();
             }
@@ -594,11 +789,19 @@ public class TopNOperator implements Operator, Accountable {
 
     @Override
     public boolean canProduceMoreDataWithoutExtraInput() {
-        return output != null && output.hasNext();
+        return (output != null && output.hasNext()) || (run != null && run.finished && output == null);
+    }
+
+    @Override
+    public IsBlockedResult isBlocked() {
+        return run == null ? NOT_BLOCKED : run.blocked();
     }
 
     @Override
     public Page getOutput() {
+        if (run != null && run.outputReady() == false) {
+            return null;
+        }
         if (output == null || output.hasNext() == false) {
             return null;
         }
@@ -606,6 +809,705 @@ public class TopNOperator implements Operator, Accountable {
         pagesEmitted++;
         rowsEmitted += ret.getPositionCount();
         return ret;
+    }
+
+    // ---- the value run
+
+    /** Rows of the heap the policy samples to weigh it: enough for an estimate, too few for a page to notice. */
+    private static final int POLICY_SAMPLE_ROWS = 16;
+    /** A value run has to free one part in this many of the heap to be worth its writes and its gathers. */
+    private static final int WORTHWHILE_SHARE = 3;
+
+    /**
+     * The first question of the spill policy, at every page of an operator whose query may spill and that has no value
+     * run: whether the node or the query is under the pressure that arms one. Asked with all the query holds on this
+     * node, which the heap is a part of, in place of the heap's own bytes: those cost a sample, which a page does not
+     * pay while the query is under no pressure, nor, whatever the pressure, while the whole query is smaller than a
+     * heap has to be to arm.
+     */
+    private boolean mayArmRun() {
+        QueryScope scope = valueStore.scope;
+        return inputQueue.size() > 0 && scope.mayArm(scope.usedBytes());
+    }
+
+    /**
+     * The rest of the spill policy, read once per page by an operator that has a value run or, by {@link #mayArmRun},
+     * may arm one. Without a run, one is armed, its headroom asked for, if the heap is worth it. With a run it is the
+     * lane's housekeeping and, with the headroom in hand, the switch once the page would take the query across its
+     * budget. Returns whether the page's rows go to the run.
+     */
+    private boolean startPage(Page page) {
+        if (run == null) {
+            long heapBytes = worthwhileHeapBytes();
+            if (heapBytes == 0 || valueStore.scope.mayArm(heapBytes) == false) {
+                return false;
+            }
+            run = new ValueRun(valueStore.get());
+            run.lane.acquire();
+        }
+        return run.startPage(page);
+    }
+
+    /** Whether a value run would pay over a heap that has to hold {@code minBytes}: see {@link #worthwhileHeapBytes}. */
+    private boolean heapWorthSpilling(long minBytes) {
+        long heapBytes = worthwhileHeapBytes();
+        return heapBytes > 0 && heapBytes >= minBytes;
+    }
+
+    /**
+     * The heap's bytes if a value run would pay, zero if not, going by a sample of the heap's rows: the heap is not
+     * accounted for row by row, which every row would pay for. The run has to free a third of the heap. A run frees a
+     * row's values builder and adds a pointer to the row, and the keys stay: with narrow values, such as the document
+     * reference a fetch plan sorts with, that leaves the heap about as large as it was, at the price of a write per
+     * row and a gather per page of output.
+     */
+    private long worthwhileHeapBytes() {
+        int size = inputQueue.size();
+        int step = Math.max(1, size / POLICY_SAMPLE_ROWS);
+        long rowBytes = 0;
+        long freedBytes = 0;
+        int sampled = 0;
+        for (int i = 1; i <= size; i += step) {
+            TopNRow row = inputQueue.slot(i);
+            rowBytes += row.ramBytesUsed();
+            if (row.values != null) {
+                freedBytes += row.values.ramBytesUsed() - SpillableTopNRow.EXTRA_SHALLOW_SIZE;
+            }
+            sampled++;
+        }
+        if (sampled == 0 || freedBytes * WORTHWHILE_SHARE < rowBytes) {
+            return 0;
+        }
+        return rowBytes / sampled * size;
+    }
+
+    /**
+     * The backstop of the policy, which is read between pages only: a row tripped the breaker before it entered the
+     * heap, at its shell, its keys or its values, the shell being allocated with room for values as wide as the last.
+     * With a value run armed and its headroom in hand the heap's values go to the lane now, whatever they free, and
+     * the page's rows from this one on after them; without, the failure is the query's, as it is for an operator that
+     * never spills. Returns whether the heap changed.
+     */
+    private boolean spillAfterTrip(CircuitBreakingException e, Page page, RowFiller rowFiller, int position) {
+        if (run == null || run.canSwitch() == false) {
+            throw e;
+        }
+        run.switchToValueRun();
+        return run.addRows(page, rowFiller, position);
+    }
+
+    /**
+     * The second regime and the way into it: the lane of the value store this operator appends to and what the operator
+     * knows of the values it sent there. Made by {@link TopNOperator#startPage}, or by the parallel operator's merge for the rows
+     * its workers spilled. Everything here is the operator's thread's.
+     */
+    private final class ValueRun implements Releasable {
+        private final TopNValueStore store;
+        private final TopNValueStore.Lane lane;
+        /** Whether the values of every row in the heap are in the store: the second regime, entered once and for good. */
+        private boolean spilling;
+        /** Bytes of values in the segments that rows still reference, and that evicted rows left behind. */
+        private long liveValueBytes;
+        private long deadValueBytes;
+        private long rowsSpilled;
+        /**
+         * Rows of the heap whose values are in a segment, which decides how the result is read. An upper bound once a
+         * row left the heap other than by an eviction of {@link #addRows}; a result that expects some copes with none.
+         */
+        private int spilledRows;
+        /** Whether a compaction failed: the operator then keeps its dead bytes rather than trying again. */
+        private boolean compactionRefused;
+        /**
+         * Rows admitted resident after the switch, while the lane had no writer or too much queued: a worker's lane takes
+         * pages without the operator's say, and a page may reach the parallel operator's merge target at any time. They go
+         * to the lane at the next page that finds it ready.
+         */
+        private int residentRows;
+        private boolean finished;
+        /** Whether {@link #needsInput} did the housekeeping of the page to come: a worker's page comes without one. */
+        private boolean housekept;
+        /** Whether the parallel operator merged its workers' rows into the heap, behind the back of the counts above. */
+        private boolean merged;
+        /**
+         * The rest of a page, from {@link #parkedFrom}, whose row tripped the breaker after the switch: kept, with a
+         * reference of its own to the blocks, until what the lane has on its way has landed and returned its memory.
+         */
+        @Nullable
+        private Page parkedPage;
+        @Nullable
+        private RowFiller parkedFiller;
+        private int parkedFrom;
+        /** The parked page while its rows are taken up again, which a second trip parks as it is. */
+        @Nullable
+        private Page resuming;
+
+        ValueRun(TopNValueStore store) {
+            this.store = store;
+            this.lane = store.newLane();
+        }
+
+        boolean needsInput() {
+            if (output != null || finished) {
+                return false;
+            }
+            if (parkedPage != null && resumeParked() == false) {
+                return false;
+            }
+            beforePage();
+            housekept = true;
+            if (lane.compacting()) {
+                return false;
+            }
+            if (spilling == false) {
+                // the headroom was asked for and the budget is crossed already: the next page waits for it rather than
+                // growing the heap under pressure
+                QueryScope scope = valueStore.scope;
+                return lane.capable() == false || lane.ready() || scope.wouldCrossBudget(0) == false;
+            }
+            return lane.ready() && lane.appendsBlocked().listener().isDone();
+        }
+
+        /**
+         * Before a page's rows: the lane's housekeeping, unless {@link #needsInput} just did it, and the switch once the
+         * page would take the query across its budget. Returns whether the page's rows go to the lane.
+         */
+        boolean startPage(Page page) {
+            if (parkedPage != null) {
+                throw new IllegalStateException("a page was added while the rest of the last one waits for the value lane");
+            }
+            if (housekept == false) {
+                beforePage();
+            }
+            housekept = false;
+            if (spilling) {
+                return true;
+            }
+            if (canSwitch() == false) {
+                return false;
+            }
+            QueryScope scope = valueStore.scope;
+            // the query's side of the policy first, as when the run was armed; the heap may have changed since then
+            if (scope.wouldCrossBudget(KeyedSpill.blockBytes(page)) == false || heapWorthSpilling(scope.minSpillBytes()) == false) {
+                return false;
+            }
+            switchToValueRun();
+            return true;
+        }
+
+        /**
+         * Whether the headroom is in hand. Not when it was refused: the values then stay in memory and a later trip fails
+         * the query, as it does for an operator that never spills.
+         */
+        boolean canSwitch() {
+            return lane.failure() == null && lane.capable() && lane.ready();
+        }
+
+        /**
+         * Enters the second regime: the heap's values go to the lane at once, their builders released as the codec is
+         * done with them.
+         */
+        void switchToValueRun() {
+            spilling = true;
+            residentRows = inputQueue.size() - spilledRows;
+            spillResident();
+        }
+
+        /**
+         * The row loop of the second regime, from {@code from}: {@link #addInputResident}'s, but for the rows, which are
+         * {@link SpillableTopNRow}s, and for a row that is admitted, whose values go through its builder into the lane's
+         * segment, the builder going to the codec and the row keeping a pointer. A row still stays resident while the
+         * lane has no writer, between a seal and the next writer, has too much queued or a segment full of records,
+         * and goes to the lane at the next page. A row that trips the breaker before it enters the heap {@link #park}s
+         * the rest of the page. Returns whether the heap changed.
+         */
+        boolean addRows(Page page, RowFiller rowFiller, int from) {
+            boolean modified = false;
+            for (int i = from; i < page.getPositionCount(); i++) {
+                SpillableTopNRow row;
+                try {
+                    row = spillableSpare(rowFiller);
+                    rowFiller.writeKey(i, row);
+                } catch (CircuitBreakingException e) {
+                    park(e, page, rowFiller, i);
+                    break;
+                }
+
+                // As in addInputResident, the values are written before the queue is modified.
+                if (inputQueue.size() < inputQueue.topCount) {
+                    try {
+                        admit(rowFiller, i, row);
+                    } catch (CircuitBreakingException e) {
+                        park(e, page, rowFiller, i);
+                        break;
+                    }
+                    if (globalTopK != null) {
+                        row.contributed = false;
+                        uncontributedGlobalKeys++;
+                    }
+                    inputQueue.add(row);
+                    spare = null;
+                    modified = true;
+                    if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
+                        flushPendingGlobalKeys();
+                    }
+                } else if (inputQueue.lessThan(inputQueue.top(), row)) {
+                    TopNRow nextSpare = inputQueue.top();
+                    try {
+                        admit(rowFiller, i, row);
+                    } catch (CircuitBreakingException e) {
+                        park(e, page, rowFiller, i);
+                        break;
+                    }
+                    if (globalTopK != null) {
+                        boolean evictedWasUncontributed = nextSpare.contributed == false;
+                        row.contributed = false;
+                        if (evictedWasUncontributed == false) {
+                            uncontributedGlobalKeys++;
+                        }
+                    }
+                    inputQueue.updateTop(row);
+                    evicted(nextSpare);
+                    spare = nextSpare;
+                    modified = true;
+                    if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
+                        flushPendingGlobalKeys();
+                    }
+                } else if (inputOrdering == InputOrdering.SORTED) {
+                    // see addInputResident: nothing after this row competes
+                    break;
+                }
+            }
+            return modified;
+        }
+
+        /**
+         * A row of the second regime tripped the breaker before it entered the heap, at its shell, its keys or its
+         * values. The values of the heap are on their way out, and their memory comes back as the codec lands them, so
+         * the rest of the page is kept, from {@code position}, and {@link #needsInput} takes it up again once the lane
+         * has nothing in flight; the operator is blocked on that meanwhile. The rows still resident go to the lane
+         * first, whatever it has queued: their bytes move, they are not charged again. Throws {@code e}, the query's
+         * failure as it is for an operator that never spills, when nothing is on its way out, so that waiting would
+         * free nothing, and for an operator whose pages come without {@link #needsInput} being asked, a worker or the
+         * merge target of the parallel operator, which has nowhere to keep one.
+         */
+        private void park(CircuitBreakingException e, Page page, RowFiller rowFiller, int position) {
+            if (pagesFollowNeedsInput == false || lane.failure() != null) {
+                throw e;
+            }
+            boolean freeing = lane.quiescent() == false;
+            if (residentRows > 0) {
+                if (lane.compacting() || lane.pending()) {
+                    // they go once the compaction or the next writer has landed
+                    freeing = true;
+                } else if (lane.ready()) {
+                    // as many as the segment takes; it rolls for the rest when the page is taken up again
+                    spillResident();
+                    freeing = true;
+                }
+            }
+            if (freeing == false) {
+                throw e;
+            }
+            parkedPage = page == resuming ? page : page.shallowCopy();
+            parkedFiller = rowFiller;
+            parkedFrom = position;
+        }
+
+        /**
+         * What a parked page waits for: the lane's writer or its compaction, then the appends in flight, whose memory
+         * the rest of the page needs.
+         */
+        private IsBlockedResult parkedOn() {
+            if (lane.compacting() || lane.pending()) {
+                return lane.blocked();
+            }
+            return lane.drained();
+        }
+
+        /**
+         * Takes up the parked page where it stopped, if what it waited for has landed. Returns whether the page is
+         * done; it may park again, further on, when its rows outgrow what came back.
+         */
+        private boolean resumeParked() {
+            if (parkedOn().listener().isDone() == false) {
+                return false;
+            }
+            long start = System.nanoTime();
+            beforePage();
+            if (lane.compacting()) {
+                return false;
+            }
+            Page page = parkedPage;
+            RowFiller rowFiller = parkedFiller;
+            parkedPage = null;
+            parkedFiller = null;
+            resuming = page;
+            try {
+                if (addRows(page, rowFiller, parkedFrom)) {
+                    updateMinCompetitive();
+                }
+            } finally {
+                resuming = null;
+                if (parkedPage != page) {
+                    page.releaseBlocks();
+                }
+                receiveNanos += System.nanoTime() - start;
+            }
+            return parkedPage == null;
+        }
+
+        /**
+         * The spare as a row that can point into a segment, cleared and with a builder for its values: a new one, the
+         * row evicted last, or the shell of a plain row left from before the switch.
+         */
+        private SpillableTopNRow spillableSpare(RowFiller rowFiller) {
+            if (spare == null) {
+                SpillableTopNRow row = new SpillableTopNRow(breaker, rowFiller.preAllocatedKeysSize(), rowFiller.preAllocatedValueSize());
+                spare = row;
+                return row;
+            }
+            spare.clear();
+            if (spare instanceof SpillableTopNRow row) {
+                row.ensureValues(rowFiller.preAllocatedValueSize());
+                return row;
+            }
+            SpillableTopNRow row = new SpillableTopNRow(spare);
+            spare = row;
+            return row;
+        }
+
+        private void admit(RowFiller rowFiller, int position, SpillableTopNRow row) {
+            rowFiller.writeValues(position, row);
+            if (lane.ready() && lane.hasRoom() && lane.appendsBlocked().listener().isDone()) {
+                spillValues(row);
+                return;
+            }
+            residentRows++;
+        }
+
+        /**
+         * Hands the row's values to the lane.
+         */
+        private void spillValues(SpillableTopNRow row) {
+            lane.append(row, row.values);
+            liveValueBytes += row.valueLength;
+            rowsSpilled++;
+            spilledRows++;
+        }
+
+        private void evicted(TopNRow row) {
+            if (row instanceof SpillableTopNRow spillable && spillable.spilled()) {
+                deadValueBytes += spillable.valueLength;
+                liveValueBytes -= spillable.valueLength;
+                spilledRows--;
+            } else {
+                residentRows--;
+            }
+        }
+
+        /**
+         * Sends the values of the rows that are resident after the switch to the lane; the heap is walked only while it
+         * holds some. A plain row is replaced in its slot by a row that can point into a segment, which takes a few
+         * bytes more. Neither those nor the values on their way are checked against the breaker's limit, so the walk
+         * frees what the heap's values hold whatever room is left, which after a trip is none. It stops where the
+         * lane's segment is full of records, short of the first whose index entry the segment's writer would charge
+         * with a check: the rows it did not reach stay resident until the segment has rolled.
+         */
+        private void spillResident() {
+            if (residentRows == 0) {
+                return;
+            }
+            for (int i = 1, size = inputQueue.size(); i <= size; i++) {
+                if (lane.hasRoom() == false) {
+                    return;
+                }
+                TopNRow row = inputQueue.slot(i);
+                SpillableTopNRow spillable;
+                if (row instanceof SpillableTopNRow already) {
+                    if (already.spilled()) {
+                        continue;
+                    }
+                    spillable = already;
+                } else {
+                    spillable = new SpillableTopNRow(row);
+                    inputQueue.replaceSlot(i, spillable);
+                }
+                spillValues(spillable);
+                residentRows--;
+            }
+            assert residentRows == 0 : residentRows;
+            residentRows = 0;
+        }
+
+        /**
+         * The lane's housekeeping before a page, on the appender's thread: what the codec is done with goes, a landed
+         * compaction is published, a full segment rolls, a sealed lane gets its next writer, the rows admitted resident go
+         * to the lane once it is ready, and a compaction starts once the dead bytes outgrow the live ones.
+         */
+        private void beforePage() {
+            landCompaction();
+            if (spilling == false) {
+                return;
+            }
+            checkLaneFailure();
+            if (lane.compacting()) {
+                return;
+            }
+            if (lane.needsRoll()) {
+                lane.roll();
+            } else if (lane.capable() == false) {
+                // a compaction sealed the active segment: the next one starts here
+                lane.acquire();
+            }
+            if (lane.ready() && lane.appendsBlocked().listener().isDone()) {
+                spillResident();
+                // not at the finish: the output would wait for every live value to be read and written once more,
+                // only to read it a last time
+                if (finished == false && shouldCompact()) {
+                    compact();
+                }
+            }
+        }
+
+        private boolean shouldCompact() {
+            return compactionRefused == false
+                && deadValueBytes > liveValueBytes
+                && deadValueBytes >= TopNValueStore.CHUNK_BYTES
+                && lane.quiescent();
+        }
+
+        private void compact() {
+            List<SpillableTopNRow> live = new ArrayList<>(spilledRows);
+            for (TopNRow row : inputQueue) {
+                if (row instanceof SpillableTopNRow spillable && spillable.spilled()) {
+                    live.add(spillable);
+                }
+            }
+            lane.compact(live);
+        }
+
+        private void landCompaction() {
+            Boolean landed = lane.finishCompaction();
+            if (landed == null) {
+                return;
+            }
+            if (landed) {
+                deadValueBytes = 0;
+            } else {
+                compactionRefused = true;
+            }
+        }
+
+        private void checkLaneFailure() {
+            Exception failure = lane.failure();
+            if (failure != null) {
+                throw ExceptionsHelper.convertToRuntime(failure);
+            }
+        }
+
+        /**
+         * The rows still resident go to the lane when it can take them; then the lane {@link #endLane() ends}, and
+         * {@link #outputReady} builds the result once its seal and what else is in flight have landed.
+         */
+        void finish() {
+            if (finished) {
+                return;
+            }
+            finished = true;
+            if (parkedPage != null) {
+                // the rest of the page comes first: outputReady takes it up, then seals
+                return;
+            }
+            sealAtFinish();
+        }
+
+        private void sealAtFinish() {
+            if (merged) {
+                // the workers' rows came in and pushed rows out without a word: count what the heap holds now
+                int spilled = 0;
+                for (TopNRow row : inputQueue) {
+                    if (SpillableTopNRow.spilled(row)) {
+                        spilled++;
+                    }
+                }
+                spilledRows = spilled;
+                residentRows = inputQueue.size() - spilled;
+            }
+            beforePage();
+            if (spilling && lane.compacting() == false && lane.ready()) {
+                spillResident();
+            }
+            endLane();
+        }
+
+        /**
+         * The lane takes no more values: its segment is sealed if it holds any. A run that was armed and never sent a
+         * value has nothing to seal, so its writer goes unused, aborted like one of an operator that is closed: the
+         * output then neither waits for the store nor depends on it, and no run is reported that holds nothing.
+         */
+        void endLane() {
+            if (rowsSpilled == 0) {
+                lane.close();
+            } else {
+                lane.sealForGood();
+            }
+        }
+
+        /**
+         * Whether {@link #getOutput} may go on: not while the result waits for the lane to settle after the finish, nor
+         * while the values of its next page are being gathered. Builds the result once the lane has settled.
+         */
+        boolean outputReady() {
+            if (output == null) {
+                if (finished == false) {
+                    return true;
+                }
+                if (parkedPage != null) {
+                    if (resumeParked() == false) {
+                        return false;
+                    }
+                    sealAtFinish();
+                }
+                landCompaction();
+                if (lane.compacting() || lane.settled() == false) {
+                    return false;
+                }
+                if (spilling) {
+                    // not for a run that never switched: its lane's failure is a headroom refused, and every value
+                    // is in memory, as for an operator that never spills
+                    checkLaneFailure();
+                }
+                long start = System.nanoTime();
+                output = buildResult();
+                emitNanos += System.nanoTime() - start;
+            }
+            if (output instanceof SpilledResult spilled) {
+                return spilled.hasNext() == false || spilled.ready();
+            }
+            return true;
+        }
+
+        IsBlockedResult blocked() {
+            if (output instanceof SpilledResult spilled) {
+                return spilled.blocked();
+            }
+            if (parkedPage != null) {
+                return parkedOn();
+            }
+            if (finished) {
+                return output == null ? lane.blocked() : NOT_BLOCKED;
+            }
+            if (lane.compacting() || lane.pending()) {
+                return lane.blocked();
+            }
+            return spilling ? lane.appendsBlocked() : NOT_BLOCKED;
+        }
+
+        @Override
+        public void close() {
+            if (parkedPage != null) {
+                parkedPage.releaseBlocks();
+                parkedPage = null;
+                parkedFiller = null;
+            }
+            lane.close();
+        }
+    }
+
+    /**
+     * The value store of an operator and of the workers the parallel operator spawns from it, made by whichever of them
+     * arms a value run first: a query that stays clear of its budget never makes one.
+     */
+    private static final class LazyValueStore implements Releasable {
+        private final DriverContext driverContext;
+        private final QueryScope scope;
+        @Nullable
+        private volatile TopNValueStore store;
+        /** The records a segment of the store takes; a test sets fewer before the store is made. */
+        private int segmentRecords = TopNValueStore.SEGMENT_RECORDS;
+        private boolean closed;
+
+        LazyValueStore(DriverContext driverContext, QueryScope scope) {
+            this.driverContext = driverContext;
+            this.scope = scope;
+            // an operator that may spill: the scope's own-state minimum is a share among those
+            scope.countSpiller();
+        }
+
+        synchronized TopNValueStore get() {
+            TopNValueStore created = store;
+            if (created == null) {
+                created = new TopNValueStore(driverContext, scope, "top-n-values", TopNValueStore.SEGMENT_BYTES, segmentRecords);
+                if (closed) {
+                    // the owner closed with a worker still running, as on a failure: what the worker writes goes as it lands
+                    created.close();
+                }
+                store = created;
+            }
+            return created;
+        }
+
+        @Nullable
+        TopNValueStore created() {
+            return store;
+        }
+
+        @Override
+        public void close() {
+            TopNValueStore created;
+            synchronized (this) {
+                closed = true;
+                created = store;
+            }
+            Releasables.close(created);
+        }
+    }
+
+    /**
+     * Notes that the rows of {@code worker}, a worker of the parallel operator whose lane has settled, were merged into
+     * this heap: those whose values the worker sent to its lane keep their pointers into the shared store, and the
+     * result reads them from it.
+     */
+    void mergedFrom(TopNOperator worker) {
+        if (run == null) {
+            if (worker.run == null || worker.run.rowsSpilled == 0) {
+                return;
+            }
+            run = new ValueRun(valueStore.get());
+        }
+        run.merged = true;
+    }
+
+    /**
+     * Seals this worker's lane for the parallel operator's merge; the rows keep their pointers into the store.
+     */
+    void sealForMerge() {
+        if (run != null) {
+            run.endLane();
+        }
+    }
+
+    /**
+     * Whether this worker's lane has nothing in flight, so that the merge may read its rows' values; lands what has.
+     * The rows still resident stay so: the merge reads them from their builders.
+     */
+    boolean laneSettled() {
+        if (run == null) {
+            return true;
+        }
+        run.landCompaction();
+        if (run.lane.compacting() || run.lane.settled() == false) {
+            return false;
+        }
+        if (run.spilling) {
+            // as in outputReady: a worker that never switched has nothing in its lane to have lost
+            run.checkLaneFailure();
+        }
+        return true;
+    }
+
+    IsBlockedResult laneBlocked() {
+        return run == null ? NOT_BLOCKED : run.lane.blocked();
     }
 
     @Override
@@ -617,7 +1519,12 @@ public class TopNOperator implements Operator, Accountable {
             // Each worker numbers origins in a table of its own, so the merged queue would mix numbers from different tables
             return this;
         }
+        if (run != null && run.parkedPage != null) {
+            // the parallel operator feeds its merge target without asking: the rest of the page first
+            return this;
+        }
         if (rowsReceived > parallelWorkerConfig.promotionThresholdRows()) {
+            pagesFollowNeedsInput = false;
             return new ParallelTopNOperator(parallelWorkerConfig, driverContext, this);
         }
         return this;
@@ -636,7 +1543,9 @@ public class TopNOperator implements Operator, Accountable {
             inputOrdering,
             minCompetitiveSupplier,
             globalTopKMergeConfig,
-            null
+            null,
+            null,
+            valueStore
         );
     }
 
@@ -661,7 +1570,9 @@ public class TopNOperator implements Operator, Accountable {
             output,
             minCompetitive,
             globalTopK,
-            originTable
+            originTable,
+            run,
+            ownsValueStore ? valueStore : null
         );
         // Aggressively null these so they can be GCed more quickly, and so that close() is idempotent.
         spare = null;
@@ -694,6 +1605,7 @@ public class TopNOperator implements Operator, Accountable {
 
     @Override
     public Status status() {
+        TopNValueStore store = ownsValueStore ? valueStore.created() : null;
         return new TopNOperatorStatus(
             receiveNanos,
             emitNanos,
@@ -703,7 +1615,10 @@ public class TopNOperator implements Operator, Accountable {
             pagesEmitted,
             rowsReceived,
             rowsEmitted,
-            minCompetitiveUpdates
+            minCompetitiveUpdates,
+            run == null ? 0 : run.rowsSpilled,
+            store == null ? 0 : store.compactions(),
+            store == null ? SpillStatus.NONE : store.status()
         );
     }
 
@@ -746,6 +1661,9 @@ public class TopNOperator implements Operator, Accountable {
         if (rows.isEmpty()) {
             return ReleasableIterator.empty();
         }
+        if (run != null && run.spilledRows > 0) {
+            return new SpilledResult(rows, boundGeneration);
+        }
         return new Result(rows, boundGeneration);
     }
 
@@ -769,6 +1687,183 @@ public class TopNOperator implements Operator, Accountable {
             rows.remove(rows.size() - 1).close();
         }
         return gen;
+    }
+
+    /**
+     * Read keys into the results. See {@link KeyExtractor} for the key layout.
+     */
+    private void readKeys(ResultBuilder[] builders, BytesRef keys) {
+        for (SortOrder so : sortOrders) {
+            if (keys.bytes[keys.offset] == so.nul()) {
+                // Discard the null byte.
+                keys.offset++;
+                keys.length--;
+                continue;
+            }
+            // Discard the non_null byte.
+            keys.offset++;
+            keys.length--;
+            // Read the key. This will modify offset and length for the next iteration.
+            builders[so.channel].decodeKey(keys, so.asc);
+        }
+        if (keys.length != 0) {
+            throw new IllegalArgumentException("didn't read all keys");
+        }
+    }
+
+    private static void readValues(ResultBuilder[] builders, BytesRef values) {
+        for (ResultBuilder builder : builders) {
+            builder.decodeValue(values);
+        }
+        if (values.length != 0) {
+            throw new IllegalArgumentException("didn't read all values");
+        }
+    }
+
+    private static long totalSize(ResultBuilder[] builders) {
+        long total = 0;
+        for (ResultBuilder b : builders) {
+            total += b.estimatedBytes();
+        }
+        return total;
+    }
+
+    /**
+     * The result of rows whose values are in the store, some or all: each page's values are gathered in physical order
+     * before the page is decoded in the rows' order. A gather takes at most a page's rows and, since every value it reads
+     * is held until its page is decoded, at most the jumbo bound in value bytes, or its first row alone when that is
+     * wider, so the memory held is the keys plus about one page's values. A page the jumbo bound cuts short, the
+     * decoded blocks outgrowing the values, leaves its gathered values for the next. The rows the competitive bound
+     * has come to dominate are dropped as the resident result drops them, before their values are read.
+     */
+    private class SpilledResult implements ReleasableIterator<Page> {
+        private final List<TopNRow> rows;
+        private int r;
+        private long boundGeneration;
+        @Nullable
+        private DriverSpillOperation<ReleasableBytesReference[]> gather;
+        /** The gathered values of {@code rows[valuesFrom, valuesFrom + values.length)}, consumed as pages are decoded. */
+        @Nullable
+        private ReleasableBytesReference[] values;
+        private int valuesFrom;
+
+        private SpilledResult(List<TopNRow> rows, long boundGeneration) {
+            this.rows = rows;
+            this.boundGeneration = boundGeneration;
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (values == null && gather == null) {
+                // between gathers only: one in flight reads the rows it was given on the thread that completes it, and
+                // what one has read is held by its rows' positions until their page is decoded
+                boundGeneration = pruneDominatedRows(rows, r, boundGeneration);
+            }
+            return r < rows.size();
+        }
+
+        /**
+         * Whether the next page's values are at hand; issues their gather otherwise.
+         */
+        boolean ready() {
+            if (values != null) {
+                return true;
+            }
+            if (gather == null) {
+                gather = run.store.gather(rows, r, gatherEnd());
+            }
+            if (gather.isDone() == false) {
+                return false;
+            }
+            Exception failure = gather.failure();
+            if (failure != null) {
+                gather = null;
+                throw ExceptionsHelper.convertToRuntime(failure);
+            }
+            values = gather.result();
+            valuesFrom = r;
+            gather = null;
+            return true;
+        }
+
+        /**
+         * Where the next gather ends: at {@code maxPageRows} rows, or before the row whose values would take the
+         * gathered bytes past {@code jumboPageBytes}, since every value gathered is held until its page is decoded; at
+         * least one row, however wide.
+         */
+        private int gatherEnd() {
+            int limit = Math.min(rows.size(), r + maxPageRows);
+            long bytes = valueBytes(rows.get(r));
+            int end = r + 1;
+            while (end < limit) {
+                long next = valueBytes(rows.get(end));
+                if (bytes + next > jumboPageBytes) {
+                    break;
+                }
+                bytes += next;
+                end++;
+            }
+            return end;
+        }
+
+        private long valueBytes(TopNRow row) {
+            return row instanceof SpillableTopNRow spillable && spillable.spilled() ? spillable.valueLength : row.values.length();
+        }
+
+        IsBlockedResult blocked() {
+            return gather == null || gather.isDone() ? NOT_BLOCKED : gather.blocked();
+        }
+
+        @Override
+        public Page next() {
+            long start = System.nanoTime();
+            if (values == null) {
+                throw new IllegalStateException("the page's values are not gathered");
+            }
+            int size = Math.min(values.length - (r - valuesFrom), rows.size() - r);
+            if (size <= 0) {
+                throw new IllegalStateException("can't make empty pages. " + size + " must be > 0");
+            }
+            ResultBuilder[] builders = new ResultBuilder[elementTypes.size()];
+            try {
+                for (int b = 0; b < builders.length; b++) {
+                    builders[b] = ResultBuilder.resultBuilderFor(blockFactory, elementTypes.get(b), encoders.get(b), channelInKey[b], size);
+                }
+                int rEnd = r + size;
+                while (r < rEnd) {
+                    int v = r - valuesFrom;
+                    try (TopNRow row = rows.set(r++, null); ReleasableBytesReference gathered = values[v]) {
+                        values[v] = null;
+                        readKeys(builders, row.keys.bytesRefView());
+                        readValues(builders, gathered == null ? row.values.bytesRefView() : gathered.toBytesRef());
+                    }
+                    if (totalSize(builders) > jumboPageBytes) {
+                        break;
+                    }
+                }
+                if (r == valuesFrom + values.length) {
+                    values = null;
+                }
+                return new Page(ResultBuilder.buildAll(builders));
+            } finally {
+                Releasables.close(builders);
+                emitNanos += System.nanoTime() - start;
+            }
+        }
+
+        @Override
+        public void close() {
+            Releasables.close(rows);
+            if (values != null) {
+                Releasables.closeExpectNoException(values);
+                values = null;
+            }
+            if (gather != null) {
+                DriverSpillOperation<ReleasableBytesReference[]> pending = gather;
+                gather = null;
+                pending.completion().addListener(ActionListener.wrap(Releasables::closeExpectNoException, e -> {}));
+            }
+        }
     }
 
     private class Result implements ReleasableIterator<Page> {
@@ -816,48 +1911,9 @@ public class TopNOperator implements Operator, Accountable {
             }
         }
 
-        private long totalSize(ResultBuilder[] builders) {
-            long total = 0;
-            for (ResultBuilder b : builders) {
-                total += b.estimatedBytes();
-            }
-            return total;
-        }
-
         @Override
         public void close() {
             Releasables.close(rows);
-        }
-
-        /**
-         * Read keys into the results. See {@link KeyExtractor} for the key layout.
-         */
-        private void readKeys(ResultBuilder[] builders, BytesRef keys) {
-            for (SortOrder so : sortOrders) {
-                if (keys.bytes[keys.offset] == so.nul()) {
-                    // Discard the null byte.
-                    keys.offset++;
-                    keys.length--;
-                    continue;
-                }
-                // Discard the non_null byte.
-                keys.offset++;
-                keys.length--;
-                // Read the key. This will modify offset and length for the next iteration.
-                builders[so.channel].decodeKey(keys, so.asc);
-            }
-            if (keys.length != 0) {
-                throw new IllegalArgumentException("didn't read all keys");
-            }
-        }
-
-        private void readValues(ResultBuilder[] builders, BytesRef values) {
-            for (ResultBuilder builder : builders) {
-                builder.decodeValue(values);
-            }
-            if (values.length != 0) {
-                throw new IllegalArgumentException("didn't read all values");
-            }
         }
     }
 }

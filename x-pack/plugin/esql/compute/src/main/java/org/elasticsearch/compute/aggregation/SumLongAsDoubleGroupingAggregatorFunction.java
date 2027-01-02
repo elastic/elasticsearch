@@ -8,6 +8,7 @@
 package org.elasticsearch.compute.aggregation;
 
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.util.DoubleArray;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
@@ -25,6 +26,7 @@ import org.elasticsearch.compute.data.LongVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.List;
@@ -394,6 +396,22 @@ public final class SumLongAsDoubleGroupingAggregatorFunction implements Grouping
     @Override
     public void combinePartition(PartitionedState source, int partition, boolean appendOnly, int[] dstIds, int length) {
         SumDoubleAggregator.combinePartition(state, source, partition, appendOnly, dstIds, length);
+    }
+
+    @Override
+    public boolean supportsPartitionCodec() {
+        return true;
+    }
+
+    @Override
+    public PartitionedState readPartition(StreamInput in, int partition, CircuitBreaker breaker) throws IOException {
+        return SumDoubleAggregator.readPartition(in, partition, breaker);
+    }
+
+    @Override
+    public boolean freezeEligible() {
+        // a compensated sum and a seen bit per group
+        return true;
     }
 
     @Override

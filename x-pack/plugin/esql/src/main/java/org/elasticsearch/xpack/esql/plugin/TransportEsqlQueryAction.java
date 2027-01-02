@@ -98,6 +98,7 @@ import org.elasticsearch.xpack.esql.querylog.EsqlQueryMetricsSink;
 import org.elasticsearch.xpack.esql.session.EsqlSession.PlanRunner;
 import org.elasticsearch.xpack.esql.session.Result;
 import org.elasticsearch.xpack.esql.session.Versioned;
+import org.elasticsearch.xpack.esql.spill.SpillScopes;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 
 import java.io.IOException;
@@ -174,7 +175,8 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         ExternalWorkerReadiness externalWorkerReadiness,
         EscfBulkService escfBulkService,
         SearchTransportService searchTransportService,
-        ReplicaSelectionStats replicaSelectionStats
+        ReplicaSelectionStats replicaSelectionStats,
+        SpillScopes spillScopes
     ) {
         super(EsqlQueryAction.NAME, transportService, actionFilters, EsqlQueryRequest::new, threadPool.executor(ThreadPool.Names.SEARCH));
         this.threadPool = threadPool;
@@ -256,7 +258,8 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
             new PlannerSettings.Holder(clusterService),
             crossProjectModeDecider,
             new BatchIndexingEnabled(clusterService.getClusterSettings()),
-            registry
+            registry,
+            spillScopes
         );
 
         var dataSourceModule = planExecutor.dataSourceModule();

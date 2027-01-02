@@ -40,6 +40,16 @@ public final class MaxIntAggregatorFunctionSupplier implements AggregatorFunctio
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
+  public boolean groupingSupportsPartitioning(AggregatorMode mode) {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return "max of ints";
   }

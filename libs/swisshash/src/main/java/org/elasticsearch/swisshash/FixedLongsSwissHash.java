@@ -16,11 +16,14 @@ import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.PartitionedHashTable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 
+import java.io.IOException;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
@@ -627,6 +630,30 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
         } finally {
             if (success == false) {
                 part.releaseAll(breaker);
+            }
+        }
+    }
+
+    /**
+     * Reads one partition's keys written by {@link PartitionedHashKeys#writePartition}: an instance holding that
+     * partition alone, charged to {@code breaker} as a split's keys are, which {@link #combinePartition} takes as any
+     * other.
+     */
+    public static PartitionedHashKeys readPartitionKeys(StreamInput in, int partition, CircuitBreaker breaker) throws IOException {
+        final int[] counts = new int[NUM_PARTITIONS];
+        counts[partition] = in.readVInt();
+        final int wordCount = in.readByte();
+        final boolean useLongNullMask = in.readBoolean();
+        final boolean hasNulls = in.readBoolean();
+        final FixedLongsPartitionedHashKeys keys = new FixedLongsPartitionedHashKeys(breaker, wordCount, useLongNullMask, hasNulls, counts);
+        boolean success = false;
+        try {
+            keys.readPartition(in, partition);
+            success = true;
+            return keys;
+        } finally {
+            if (success == false) {
+                keys.releaseAll(breaker);
             }
         }
     }
@@ -1744,6 +1771,48 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
         @Override
         public int keysInPartition(int partition) {
             return partitionCounts[partition];
+        }
+
+        @Override
+        public void writePartition(int partition, StreamOutput out) throws IOException {
+            final int count = partitionCounts[partition];
+            final long[] keys = partitionKeys[partition];
+            final byte[] nullBytes = partitionNullBytes == null ? null : partitionNullBytes[partition];
+            final long[] nullLongs = partitionNullLongs == null ? null : partitionNullLongs[partition];
+            out.writeVInt(count);
+            out.writeByte((byte) wordCount);
+            out.writeBoolean(useLongNullMask);
+            out.writeBoolean(nullBytes != null || nullLongs != null);
+            for (int i = 0, words = count * wordCount; i < words; i++) {
+                out.writeLong(keys[i]);
+            }
+            if (nullBytes != null) {
+                out.writeBytes(nullBytes, 0, count);
+            } else if (nullLongs != null) {
+                for (int i = 0; i < count; i++) {
+                    out.writeLong(nullLongs[i]);
+                }
+            }
+        }
+
+        /** Fills the one partition a restored instance holds, in the order {@link #writePartition} wrote it. */
+        private void readPartition(StreamInput in, int partition) throws IOException {
+            final int count = partitionCounts[partition];
+            if (count == 0) {
+                return;
+            }
+            final long[] keys = partitionKeys[partition];
+            for (int i = 0; i < keys.length; i++) {
+                keys[i] = in.readLong();
+            }
+            if (partitionNullBytes != null) {
+                in.readBytes(partitionNullBytes[partition], 0, count);
+            } else if (partitionNullLongs != null) {
+                final long[] nullLongs = partitionNullLongs[partition];
+                for (int i = 0; i < count; i++) {
+                    nullLongs[i] = in.readLong();
+                }
+            }
         }
 
         @Override

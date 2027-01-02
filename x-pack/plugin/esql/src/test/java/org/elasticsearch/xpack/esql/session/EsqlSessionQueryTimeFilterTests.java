@@ -82,6 +82,7 @@ import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.plugin.TransportActionServices;
 import org.elasticsearch.xpack.esql.querylog.EsqlQueryLog;
+import org.elasticsearch.xpack.esql.spill.SpillScopes;
 import org.elasticsearch.xpack.esql.view.InMemoryViewService;
 import org.elasticsearch.xpack.esql.view.PutViewAction;
 import org.junit.After;
@@ -577,7 +578,8 @@ public class EsqlSessionQueryTimeFilterTests extends ESTestCase {
             new PlannerSettings.Holder(clusterService),
             CrossProjectModeDecider.NOOP,
             null,
-            null
+            null,
+            SpillScopes.disabled()
         );
     }
 }

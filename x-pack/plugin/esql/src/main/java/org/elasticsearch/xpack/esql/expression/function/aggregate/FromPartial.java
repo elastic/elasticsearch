@@ -188,6 +188,11 @@ public class FromPartial extends AggregateFunction implements ToAggregator {
                     }
 
                     @Override
+                    public boolean freezeEligible() {
+                        return supplier.groupingFreezeEligible();
+                    }
+
+                    @Override
                     public String describe() {
                         return "from_partial(" + supplier.describe() + ")";
                     }

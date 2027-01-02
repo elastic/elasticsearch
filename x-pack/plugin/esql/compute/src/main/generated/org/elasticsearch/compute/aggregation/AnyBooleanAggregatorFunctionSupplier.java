@@ -41,6 +41,11 @@ public final class AnyBooleanAggregatorFunctionSupplier implements AggregatorFun
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return AnyBooleanAggregator.describe();
   }

@@ -184,6 +184,17 @@ public class BreakingBytesRefBuilder implements Accountable, Releasable {
         return RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + capacity);
     }
 
+    /**
+     * Ends this builder's accounting by handing its bytes to {@code to}, in place of {@link #close()}: for a builder
+     * whose array, reached through {@link #bytesRefView()}, lives on with a holder that releases them against
+     * {@code to} when it lets the array go, as a writer on another thread does. Where {@code to} counts this builder's
+     * bytes already its usage does not move, see {@link CircuitBreaker#handOver}, so a hand-over made because the
+     * breaker has no room left needs none. The builder must not be used afterwards.
+     */
+    public void handOver(CircuitBreaker to) {
+        breaker.handOver(ramBytesUsed(), label, to, label);
+    }
+
     @Override
     public void close() {
         breaker.addWithoutBreaking(-ramBytesUsed());

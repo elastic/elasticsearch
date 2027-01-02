@@ -41,6 +41,11 @@ public final class MaxNonFiniteDoubleAggregatorFunctionSupplier implements Aggre
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return "max_non_finite of doubles";
   }

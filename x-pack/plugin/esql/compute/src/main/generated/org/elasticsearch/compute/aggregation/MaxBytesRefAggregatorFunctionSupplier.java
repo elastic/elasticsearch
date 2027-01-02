@@ -41,6 +41,16 @@ public final class MaxBytesRefAggregatorFunctionSupplier implements AggregatorFu
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
+  public boolean groupingSupportsPartitioning(AggregatorMode mode) {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return "max of bytes";
   }

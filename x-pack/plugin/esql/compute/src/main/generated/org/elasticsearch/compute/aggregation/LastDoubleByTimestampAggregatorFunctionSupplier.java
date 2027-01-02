@@ -41,6 +41,11 @@ public final class LastDoubleByTimestampAggregatorFunctionSupplier implements Ag
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return LastDoubleByTimestampAggregator.describe();
   }

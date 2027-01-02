@@ -41,6 +41,11 @@ public final class ValuesBytesRefAggregatorFunctionSupplier implements Aggregato
   }
 
   @Override
+  public boolean groupingSupportsPartitioning(AggregatorMode mode) {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return "values of bytes";
   }

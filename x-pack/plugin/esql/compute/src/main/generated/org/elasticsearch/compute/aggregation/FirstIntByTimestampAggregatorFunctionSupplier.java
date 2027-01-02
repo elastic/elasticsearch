@@ -41,6 +41,11 @@ public final class FirstIntByTimestampAggregatorFunctionSupplier implements Aggr
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return FirstIntByTimestampAggregator.describe();
   }

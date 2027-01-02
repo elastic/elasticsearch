@@ -13,7 +13,7 @@ import org.elasticsearch.compute.ann.IntermediateState;
 import org.elasticsearch.compute.data.FloatVector;
 
 @Aggregator({ @IntermediateState(name = "max", type = "FLOAT"), @IntermediateState(name = "seen", type = "BOOLEAN") })
-@GroupingAggregator(supportsPartitioning = true)
+@GroupingAggregator(supportsPartitioning = true, boundedState = true)
 class MaxFloatAggregator {
 
     public static float init() {

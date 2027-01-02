@@ -16,6 +16,8 @@ import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.util.LongLongHashTable;
 import org.elasticsearch.common.util.PageCacheRecycler;
@@ -23,6 +25,7 @@ import org.elasticsearch.common.util.PartitionedHashTable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 
+import java.io.IOException;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
@@ -250,6 +253,34 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     }
 
     /**
+     * Builds a {@link BigCore} large enough to hold at least {@code minSize} entries, growing the capacity at least once.
+     * If building it fails, for example because the breaker trips, the capacity, the grow threshold and the key pages are
+     * as they were and the current core is untouched, so the table keeps working.
+     */
+    private BigCore newBigCore(int minSize) {
+        final int oldCapacity = capacity;
+        final int oldMask = mask;
+        final int oldNextGrowSize = nextGrowSize;
+        final int oldGrowCount = growCount;
+        boolean success = false;
+        try {
+            do {
+                growTracking();
+            } while (nextGrowSize < minSize);
+            BigCore core = new BigCore();
+            success = true;
+            return core;
+        } finally {
+            if (success == false) {
+                capacity = oldCapacity;
+                mask = oldMask;
+                nextGrowSize = oldNextGrowSize;
+                growCount = oldGrowCount;
+            }
+        }
+    }
+
+    /**
      * Open addressed hash table with linear probing. Empty {@code id}s are
      * encoded as {@code -1}. This hash table can't grow, and is instead
      * replaced by a {@link LongLongSwissHash.BigCore}.
@@ -344,16 +375,11 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         }
 
         void transitionToBigCore(int minSize) {
-            do {
-                growTracking();
-            } while (nextGrowSize < minSize);
-            try {
-                bigCore = new BigCore();
-                rehash();
-            } finally {
-                close();
-                smallCore = null;
-            }
+            // the small core is released only once the big core exists, so a failure leaves the table as it was
+            bigCore = newBigCore(minSize);
+            rehash();
+            close();
+            smallCore = null;
         }
 
         @Override
@@ -459,10 +485,11 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
             controlData = new byte[controlLength];
             Arrays.fill(controlData, EMPTY);
 
+            final byte[][] initialKeyPages = keyPages;
+            final int keyPagesToCloseMark = LongLongSwissHash.this.toClose.size();
             boolean success = false;
             try {
                 final int keyPagesNeeded = pagesNeeded(nextGrowSize, KEY_SIZE);
-                var initialKeyPages = keyPages;
                 keyPages = new byte[keyPagesNeeded][];
                 for (int i = 0; i < keyPagesNeeded; i++) {
                     keyPages[i] = (i < initialKeyPages.length) ? initialKeyPages[i] : grabKeyPage();
@@ -477,6 +504,17 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
             } finally {
                 if (false == success) {
                     close();
+                    // the table keeps the key pages it had and gives back the ones taken for this core
+                    keyPages = initialKeyPages;
+                    List<Releasable> taken = LongLongSwissHash.this.toClose.subList(
+                        keyPagesToCloseMark,
+                        LongLongSwissHash.this.toClose.size()
+                    );
+                    long takenBytes = (long) taken.size() * PageCacheRecycler.PAGE_SIZE_IN_BYTES;
+                    Releasables.close(taken);
+                    taken.clear();
+                    usedBytesByKeyPages -= takenBytes;
+                    breaker.addWithoutBreaking(-takenBytes);
                 }
             }
         }
@@ -641,16 +679,11 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         }
 
         private void grow(int minSize) {
-            do {
-                growTracking();
-            } while (nextGrowSize < minSize);
-            try {
-                var newBigCore = new BigCore();
-                rehash(newBigCore);
-                bigCore = newBigCore;
-            } finally {
-                close();
-            }
+            // this core is released only once the new one exists, so a failure leaves the table as it was
+            var newBigCore = newBigCore(minSize);
+            rehash(newBigCore);
+            bigCore = newBigCore;
+            close();
         }
 
         private void rehash(BigCore newBigCore) {
@@ -855,6 +888,16 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         final int[] partitionCounts;
         final long[][] partitionKeys;
 
+        /**
+         * The keys of one partition read back from {@link #writePartition}; the other partitions are empty.
+         */
+        private LongLongPartitionedHashKeys(int partition, long[] keys, int count) {
+            partitionKeys = new long[NUM_PARTITIONS][];
+            partitionKeys[partition] = keys;
+            partitionCounts = new int[NUM_PARTITIONS];
+            partitionCounts[partition] = count;
+        }
+
         LongLongPartitionedHashKeys(CircuitBreaker breaker, int estimatePartitionCount) {
             estimatePartitionCount = ArrayUtil.oversize(estimatePartitionCount, Long.BYTES * 2);
             long usedBytes = (long) NUM_PARTITIONS * Integer.BYTES + (long) NUM_PARTITIONS * estimatePartitionCount * Long.BYTES * 2;
@@ -917,6 +960,16 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         }
 
         @Override
+        public void writePartition(int partition, StreamOutput out) throws IOException {
+            final int count = partitionCounts[partition];
+            final long[] keys = partitionKeys[partition];
+            out.writeVInt(count);
+            for (int i = 0; i < count * 2; i++) {
+                out.writeLong(keys[i]);
+            }
+        }
+
+        @Override
         public void releaseAll(CircuitBreaker breaker) {
             long bytes = (long) NUM_PARTITIONS * Integer.BYTES;
             for (long[] sub : partitionKeys) {
@@ -925,6 +978,31 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
                 }
             }
             breaker.addWithoutBreaking(-bytes);
+        }
+    }
+
+    /**
+     * Reads one partition's keys written by {@link PartitionedHashKeys#writePartition}: an instance holding that
+     * partition alone, charged to {@code breaker} as a split's keys are, which {@link #combinePartition} takes as any
+     * other.
+     */
+    public static PartitionedHashKeys readPartitionKeys(StreamInput in, int partition, CircuitBreaker breaker) throws IOException {
+        final int count = in.readVInt();
+        final long bytes = (long) NUM_PARTITIONS * Integer.BYTES + (long) count * 2 * Long.BYTES;
+        breaker.addEstimateBytesAndMaybeBreak(bytes, "LongLongSwissHash#partition");
+        boolean success = false;
+        try {
+            final long[] keys = new long[count * 2];
+            for (int i = 0; i < keys.length; i++) {
+                keys[i] = in.readLong();
+            }
+            PartitionedHashKeys result = new LongLongPartitionedHashKeys(partition, keys, count);
+            success = true;
+            return result;
+        } finally {
+            if (success == false) {
+                breaker.addWithoutBreaking(-bytes);
+            }
         }
     }
 

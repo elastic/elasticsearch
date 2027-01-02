@@ -40,6 +40,16 @@ public final class SumLongAsDoubleAggregatorFunctionSupplier implements Aggregat
     }
 
     @Override
+    public boolean groupingFreezeEligible() {
+        return true;
+    }
+
+    @Override
+    public boolean groupingSupportsPartitioning(AggregatorMode mode) {
+        return true;
+    }
+
+    @Override
     public String describe() {
         return "sum of longs as doubles";
     }

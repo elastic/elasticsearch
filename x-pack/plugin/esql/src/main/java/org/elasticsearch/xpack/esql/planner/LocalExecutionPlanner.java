@@ -104,6 +104,7 @@ import org.elasticsearch.compute.operator.topn.TopNEncoder;
 import org.elasticsearch.compute.operator.topn.TopNOperator;
 import org.elasticsearch.compute.operator.topn.TopNOperator.TopNOperatorFactory;
 import org.elasticsearch.compute.operator.topn.TopNPreFilterOperator;
+import org.elasticsearch.compute.spill.QueryScope;
 import org.elasticsearch.core.Assertions;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -379,6 +380,8 @@ public class LocalExecutionPlanner {
     private final CancellableTask parentTask;
     private final BigArrays bigArrays;
     private final BlockFactory blockFactory;
+    @Nullable
+    private final QueryScope queryScope;
     private final Settings settings;
     private final boolean crossProjectEnabled;
     private final Configuration configuration;
@@ -552,12 +555,83 @@ public class LocalExecutionPlanner {
         BooleanSupplier batchIndexingSupported,
         @Nullable EsqlExecutionInfo executionInfo
     ) {
+        this(
+            sessionId,
+            clusterAlias,
+            parentTask,
+            bigArrays,
+            blockFactory,
+            null,
+            settings,
+            configuration,
+            exchangeSourceSupplier,
+            exchangeSinkSupplier,
+            enrichLookupService,
+            lookupFromIndexService,
+            inferenceService,
+            userAgentParserRegistry,
+            ipLocationService,
+            projectResolver,
+            projectMetadata,
+            physicalOperationProviders,
+            operatorFactoryRegistry,
+            fetchOperators,
+            parallelWorkerExecutor,
+            esqlWorkerPoolSize,
+            grokMatcherWatchdog,
+            minTransportVersion,
+            client,
+            externalCompute,
+            escfBulkService,
+            batchIndexingSupported,
+            executionInfo
+        );
+    }
+
+    /**
+     * @param queryScope the scope of the compute this plan is for, which every driver of the plan carries and whose
+     *                   per-driver allocation those with an operator that reserves take, or null when spilling is off
+     */
+    public LocalExecutionPlanner(
+        String sessionId,
+        String clusterAlias,
+        CancellableTask parentTask,
+        BigArrays bigArrays,
+        BlockFactory blockFactory,
+        @Nullable QueryScope queryScope,
+        Settings settings,
+        Configuration configuration,
+        Supplier<ExchangeSource> exchangeSourceSupplier,
+        Supplier<ExchangeSink> exchangeSinkSupplier,
+        EnrichLookupService enrichLookupService,
+        LookupFromIndexService lookupFromIndexService,
+        InferenceService inferenceService,
+        UserAgentParserRegistry userAgentParserRegistry,
+        IpLocationService ipLocationService,
+        ProjectResolver projectResolver,
+        ProjectMetadata projectMetadata,
+        AbstractPhysicalOperationProviders physicalOperationProviders,
+        OperatorFactoryRegistry operatorFactoryRegistry,
+        FetchOperatorProvider fetchOperators,
+        @Nullable Executor parallelWorkerExecutor,
+        int esqlWorkerPoolSize,
+        MatcherWatchdog grokMatcherWatchdog,
+        TransportVersion minTransportVersion,
+        Client client,
+        ExternalComputeContext externalCompute,
+        @Nullable EscfBulkService escfBulkService,
+        BooleanSupplier batchIndexingSupported,
+        @Nullable EsqlExecutionInfo executionInfo
+    ) {
 
         this.sessionId = sessionId;
         this.clusterAlias = clusterAlias;
         this.parentTask = parentTask;
         this.bigArrays = bigArrays;
         this.blockFactory = blockFactory;
+        // a driver takes its factory from the scope or from here, by what its operators need: the two must be one account
+        assert queryScope == null || queryScope.blockFactory() == blockFactory : "the scope allocates through the plan's block factory";
+        this.queryScope = queryScope;
         this.settings = settings;
         this.crossProjectEnabled = new CrossProjectModeDecider(settings).crossProjectEnabled();
         this.configuration = configuration;
@@ -666,6 +740,7 @@ public class LocalExecutionPlanner {
                     Node.NODE_NAME_SETTING.get(settings),
                     context.bigArrays,
                     context.blockFactory,
+                    queryScope,
                     context.shardContexts,
                     physicalOperation,
                     statusInterval,
@@ -738,6 +813,7 @@ public class LocalExecutionPlanner {
                     Node.NODE_NAME_SETTING.get(settings),
                     context.bigArrays,
                     context.blockFactory,
+                    queryScope,
                     context.shardContexts,
                     matchOp,
                     statusInterval,
@@ -4229,6 +4305,19 @@ public class LocalExecutionPlanner {
             intermediateOperatorFactories.stream().map(opFactory -> opFactory.get(driverContext)).forEach(operators::add);
         }
 
+        /**
+         * Whether any operator of a driver of this operation may reserve memory before a page, which is what a driver
+         * needs a credit breaker for.
+         */
+        boolean reservesMemory() {
+            for (OperatorFactory factory : intermediateOperatorFactories) {
+                if (factory.reservesMemory()) {
+                    return true;
+                }
+            }
+            return sourceOperatorFactory.reservesMemory() || (sinkOperatorFactory != null && sinkOperatorFactory.reservesMemory());
+        }
+
         public SinkOperator sink(DriverContext driverContext) {
             return sinkOperatorFactory.get(driverContext);
         }
@@ -4440,6 +4529,7 @@ public class LocalExecutionPlanner {
         String nodeName,
         BigArrays bigArrays,
         BlockFactory blockFactory,
+        @Nullable QueryScope queryScope,
         IndexedByShardId<? extends ShardContext> shardContexts,
         PhysicalOperation physicalOperation,
         TimeValue statusInterval,
@@ -4454,12 +4544,35 @@ public class LocalExecutionPlanner {
             SinkOperator sink = null;
             boolean success = false;
             var localBreakerSettings = new LocalCircuitBreaker.SizeSettings(settings);
-            final var localBreaker = new LocalCircuitBreaker(
-                blockFactory.breaker(),
-                localBreakerSettings.overReservedBytes(),
-                localBreakerSettings.maxOverReservedBytes()
-            );
-            var driverContext = new DriverContext(bigArrays, blockFactory.newChildFactory(localBreaker), localBreakerSettings, description);
+            final DriverContext driverContext;
+            // closed by the driver: the local breaker alone, or the whole per-driver allocation of the query's scope
+            final Releasable allocation;
+            if (queryScope != null && physicalOperation.reservesMemory()) {
+                // only a driver with an operator that reserves pays for the credit breaker
+                QueryScope.DriverAllocation driverAllocation = queryScope.newDriverAllocation(localBreakerSettings);
+                driverContext = new DriverContext(
+                    driverAllocation.bigArrays(),
+                    driverAllocation.blockFactory(),
+                    localBreakerSettings,
+                    description,
+                    queryScope
+                );
+                allocation = driverAllocation;
+            } else {
+                final var localBreaker = new LocalCircuitBreaker(
+                    blockFactory.breaker(),
+                    localBreakerSettings.overReservedBytes(),
+                    localBreakerSettings.maxOverReservedBytes()
+                );
+                driverContext = new DriverContext(
+                    bigArrays,
+                    blockFactory.newChildFactory(localBreaker),
+                    localBreakerSettings,
+                    description,
+                    queryScope
+                );
+                allocation = localBreaker;
+            }
             try {
                 source = physicalOperation.source(driverContext);
                 physicalOperation.operators(operators, driverContext);
@@ -4482,14 +4595,14 @@ public class LocalExecutionPlanner {
                     operators,
                     sink,
                     statusInterval,
-                    localBreaker
+                    allocation
                 );
                 driver.setPlanNodeIds(planNodeIds);
                 driver.setExchangeIds(exchangeIds);
                 return driver;
             } finally {
                 if (false == success) {
-                    Releasables.close(source, () -> Releasables.close(operators), sink, localBreaker);
+                    Releasables.close(source, () -> Releasables.close(operators), sink, allocation);
                 }
             }
         }

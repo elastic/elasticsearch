@@ -40,6 +40,11 @@ public class PresentAggregatorFunction implements AggregatorFunction {
             }
 
             @Override
+            public boolean groupingFreezeEligible() {
+                return true;
+            }
+
+            @Override
             public String describe() {
                 return "present";
             }

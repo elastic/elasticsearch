@@ -148,6 +148,7 @@ import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.plugin.TransportActionServices;
+import org.elasticsearch.xpack.esql.spill.SpillScopes;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetry;
 
@@ -2530,7 +2531,8 @@ public class EsqlSessionTests extends ESTestCase {
                     new PlannerSettings.Holder(clusterService),
                     CrossProjectModeDecider.NOOP,
                     null,
-                    null
+                    null,
+                    SpillScopes.disabled()
                 );
                 EsqlSession session = new EsqlSession(
                     "test-session",

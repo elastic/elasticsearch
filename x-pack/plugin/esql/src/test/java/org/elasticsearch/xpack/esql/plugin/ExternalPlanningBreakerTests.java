@@ -100,6 +100,7 @@ import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.spill.SpillScopes;
 
 import java.io.InputStream;
 import java.time.Instant;
@@ -676,7 +677,8 @@ public class ExternalPlanningBreakerTests extends ESTestCase {
             mock(PlannerSettings.Holder.class),
             null,
             null,
-            null
+            null,
+            SpillScopes.disabled()
         );
         return new ComputeService(
             transport,

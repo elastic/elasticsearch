@@ -103,6 +103,11 @@ public final class EsqlProfileSchemaRegistry {
                 Operator.Status.ExtraStatus.class,
                 EvalOperator.PerEvaluatorStatus.ENTRY,
                 EvalOperator.PerEvaluatorStatus.PROFILE_SCHEMA
+            ),
+            ProfileSchema.Variant.fromEntry(
+                Operator.Status.ExtraStatus.class,
+                HashAggregationOperator.FreezeStatus.ENTRY,
+                HashAggregationOperator.FreezeStatus.PROFILE_SCHEMA
             )
         );
     }

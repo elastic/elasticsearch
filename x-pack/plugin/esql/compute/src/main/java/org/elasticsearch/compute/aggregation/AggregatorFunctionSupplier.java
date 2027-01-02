@@ -24,6 +24,22 @@ public interface AggregatorFunctionSupplier extends Describable {
 
     GroupingAggregatorFunction groupingAggregator(DriverContext driverContext, List<Integer> channels);
 
+    /**
+     * Whether the grouping function this supplies is {@link GroupingAggregatorFunction#freezeEligible}, answered
+     * without building one. A supplier answers as its function does, and the default is the function's default.
+     */
+    default boolean groupingFreezeEligible() {
+        return false;
+    }
+
+    /**
+     * Whether the grouping function this supplies {@link GroupingAggregatorFunction#supportPartitioning partitions}
+     * in {@code mode}, answered without building one. A supplier answers as its function does.
+     */
+    default boolean groupingSupportsPartitioning(AggregatorMode mode) {
+        return false;
+    }
+
     default Aggregator.Factory aggregatorFactory(AggregatorMode mode, List<Integer> channels) {
         return new Aggregator.Factory() {
             @Override
@@ -57,6 +73,16 @@ public interface AggregatorFunctionSupplier extends Describable {
             @Override
             public boolean supportsTopAggregation() {
                 return AggregatorFunctionSupplier.this.supportsTopAggregation();
+            }
+
+            @Override
+            public boolean freezeEligible() {
+                return groupingFreezeEligible();
+            }
+
+            @Override
+            public boolean supportsPartitioning() {
+                return groupingSupportsPartitioning(mode);
             }
 
             @Override

@@ -177,10 +177,13 @@ public class MockBlockFactory extends BlockFactory {
 
     @Override
     public BlockFactory newChildFactory(LocalCircuitBreaker childBreaker) {
-        if (childBreaker.parentBreaker() != breaker()) {
-            throw new IllegalStateException("Different parent breaker");
-        }
-        return new MockBlockFactory(builder(bigArrays()).breaker(childBreaker).maxPrimitiveArraySize(maxPrimitiveArrayBytes()), this);
+        return newChildFactory(childBreaker, bigArrays());
+    }
+
+    @Override
+    public BlockFactory newChildFactory(LocalCircuitBreaker childBreaker, BigArrays childBigArrays) {
+        checkChildBreaker(childBreaker);
+        return new MockBlockFactory(builder(childBigArrays).breaker(childBreaker).maxPrimitiveArraySize(maxPrimitiveArrayBytes()), this);
     }
 
     @Override

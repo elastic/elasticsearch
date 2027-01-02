@@ -32,8 +32,15 @@ class TopNQueue extends PriorityQueue<TopNRow> implements Accountable, Releasabl
      * Track memory usage in the breaker then build the {@link TopNQueue}.
      */
     static TopNQueue build(CircuitBreaker breaker, int topCount) {
-        breaker.addEstimateBytesAndMaybeBreak(sizeOf(topCount), "esql engine topn");
-        return new TopNQueue(breaker, topCount);
+        long bytes = sizeOf(topCount);
+        breaker.addEstimateBytesAndMaybeBreak(bytes, "esql engine topn");
+        try {
+            return new TopNQueue(breaker, topCount);
+        } catch (RuntimeException e) {
+            // a count the queue cannot hold, as one past the largest array: the charge goes back with the failure
+            breaker.addWithoutBreaking(-bytes);
+            throw e;
+        }
     }
 
     private TopNQueue(CircuitBreaker breaker, int topCount) {
@@ -80,6 +87,23 @@ class TopNQueue extends PriorityQueue<TopNRow> implements Accountable, Releasabl
                 target.add(row.keys.bytesRefView());
             }
         }
+    }
+
+    /**
+     * The row in slot {@code i} of the heap, from 1 to {@link #size()}: for a caller that walks the heap to replace
+     * rows as it goes, which the iterator does not let it.
+     */
+    TopNRow slot(int i) {
+        return (TopNRow) getHeapArray()[i];
+    }
+
+    /**
+     * Puts {@code row} into slot {@code i} of the heap in place of a row with the same keys, so the heap's order holds;
+     * the replaced row is the caller's to drop.
+     */
+    void replaceSlot(int i, TopNRow row) {
+        assert slot(i).compareTo(row) == 0 : "the replacement sorts differently";
+        getHeapArray()[i] = row;
     }
 
     /**

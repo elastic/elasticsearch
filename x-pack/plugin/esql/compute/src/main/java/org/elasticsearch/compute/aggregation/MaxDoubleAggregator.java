@@ -13,7 +13,7 @@ import org.elasticsearch.compute.ann.IntermediateState;
 import org.elasticsearch.compute.data.DoubleVector;
 
 @Aggregator({ @IntermediateState(name = "max", type = "DOUBLE"), @IntermediateState(name = "seen", type = "BOOLEAN") })
-@GroupingAggregator(supportsPartitioning = true)
+@GroupingAggregator(supportsPartitioning = true, boundedState = true)
 class MaxDoubleAggregator {
 
     public static double init() {

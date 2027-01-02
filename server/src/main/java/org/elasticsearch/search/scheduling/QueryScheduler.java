@@ -1078,9 +1078,12 @@ public final class QueryScheduler {
         }
 
         /**
-         * The bytes the query holds on this node.
+         * The bytes the query holds on this node: one read of the count its breaker keeps, without a lock and without
+         * looking the query up, for a caller that asks often, as an operator does at every page. A charge or a release
+         * another thread is making may not be in it yet, so a caller must be able to decide on a figure that is one
+         * such step old.
          */
-        long memoryBytes() {
+        public long memoryBytes() {
             return breaker.usedBytes();
         }
 

@@ -13,7 +13,7 @@ import org.elasticsearch.compute.ann.IntermediateState;
 import org.elasticsearch.compute.data.LongVector;
 
 @Aggregator({ @IntermediateState(name = "min", type = "LONG"), @IntermediateState(name = "seen", type = "BOOLEAN") })
-@GroupingAggregator(supportsPartitioning = true)
+@GroupingAggregator(supportsPartitioning = true, boundedState = true)
 class MinLongAggregator {
 
     public static long init() {

@@ -16,6 +16,7 @@ import org.elasticsearch.indices.breaker.AllCircuitBreakerStats;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.indices.breaker.CircuitBreakerStats;
 
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -26,7 +27,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * @see BlockFactory#newChildFactory(LocalCircuitBreaker)
  * @see Block#allowPassingToDifferentDriver()
  */
-public final class LocalCircuitBreaker implements CircuitBreaker, Releasable {
+public final class LocalCircuitBreaker implements DelegatingCircuitBreaker, Releasable {
     private final CircuitBreaker breaker;
     private final long overReservedBytes;
     private final long maxOverReservedBytes;
@@ -88,6 +89,24 @@ public final class LocalCircuitBreaker implements CircuitBreaker, Releasable {
         }
     }
 
+    /**
+     * Bytes handed to the breaker this one charges, or to one that keeps that breaker's account, are counted there
+     * already: they leave this breaker's books, which hold nothing but the reserve, and the usage of {@code to} stays as
+     * it is. The reserve takes none of them, as it would of a release: a driver hands bytes over when its query has
+     * no room left, and a reserve filled then would keep from the query the very bytes it was just refused.
+     */
+    @Override
+    public void handOver(long bytes, String fromLabel, CircuitBreaker to, String toLabel) {
+        assert assertSingleThread();
+        if (to == breaker || (breaker instanceof DelegatingCircuitBreaker delegating && delegating.sharesAccountWith(to))) {
+            if (Objects.equals(fromLabel, toLabel) == false) {
+                to.moveHeld(bytes, fromLabel, toLabel);
+            }
+            return;
+        }
+        DelegatingCircuitBreaker.super.handOver(bytes, fromLabel, to, toLabel);
+    }
+
     private void maybeReduceReservedBytes() {
         if (reservedBytes > maxOverReservedBytes) {
             breaker.addWithoutBreaking(maxOverReservedBytes - reservedBytes);
@@ -95,6 +114,7 @@ public final class LocalCircuitBreaker implements CircuitBreaker, Releasable {
         }
     }
 
+    @Override
     public CircuitBreaker parentBreaker() {
         return breaker;
     }

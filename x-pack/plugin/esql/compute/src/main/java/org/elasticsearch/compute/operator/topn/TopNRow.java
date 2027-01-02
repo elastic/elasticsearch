@@ -22,10 +22,10 @@ import java.util.Arrays;
  * A single row in a top-N operation. Stores encoded sort keys and values.
  * Implements {@link Comparable} and {@link #equals} comparing the sort keys.
  */
-final class TopNRow implements Accountable, Comparable<TopNRow>, Releasable {
+sealed class TopNRow implements Accountable, Comparable<TopNRow>, Releasable permits SpillableTopNRow {
     private static final long SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(TopNRow.class);
 
-    private final CircuitBreaker breaker;
+    final CircuitBreaker breaker;
 
     /**
      * The sort keys, encoded into bytes so we can sort by calling {@link Arrays#compareUnsigned}.
@@ -36,8 +36,9 @@ final class TopNRow implements Accountable, Comparable<TopNRow>, Releasable {
      * Values to reconstruct the row. When we reconstruct the row we read
      * from both the {@link #keys} and the {@link #values}. So this only contains
      * what is required to reconstruct the row that isn't already stored in {@link #keys}.
+     * Never null in a row of this class; a {@link SpillableTopNRow} hands its builder to a value segment.
      */
-    final BreakingBytesRefBuilder values;
+    BreakingBytesRefBuilder values;
 
     /**
      * Reference counter for the shard this row belongs to, used for rows containing a
@@ -62,6 +63,18 @@ final class TopNRow implements Accountable, Comparable<TopNRow>, Releasable {
                 close();
             }
         }
+    }
+
+    /**
+     * Takes over the builders, the shard reference and the breaker charge of {@code replaced}, which its owner drops
+     * without closing: how a row already in the heap becomes a {@link SpillableTopNRow}.
+     */
+    TopNRow(TopNRow replaced) {
+        this.breaker = replaced.breaker;
+        this.keys = replaced.keys;
+        this.values = replaced.values;
+        this.shardRefCounter = replaced.shardRefCounter;
+        this.contributed = replaced.contributed;
     }
 
     @Override

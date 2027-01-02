@@ -305,3 +305,83 @@ groups:
           eck: ga
           self: ga
           serverless: unavailable
+
+  - group: Spilling settings
+    id: esql-spill-settings
+    description: |
+      These settings take effect only when a spill store is installed. The `esql-spill-disk` module, bundled with {{es}}, provides one for local disk. A change to `esql.spill.enabled` or `esql.spill.query_budget` applies to the work a query starts on a node after the change, including later work of a query that is already running. A change to `esql.spill.disk.cap` applies immediately.
+    settings:
+      - setting: esql.spill.enabled
+        id: esql-spill-enabled
+        description: |
+          Sets whether {{esql}} operators write intermediate state to the spill store when a query's memory on a node reaches its budget. When `true`, grouped aggregations, `LIMIT ... BY`, `DEDUP`, `SORT` with a `LIMIT`, and `SORT` followed by `LIMIT ... BY` spill instead of failing the query. When `false`, a query that reaches the request circuit breaker's limit fails. A node reads this setting each time a query starts work on it, and one query can start work on a node several times, for example once for each group of shards the node processes in turn. Work that has started keeps the value it read: if spilling was enabled, it can still spill and reads its spilled data back after the setting is turned off, and if spilling was disabled, it never spills. Work that a running query starts after a change uses the new value, so that query can spill in some of its work and not in the rest. This is a dynamic cluster setting.
+        datatype: boolean
+        type: dynamic
+        default: false
+        applies_to:
+          stack: preview 9.7
+          ech: unavailable
+          ece: unavailable
+          eck: unavailable
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.spill.store
+        id: esql-spill-store
+        description: |
+          Sets the name of the spill store to use. The `esql-spill-disk` module provides the `disk` store. A node configured with a name no installed store answers to fails to start. This is a static node setting.
+        datatype: keyword
+        type: static
+        default: disk
+        applies_to:
+          stack: preview 9.7
+          ech: unavailable
+          ece: unavailable
+          eck: unavailable
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.spill.query_budget
+        id: esql-spill-query-budget
+        description: |
+          Sets the share of the request circuit breaker's limit, `indices.breaker.request.limit`, that one query may use on a node before its operators spill, as a percentage. With the default, two queries at their budget fit under the breaker together. The breaker remains the limit for all requests on the node, so more queries than that can still be stopped by it. An operator holding less than 16 MB of state never spills, unless the budget is less than 32 MB for each operator of the query that can spill on the node: then an operator can spill once it holds its even share of half the budget. This is a dynamic cluster setting.
+        type: dynamic
+        default: 50%
+        applies_to:
+          stack: preview 9.7
+          ech: unavailable
+          ece: unavailable
+          eck: unavailable
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.spill.disk.path
+        id: esql-spill-disk-path
+        description: |
+          Sets the directory the disk spill store writes to. The node writes into a subdirectory named after its node ID and deletes the spill files left there when it starts. The directory must not be a data path, a directory that contains one, or a symbolic link. This is a static node setting.
+        datatype: keyword
+        type: static
+        default: "`esql_spill` under the first data path"
+        important: |
+          Spilled data is not encrypted. Use a volume whose protection matches the data path's.
+        applies_to:
+          stack: preview 9.7
+          ech: unavailable
+          ece: unavailable
+          eck: unavailable
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.spill.disk.cap
+        id: esql-spill-disk-cap
+        description: |
+          Sets the most spilled data the node keeps at once, as an absolute size such as `50gb` or a percentage of the spill path's file system such as `10%`. A query whose spill would exceed it fails with an error naming this setting. Other queries are not affected. Lowering it below the bytes in use removes no spilled data, and queries can still read what they spilled. Until space is returned, every further spill is refused, and a running query that needs one fails. This is a dynamic cluster setting.
+        type: dynamic
+        default: 10%
+        applies_to:
+          stack: preview 9.7
+          ech: unavailable
+          ece: unavailable
+          eck: unavailable
+          self: ga
+          serverless: unavailable

@@ -1005,6 +1005,33 @@
         },
         "ram_used" : {
           "type" : "string"
+        },
+        "rows_spilled" : {
+          "type" : "integer"
+        },
+        "partitions_replayed" : {
+          "type" : "integer"
+        },
+        "spilled_bytes" : {
+          "type" : "integer"
+        },
+        "spilled" : {
+          "type" : "string"
+        },
+        "read_back_bytes" : {
+          "type" : "integer"
+        },
+        "read_back" : {
+          "type" : "string"
+        },
+        "spill_runs" : {
+          "type" : "integer"
+        },
+        "spill_nanos" : {
+          "type" : "integer"
+        },
+        "spill_time" : {
+          "type" : "string"
         }
       },
       "required" : [
@@ -1056,6 +1083,36 @@
         },
         "rows_emitted" : {
           "type" : "integer"
+        },
+        "rows_spilled" : {
+          "type" : "integer"
+        },
+        "partitions_replayed" : {
+          "type" : "integer"
+        },
+        "sorted_output_resident" : {
+          "type" : "boolean"
+        },
+        "spilled_bytes" : {
+          "type" : "integer"
+        },
+        "spilled" : {
+          "type" : "string"
+        },
+        "read_back_bytes" : {
+          "type" : "integer"
+        },
+        "read_back" : {
+          "type" : "string"
+        },
+        "spill_runs" : {
+          "type" : "integer"
+        },
+        "spill_nanos" : {
+          "type" : "integer"
+        },
+        "spill_time" : {
+          "type" : "string"
         }
       },
       "required" : [
@@ -1108,6 +1165,27 @@
         "partitioning" : {
           "type" : "object",
           "properties" : {
+            "spilled_bytes" : {
+              "type" : "integer"
+            },
+            "spilled" : {
+              "type" : "string"
+            },
+            "read_back_bytes" : {
+              "type" : "integer"
+            },
+            "read_back" : {
+              "type" : "string"
+            },
+            "spill_runs" : {
+              "type" : "integer"
+            },
+            "spill_nanos" : {
+              "type" : "integer"
+            },
+            "spill_time" : {
+              "type" : "string"
+            },
             "add_input_nanos" : {
               "type" : "integer"
             },
@@ -1173,6 +1251,47 @@
             "inline_emit_rows",
             "inline_emit_nanos",
             "worker_tasks"
+          ],
+          "additionalProperties" : false
+        },
+        "freeze" : {
+          "type" : "object",
+          "properties" : {
+            "spilled_bytes" : {
+              "type" : "integer"
+            },
+            "spilled" : {
+              "type" : "string"
+            },
+            "read_back_bytes" : {
+              "type" : "integer"
+            },
+            "read_back" : {
+              "type" : "string"
+            },
+            "spill_runs" : {
+              "type" : "integer"
+            },
+            "spill_nanos" : {
+              "type" : "integer"
+            },
+            "spill_time" : {
+              "type" : "string"
+            },
+            "groups_frozen" : {
+              "type" : "integer"
+            },
+            "rows_spilled" : {
+              "type" : "integer"
+            },
+            "partitions_replayed" : {
+              "type" : "integer"
+            }
+          },
+          "required" : [
+            "groups_frozen",
+            "rows_spilled",
+            "partitions_replayed"
           ],
           "additionalProperties" : false
         }
@@ -1686,6 +1805,33 @@
         },
         "min_competitive_updates" : {
           "type" : "integer"
+        },
+        "rows_spilled" : {
+          "type" : "integer"
+        },
+        "compactions" : {
+          "type" : "integer"
+        },
+        "spilled_bytes" : {
+          "type" : "integer"
+        },
+        "spilled" : {
+          "type" : "string"
+        },
+        "read_back_bytes" : {
+          "type" : "integer"
+        },
+        "read_back" : {
+          "type" : "string"
+        },
+        "spill_runs" : {
+          "type" : "integer"
+        },
+        "spill_nanos" : {
+          "type" : "integer"
+        },
+        "spill_time" : {
+          "type" : "string"
         }
       },
       "required" : [
@@ -2165,6 +2311,27 @@
         "partitioning" : {
           "type" : "object",
           "properties" : {
+            "spilled_bytes" : {
+              "type" : "integer"
+            },
+            "spilled" : {
+              "type" : "string"
+            },
+            "read_back_bytes" : {
+              "type" : "integer"
+            },
+            "read_back" : {
+              "type" : "string"
+            },
+            "spill_runs" : {
+              "type" : "integer"
+            },
+            "spill_nanos" : {
+              "type" : "integer"
+            },
+            "spill_time" : {
+              "type" : "string"
+            },
             "add_input_nanos" : {
               "type" : "integer"
             },
@@ -2251,6 +2418,56 @@
       },
       "required" : [
         "process_nanos_per_evaluator"
+      ],
+      "additionalProperties" : false
+    },
+    "OperatorExtraStatus_hashagg_freeze" : {
+      "type" : "object",
+      "properties" : {
+        "freeze" : {
+          "type" : "object",
+          "properties" : {
+            "spilled_bytes" : {
+              "type" : "integer"
+            },
+            "spilled" : {
+              "type" : "string"
+            },
+            "read_back_bytes" : {
+              "type" : "integer"
+            },
+            "read_back" : {
+              "type" : "string"
+            },
+            "spill_runs" : {
+              "type" : "integer"
+            },
+            "spill_nanos" : {
+              "type" : "integer"
+            },
+            "spill_time" : {
+              "type" : "string"
+            },
+            "groups_frozen" : {
+              "type" : "integer"
+            },
+            "rows_spilled" : {
+              "type" : "integer"
+            },
+            "partitions_replayed" : {
+              "type" : "integer"
+            }
+          },
+          "required" : [
+            "groups_frozen",
+            "rows_spilled",
+            "partitions_replayed"
+          ],
+          "additionalProperties" : false
+        }
+      },
+      "required" : [
+        "freeze"
       ],
       "additionalProperties" : false
     }

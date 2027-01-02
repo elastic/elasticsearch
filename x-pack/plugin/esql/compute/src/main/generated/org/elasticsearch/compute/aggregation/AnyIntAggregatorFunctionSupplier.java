@@ -40,6 +40,11 @@ public final class AnyIntAggregatorFunctionSupplier implements AggregatorFunctio
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return AnyIntAggregator.describe();
   }

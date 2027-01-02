@@ -41,6 +41,11 @@ public final class CountDistinctExactLongAggregatorFunctionSupplier implements A
   }
 
   @Override
+  public boolean groupingSupportsPartitioning(AggregatorMode mode) {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return "count_distinct_exact of longs";
   }

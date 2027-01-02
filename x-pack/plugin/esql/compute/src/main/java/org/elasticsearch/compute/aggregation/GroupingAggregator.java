@@ -25,6 +25,23 @@ public record GroupingAggregator(GroupingAggregatorFunction aggregatorFunction, 
         default boolean supportsTopAggregation() {
             return false;
         }
+
+        /**
+         * {@link GroupingAggregatorFunction#freezeEligible} of the function this builds, answered without building
+         * one, so that a planned aggregation knows before any operator exists whether it may ever freeze. False
+         * unless the factory knows better: an aggregation that is not told so does not freeze.
+         */
+        default boolean freezeEligible() {
+            return false;
+        }
+
+        /**
+         * {@link GroupingAggregatorFunction#supportPartitioning} of the function this builds, in the mode it builds
+         * it for, answered without building one. False unless the factory knows better.
+         */
+        default boolean supportsPartitioning() {
+            return false;
+        }
     }
 
     /**

@@ -92,8 +92,16 @@ public class FixedLongsSwissHashPartitionTests extends ESTestCase {
                             }
                             if (c2 > 0) {
                                 final int[] ids2 = new int[c2];
-                                dst.combinePartition(p2, p, ids2);
+                                // the second source comes back from its encoding, as a spilled partition does
+                                final int partition = p;
+                                final PartitionedHashTable.PartitionedHashKeys restored = PartitionedHashTestCase.roundTrip(
+                                    p2,
+                                    p,
+                                    in -> FixedLongsSwissHash.readPartitionKeys(in, partition, breaker)
+                                );
                                 p2.releasePartition(breaker, p);
+                                dst.combinePartition(restored, p, ids2);
+                                restored.releaseAll(breaker);
                                 assertThat(p2.keysInPartition(p), equalTo(c2));
                             }
                             mergedTotal += Math.toIntExact(dst.size());

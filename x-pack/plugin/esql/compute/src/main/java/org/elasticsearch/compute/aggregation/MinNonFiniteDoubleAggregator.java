@@ -20,7 +20,7 @@ import org.elasticsearch.compute.data.DoubleVector;
  * ordered values. Emptiness is still reported as {@code null} via the generated {@code seen} tracking.
  */
 @Aggregator({ @IntermediateState(name = "min", type = "DOUBLE"), @IntermediateState(name = "seen", type = "BOOLEAN") })
-@GroupingAggregator
+@GroupingAggregator(boundedState = true)
 class MinNonFiniteDoubleAggregator {
 
     public static double init() {

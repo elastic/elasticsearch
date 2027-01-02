@@ -27,7 +27,7 @@ import org.elasticsearch.core.Releasables;
         @IntermediateState(name = "unusedDeltas", type = "DOUBLE"),
         @IntermediateState(name = "seen", type = "BOOLEAN") }
 )
-@GroupingAggregator(supportsPartitioning = true)
+@GroupingAggregator(supportsPartitioning = true, boundedState = true)
 class LossySumDoubleAggregator {
 
     public static SumState initSingle() {

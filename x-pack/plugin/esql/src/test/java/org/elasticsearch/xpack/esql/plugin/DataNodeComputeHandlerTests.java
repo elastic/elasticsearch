@@ -112,6 +112,7 @@ import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.NodeFailure;
 import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.NodeListener;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.ConfigurationBuilder;
+import org.elasticsearch.xpack.esql.spill.SpillScopes;
 
 import java.io.IOException;
 import java.lang.ref.WeakReference;
@@ -1662,7 +1663,8 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
                     mock(PlannerSettings.Holder.class),
                     null,
                     null,
-                    null
+                    null,
+                    SpillScopes.disabled()
                 ),
                 null,
                 null,
@@ -1928,7 +1930,8 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
             mock(PlannerSettings.Holder.class),
             null,
             null,
-            null
+            null,
+            SpillScopes.disabled()
         );
         return new ComputeService(
             actionServices,

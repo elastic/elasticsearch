@@ -47,6 +47,11 @@ public final class StdDevIntAggregatorFunctionSupplier implements AggregatorFunc
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return "std_dev of ints";
   }

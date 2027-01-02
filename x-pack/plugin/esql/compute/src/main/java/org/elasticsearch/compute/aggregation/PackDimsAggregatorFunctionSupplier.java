@@ -34,6 +34,16 @@ public final class PackDimsAggregatorFunctionSupplier implements AggregatorFunct
     }
 
     @Override
+    public boolean groupingFreezeEligible() {
+        return true;
+    }
+
+    @Override
+    public boolean groupingSupportsPartitioning(AggregatorMode mode) {
+        return true;
+    }
+
+    @Override
     public String describe() {
         return "packed dimension values";
     }

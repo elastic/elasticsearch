@@ -31,6 +31,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.Modifier;
 import javax.lang.model.element.TypeElement;
@@ -89,6 +90,7 @@ public class GroupingAggregatorImplementer {
     private static final List<ClassName> GROUP_IDS_CLASSES = List.of(INT_ARRAY_BLOCK, INT_BIG_ARRAY_BLOCK, INT_VECTOR);
     private static final ClassName PARTITIONED_STATE = GROUPING_AGGREGATOR_FUNCTION.nestedClass("PartitionedState");
     private static final ClassName PARTITION_SPLITTER = GROUPING_AGGREGATOR_FUNCTION.nestedClass("PartitionSplitter");
+    private static final ClassName STREAM_INPUT = ClassName.get("org.elasticsearch.common.io.stream", "StreamInput");
 
     private final TypeElement declarationType;
     private final List<TypeMirror> warnExceptions;
@@ -111,7 +113,15 @@ public class GroupingAggregatorImplementer {
     private final boolean anyArgumentSupportsVectors;
     private final boolean processNulls;
     private final boolean supportsPartitioning;
+    /** Whether the per-group state is bounded: this alone makes the function freeze-eligible. */
+    private final boolean boundedState;
     private final boolean hasCombinePartition;
+    private final boolean hasReadPartition;
+    /**
+     * Whether partitions of this function's state can be written and read back: true when the declaration has a static
+     * {@code readPartition} or the grouping state has one. Families without a codec keep their partitions in memory.
+     */
+    private final boolean hasPartitionCodec;
     private final boolean hasEstimatedStateBytes;
     /**
      * True when partition values are {@code BytesRefSequence} and must be merged via
@@ -128,9 +138,11 @@ public class GroupingAggregatorImplementer {
         IntermediateState[] interStateAnno,
         List<TypeMirror> warnExceptions,
         boolean processNulls,
-        boolean supportsPartitioning
+        boolean supportsPartitioning,
+        boolean boundedState
     ) {
         this.declarationType = declarationType;
+        this.boundedState = boundedState;
         this.warnExceptions = warnExceptions;
 
         this.init = requireStaticMethod(
@@ -199,6 +211,17 @@ public class GroupingAggregatorImplementer {
                 requireType(TypeName.INT)
             )
         ) != null;
+        this.hasReadPartition = optionalStaticMethod(
+            declarationType,
+            requireType(PARTITIONED_STATE),
+            requireName("readPartition"),
+            requireArgs(requireType(STREAM_INPUT), requireType(TypeName.INT), requireType(CIRCUIT_BREAKER))
+        ) != null;
+        this.hasPartitionCodec = supportsPartitioning
+            && (hasReadPartition
+                || elements.getAllMembers(elements.getTypeElement(aggState.type().toString()))
+                    .stream()
+                    .anyMatch(e -> e.getKind() == ElementKind.METHOD && e.getSimpleName().contentEquals("readPartition")));
         this.hasEstimatedStateBytes = optionalStaticMethod(
             declarationType,
             requireType(TypeName.LONG),
@@ -254,6 +277,14 @@ public class GroupingAggregatorImplementer {
 
     List<Parameter> createParameters() {
         return createParameters;
+    }
+
+    boolean boundedState() {
+        return boundedState;
+    }
+
+    boolean supportsPartitioning() {
+        return supportsPartitioning;
     }
 
     boolean hasWarningsObject() {
@@ -328,6 +359,13 @@ public class GroupingAggregatorImplementer {
             if (hasEstimatedStateBytes) {
                 builder.addMethod(estimatedStateBytesForPartitioning());
             }
+            if (hasPartitionCodec) {
+                builder.addMethod(supportsPartitionCodec());
+                builder.addMethod(readPartition());
+            }
+        }
+        if (boundedState) {
+            builder.addMethod(freezeEligible());
         }
         builder.addMethod(toStringMethod());
         builder.addMethod(close());
@@ -946,6 +984,19 @@ public class GroupingAggregatorImplementer {
             .build();
     }
 
+    /**
+     * Emitted for a declaration with a bounded state that does not partition; one that partitions is eligible through
+     * the interface's default.
+     */
+    private MethodSpec freezeEligible() {
+        return MethodSpec.methodBuilder("freezeEligible")
+            .addAnnotation(Override.class)
+            .addModifiers(Modifier.PUBLIC)
+            .returns(TypeName.BOOLEAN)
+            .addStatement("return true")
+            .build();
+    }
+
     private MethodSpec createPartitioningSplitter() {
         return MethodSpec.methodBuilder("createPartitioningSplitter")
             .addAnnotation(Override.class)
@@ -972,6 +1023,36 @@ public class GroupingAggregatorImplementer {
             .returns(TypeName.LONG)
             .addStatement("return $T.estimatedStateBytesForPartitioning(state)", declarationType)
             .build();
+    }
+
+    private MethodSpec supportsPartitionCodec() {
+        return MethodSpec.methodBuilder("supportsPartitionCodec")
+            .addAnnotation(Override.class)
+            .addModifiers(Modifier.PUBLIC)
+            .returns(TypeName.BOOLEAN)
+            .addStatement("return true")
+            .build();
+    }
+
+    /**
+     * The declaration's static {@code readPartition} when it has one, the state's otherwise: the pair of the
+     * partitioned state's {@code writePartition}.
+     */
+    private MethodSpec readPartition() {
+        MethodSpec.Builder builder = MethodSpec.methodBuilder("readPartition")
+            .addAnnotation(Override.class)
+            .addModifiers(Modifier.PUBLIC)
+            .addParameter(STREAM_INPUT, "in")
+            .addParameter(TypeName.INT, "partition")
+            .addParameter(CIRCUIT_BREAKER, "breaker")
+            .addException(ClassName.get("java.io", "IOException"))
+            .returns(PARTITIONED_STATE);
+        if (hasReadPartition) {
+            builder.addStatement("return $T.readPartition(in, partition, breaker)", declarationType);
+        } else {
+            builder.addStatement("return state.readPartition(in, partition, breaker)");
+        }
+        return builder.build();
     }
 
     private MethodSpec combinePartition() {

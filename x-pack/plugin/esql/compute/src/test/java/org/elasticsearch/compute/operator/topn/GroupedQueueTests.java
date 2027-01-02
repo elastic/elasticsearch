@@ -27,6 +27,7 @@ import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 
 public class GroupedQueueTests extends ESTestCase {
@@ -55,6 +56,134 @@ public class GroupedQueueTests extends ESTestCase {
 
             addRows(queue, 1, 10, 20, 30);
             assertThat("RAM should grow with more groups", queue.ramBytesUsed(), greaterThan(oneGroupSize));
+        }
+    }
+
+    /**
+     * The sample reads sixteen rows however many are held, comes to what a walk comes to where the rows are alike, and
+     * reaches every group over its turns.
+     */
+    public void testSampledBytesReadsAFixedNumberOfRows() {
+        int topCount = between(1, 3);
+        int groups = between(GroupedQueue.SAMPLE_ROWS, 400);
+        int[] reads = new int[1];
+        Set<Long> read = new HashSet<>();
+        try (GroupedQueue queue = new GroupedQueue(breaker, bigArrays, topCount) {
+            @Override
+            TopNQueue queueOrNull(long groupId) {
+                reads[0]++;
+                read.add(groupId);
+                return super.queueOrNull(groupId);
+            }
+        }) {
+            for (int group = 0; group < groups; group++) {
+                for (int row = 0; row < topCount; row++) {
+                    addRow(queue, group, row);
+                }
+            }
+            long walked = queue.ramBytesUsed();
+            for (int turn = 0; turn < groups; turn++) {
+                reads[0] = 0;
+                long sampled = queue.sampledBytes(groups, turn);
+                assertThat(reads[0], equalTo(GroupedQueue.SAMPLE_ROWS));
+                // but for the queue's own few bytes and a byte per group the mean may lose
+                assertThat(sampled, lessThanOrEqualTo(walked));
+                assertThat(sampled, greaterThan(walked - 1024));
+            }
+            assertThat("every group came up, the last ones of a count the sample does not divide too", read.size(), equalTo(groups));
+        }
+    }
+
+    /**
+     * A row that grows in place is seen wherever it is: in the last groups of a count the sample does not divide, in
+     * any row of its queue, among groups that have no queue or an empty one, with a single group, and with fewer rows
+     * than the sample reads. Each row in turn grows, and the samples of the turns in which every group has come up
+     * once for each of its rows add up to more than before.
+     */
+    public void testSampledBytesSeesEveryRowOfEveryGroup() {
+        for (int groups : new int[] { 1, 5, GroupedQueue.SAMPLE_ROWS, 17, 31, 32, 48 }) {
+            for (int topCount : new int[] { 1, 2, 4 }) {
+                try (GroupedQueue queue = new GroupedQueue(breaker, bigArrays, topCount)) {
+                    for (int group = 0; group < groups; group++) {
+                        if (group < groups - 1 && randomInt(9) == 0) {
+                            // no queue
+                            continue;
+                        }
+                        queue.getOrCreateQueue(group);
+                        // the last group's queue is full; of the others some are empty
+                        int rows = group == groups - 1 ? topCount : between(0, topCount);
+                        for (int row = 0; row < rows; row++) {
+                            addRow(queue, group, row);
+                        }
+                    }
+                    int turns = groups * topCount;
+                    long seen = sampledOverTurns(queue, groups, turns);
+                    for (int group = 0; group < groups; group++) {
+                        TopNQueue rows = queue.queueOrNull(group);
+                        for (int slot = 1; rows != null && slot <= rows.size(); slot++) {
+                            rows.slot(slot).values.grow(1024);
+                            long now = sampledOverTurns(queue, groups, turns);
+                            assertThat(
+                                "row [" + slot + "] of group [" + group + "] of [" + groups + "], top [" + topCount + "]",
+                                now,
+                                greaterThan(seen)
+                            );
+                            seen = now;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static long sampledOverTurns(GroupedQueue queue, int groups, int turns) {
+        long sum = 0;
+        for (int turn = 0; turn < turns; turn++) {
+            sum += queue.sampledBytes(groups, turn);
+        }
+        return sum;
+    }
+
+    /**
+     * With fewer groups than rows to sample every group is read, with its share of the rows.
+     */
+    public void testSampledBytesOfAFewGroups() {
+        int topCount = between(4, 8);
+        int groups = between(1, 3);
+        try (GroupedQueue queue = new GroupedQueue(breaker, bigArrays, topCount)) {
+            for (int group = 0; group < groups; group++) {
+                for (int row = 0; row < topCount; row++) {
+                    addRow(queue, group, row);
+                }
+            }
+            long walked = queue.ramBytesUsed();
+            for (int turn = 0; turn < 2 * topCount; turn++) {
+                long sampled = queue.sampledBytes(groups, turn);
+                assertThat(sampled, lessThanOrEqualTo(walked));
+                assertThat(sampled, greaterThan(walked - 1024));
+            }
+        }
+    }
+
+    /**
+     * A group that holds much more than the others: the turn that reads it takes it for a sixteenth of the groups, the
+     * turn that does not misses it, and both turns come.
+     */
+    public void testSampledBytesOfAGroupUnlikeTheRest() {
+        int groups = 2 * GroupedQueue.SAMPLE_ROWS;
+        try (GroupedQueue queue = new GroupedQueue(breaker, bigArrays, 1)) {
+            for (int group = 0; group < groups; group++) {
+                addRow(queue, group, group);
+            }
+            long alike = queue.sampledBytes(groups, 0);
+            assertThat(queue.sampledBytes(groups, 1), equalTo(alike));
+            TopNRow wide = queue.queueOrNull(between(0, groups - 1)).slot(1);
+            wide.values.grow(16 * 1024);
+            long walked = queue.ramBytesUsed();
+            long low = Math.min(queue.sampledBytes(groups, 0), queue.sampledBytes(groups, 1));
+            long high = Math.max(queue.sampledBytes(groups, 0), queue.sampledBytes(groups, 1));
+            assertThat("the turn that misses the group", low, equalTo(alike));
+            assertThat("the turn that reads the group", high, greaterThan(walked));
         }
     }
 

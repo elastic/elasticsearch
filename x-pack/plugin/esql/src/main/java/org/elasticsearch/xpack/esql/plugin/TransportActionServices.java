@@ -23,6 +23,7 @@ import org.elasticsearch.usage.UsageService;
 import org.elasticsearch.useragent.api.UserAgentParserRegistry;
 import org.elasticsearch.xpack.esql.inference.InferenceService;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
+import org.elasticsearch.xpack.esql.spill.SpillScopes;
 
 public record TransportActionServices(
     Client client,
@@ -40,5 +41,6 @@ public record TransportActionServices(
     PlannerSettings.Holder plannerSettings,
     CrossProjectModeDecider crossProjectModeDecider,
     BatchIndexingEnabled batchIndexingEnabled,
-    NamedWriteableRegistry namedWriteableRegistry
+    NamedWriteableRegistry namedWriteableRegistry,
+    SpillScopes spillScopes
 ) {}

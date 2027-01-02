@@ -19,6 +19,8 @@ import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.bytes.MixHash64;
 import org.elasticsearch.common.bytes.PagedBytesCursor;
+import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.BytesRefArray;
 import org.elasticsearch.common.util.BytesRefHashTable;
@@ -26,6 +28,7 @@ import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.PartitionedHashTable;
 import org.elasticsearch.core.Releasables;
 
+import java.io.IOException;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
@@ -324,6 +327,34 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
     }
 
     /**
+     * Builds a {@link BigCore} large enough to hold at least {@code minSize} entries, growing the capacity at least once.
+     * If building it fails, for example because the breaker trips, the capacity and the grow threshold are as they were
+     * and the current core is untouched, so the table keeps working.
+     */
+    private BigCore newBigCore(int minSize) {
+        final int oldCapacity = capacity;
+        final int oldMask = mask;
+        final int oldNextGrowSize = nextGrowSize;
+        final int oldGrowCount = growCount;
+        boolean success = false;
+        try {
+            do {
+                growTracking();
+            } while (nextGrowSize < minSize);
+            BigCore core = new BigCore();
+            success = true;
+            return core;
+        } finally {
+            if (success == false) {
+                capacity = oldCapacity;
+                mask = oldMask;
+                nextGrowSize = oldNextGrowSize;
+                growCount = oldGrowCount;
+            }
+        }
+    }
+
+    /**
      * Open addressed hash table the probes by triangle numbers. Empty
      * {@code id}s are encoded as {@code -1}. This hash table can't
      * grow, and is instead replaced by a {@link BigCore}.
@@ -464,15 +495,25 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
             return size == preSize + len;
         }
 
+        /**
+         * A body of its own, not a call of {@link #transitionToBigCore(int)}: this is what the add path calls where
+         * it rarely goes, and a method that only delegates is small enough for the JIT to inline even there, which
+         * changes the code of every add. With a body the add path has one call there, as it had before the restore.
+         */
         void transitionToBigCore() {
-            int oldCapacity = growTracking();
-            try {
-                bigCore = new BigCore();
-                rehash(oldCapacity);
-            } finally {
-                close();
-                smallCore = null;
-            }
+            // the small core is released only once the big core exists, so a failure leaves the table as it was
+            bigCore = newBigCore(0);
+            rehash(slots.length);
+            close();
+            smallCore = null;
+        }
+
+        void transitionToBigCore(int minSize) {
+            // the small core is released only once the big core exists, so a failure leaves the table as it was
+            bigCore = newBigCore(minSize);
+            rehash(slots.length);
+            close();
+            smallCore = null;
         }
 
         void clear() {
@@ -752,29 +793,21 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
             }
         }
 
+        /** A body of its own, for the reason given at {@link SmallCore#transitionToBigCore()}. */
         private void grow() {
-            int oldCapacity = growTracking();
-            try {
-                BigCore newBigCore = new BigCore();
-                rehash(oldCapacity, newBigCore);
-                bigCore = newBigCore;
-            } finally {
-                close();
-            }
+            // this core is released only once the new one exists, so a failure leaves the table as it was
+            BigCore newBigCore = newBigCore(0);
+            rehash(controlData.length - BYTE_VECTOR_LANES, newBigCore);
+            bigCore = newBigCore;
+            close();
         }
 
         void grow(int minSize) {
-            do {
-                growTracking();
-            } while (nextGrowSize < minSize);
-            int oldCapacity = controlData.length - BYTE_VECTOR_LANES;
-            try {
-                BigCore newBigCore = new BigCore();
-                rehash(oldCapacity, newBigCore);
-                bigCore = newBigCore;
-            } finally {
-                close();
-            }
+            // this core is released only once the new one exists, so a failure leaves the table as it was
+            BigCore newBigCore = newBigCore(minSize);
+            rehash(controlData.length - BYTE_VECTOR_LANES, newBigCore);
+            bigCore = newBigCore;
+            close();
         }
 
         /**
@@ -784,15 +817,20 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
             final BytesRef key = new BytesRef();
             final int preSize = size;
             if (preSize == 0) {
-                for (int i = 0; i < len; i++) {
-                    keys.get(i, key);
-                    final long hash64 = hash64(key);
-                    final int id = (int) bytesRefs.size();
-                    insert(hash(hash64), control(hash64), id);
-                    bytesRefs.append(key);
-                    ids[i] = id;
+                int i = 0;
+                try {
+                    for (; i < len; i++) {
+                        keys.get(i, key);
+                        final long hash64 = hash64(key);
+                        final int id = (int) bytesRefs.size();
+                        // the bytes go first: a key whose bytes could not be appended is not in the table
+                        bytesRefs.append(key);
+                        insert(hash(hash64), control(hash64), id);
+                        ids[i] = id;
+                    }
+                } finally {
+                    size = i;
                 }
-                size = len;
                 return true;
             }
             for (int i = 0; i < len; i++) {
@@ -809,15 +847,21 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
             key.bytes = data;
             final int preSize = size;
             if (preSize == 0) {
-                for (int id = 0; id < len; id++) {
-                    key.offset = offsets[id];
-                    key.length = offsets[id + 1] - offsets[id];
-                    final long hash64 = hash64(key);
-                    insert(hash(hash64), control(hash64), (int) bytesRefs.size());
-                    bytesRefs.append(key);
-                    ids[id] = id;
+                int id = 0;
+                try {
+                    for (; id < len; id++) {
+                        key.offset = offsets[id];
+                        key.length = offsets[id + 1] - offsets[id];
+                        final long hash64 = hash64(key);
+                        final int keyId = (int) bytesRefs.size();
+                        // the bytes go first: a key whose bytes could not be appended is not in the table
+                        bytesRefs.append(key);
+                        insert(hash(hash64), control(hash64), keyId);
+                        ids[id] = id;
+                    }
+                } finally {
+                    size = id;
                 }
-                size = len;
                 return true;
             }
             for (int i = 0; i < len; i++) {
@@ -836,14 +880,20 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
             key.length = fixedLength;
             final int preSize = size;
             if (preSize == 0) {
-                for (int id = 0; id < len; id++) {
-                    key.offset = id * fixedLength;
-                    final long hash64 = hash64(key);
-                    insert(hash(hash64), control(hash64), (int) bytesRefs.size());
-                    bytesRefs.append(key);
-                    ids[id] = id;
+                int id = 0;
+                try {
+                    for (; id < len; id++) {
+                        key.offset = id * fixedLength;
+                        final long hash64 = hash64(key);
+                        final int keyId = (int) bytesRefs.size();
+                        // the bytes go first: a key whose bytes could not be appended is not in the table
+                        bytesRefs.append(key);
+                        insert(hash(hash64), control(hash64), keyId);
+                        ids[id] = id;
+                    }
+                } finally {
+                    size = id;
                 }
-                size = len;
                 return true;
             }
             for (int i = 0; i < len; i++) {
@@ -962,10 +1012,8 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
         }
         if (nextGrowSize < minSize) {
             if (smallCore != null) {
-                smallCore.transitionToBigCore();
-                if (nextGrowSize < minSize) {
-                    bigCore.grow(minSize);
-                }
+                // one step, so a failure leaves the table as it was
+                smallCore.transitionToBigCore(minSize);
             } else {
                 bigCore.grow(minSize);
             }
@@ -1102,6 +1150,22 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
             short[] positions,
             int[] fills
         );
+
+        /**
+         * One partition in the flat form, which both forms write and the reader rebuilds: the fixed length or -1, the
+         * count, the bytes, and the offsets when the length varies.
+         */
+        static void writeFlat(StreamOutput out, int fixedLength, int count, byte[] data, int dataUsed, int[] offsets) throws IOException {
+            out.writeVInt(fixedLength + 1);
+            out.writeVInt(count);
+            out.writeVInt(dataUsed);
+            out.writeBytes(data, 0, dataUsed);
+            if (fixedLength < 0) {
+                for (int i = 0; i <= count; i++) {
+                    out.writeVInt(offsets[i]);
+                }
+            }
+        }
     }
 
     static final class FlatBytesRefPartitionedHashKeys extends BytesRefPartitionedHashKeys {
@@ -1109,6 +1173,24 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
         final int[] partitionDataUsed;
         byte[][] partitionData;
         int[][] partitionOffsets;
+
+        /**
+         * The keys of one partition read back from {@link #writePartition}; the other partitions are empty.
+         */
+        private FlatBytesRefPartitionedHashKeys(int partition, int fixedLength, byte[] data, int dataUsed, int[] offsets, int count) {
+            this.fixedLength = fixedLength;
+            partitionDataUsed = new int[NUM_PARTITIONS];
+            partitionDataUsed[partition] = dataUsed;
+            partitionData = new byte[NUM_PARTITIONS][];
+            partitionData[partition] = data;
+            if (fixedLength < 0) {
+                partitionOffsets = new int[NUM_PARTITIONS][];
+                partitionOffsets[partition] = offsets;
+            } else {
+                partitionOffsets = null;
+            }
+            partitionCounts[partition] = count;
+        }
 
         FlatBytesRefPartitionedHashKeys(CircuitBreaker breaker, int totalKeys, long totalKeyBytes, int fixedLength) {
             this.fixedLength = fixedLength;
@@ -1208,6 +1290,18 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
         }
 
         @Override
+        public void writePartition(int partition, StreamOutput out) throws IOException {
+            writeFlat(
+                out,
+                fixedLength,
+                partitionCounts[partition],
+                partitionData[partition],
+                partitionDataUsed[partition],
+                partitionOffsets == null ? null : partitionOffsets[partition]
+            );
+        }
+
+        @Override
         public void releaseAll(CircuitBreaker breaker) {
             long bytes = (long) NUM_PARTITIONS * Integer.BYTES;
             for (int p = 0; p < NUM_PARTITIONS; p++) {
@@ -1282,13 +1376,66 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
                 }
             }
         }
+
+        @Override
+        public void writePartition(int partition, StreamOutput out) throws IOException {
+            // the flat variable-length form: the reader rebuilds every partition that way
+            final BytesRefArray keys = partitionArrays[partition];
+            final int count = Math.toIntExact(keys.size());
+            final BytesRef scratch = new BytesRef();
+            final int[] offsets = new int[count + 1];
+            int total = 0;
+            for (int i = 0; i < count; i++) {
+                offsets[i] = total;
+                total += keys.get(i, scratch).length;
+            }
+            offsets[count] = total;
+            final byte[] data = new byte[total];
+            for (int i = 0; i < count; i++) {
+                keys.get(i, scratch);
+                System.arraycopy(scratch.bytes, scratch.offset, data, offsets[i], scratch.length);
+            }
+            writeFlat(out, -1, count, data, total, offsets);
+        }
+    }
+
+    /**
+     * Reads one partition's keys written by {@link PartitionedHashKeys#writePartition} by either form: a flat instance
+     * holding that partition alone, charged to {@code breaker} as a split's keys are, which {@link #combinePartition}
+     * takes as any other.
+     */
+    public static PartitionedHashKeys readPartitionKeys(StreamInput in, int partition, CircuitBreaker breaker) throws IOException {
+        final int fixedLength = in.readVInt() - 1;
+        final int count = in.readVInt();
+        final int dataUsed = in.readVInt();
+        final long bytes = (long) NUM_PARTITIONS * Integer.BYTES + dataUsed + (fixedLength < 0 ? (long) (count + 1) * Integer.BYTES : 0);
+        breaker.addEstimateBytesAndMaybeBreak(bytes, "BytesRefSwissHash#partition");
+        boolean success = false;
+        try {
+            final byte[] data = new byte[dataUsed];
+            in.readBytes(data, 0, dataUsed);
+            int[] offsets = null;
+            if (fixedLength < 0) {
+                offsets = new int[count + 1];
+                for (int i = 0; i <= count; i++) {
+                    offsets[i] = in.readVInt();
+                }
+            }
+            PartitionedHashKeys result = new FlatBytesRefPartitionedHashKeys(partition, fixedLength, data, dataUsed, offsets, count);
+            success = true;
+            return result;
+        } finally {
+            if (success == false) {
+                breaker.addWithoutBreaking(-bytes);
+            }
+        }
     }
 
     @Override
     public long ramBytesUsed() {
         long keys = smallCore != null
             ? (long) smallCore.slots.length * Long.BYTES + smallCore.controlData.length
-            : Arrays.stream(bigCore.idAndHashPages).mapToLong(b -> b.length).sum();
+            : bigCore.controlData.length + (long) bigCore.idAndHashPages.length * PageCacheRecycler.PAGE_SIZE_IN_BYTES;
         return BASE_RAM_BYTES_USED + bytesRefs.ramBytesUsed() + keys;
     }
 }

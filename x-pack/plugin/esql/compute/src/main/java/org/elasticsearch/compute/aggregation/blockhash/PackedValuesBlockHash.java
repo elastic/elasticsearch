@@ -11,6 +11,8 @@ import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.BitArray;
@@ -44,6 +46,7 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.swisshash.BytesRefSwissHash;
 import org.elasticsearch.swisshash.FixedLongsSwissHash;
 
+import java.io.IOException;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
@@ -79,7 +82,8 @@ import java.util.List;
  * <p>
  *     With {@code wholeMultivalues}, each position is one key and a multivalue is kept as a list. Positions without
  *     a multivalue pack as usual and keep the batch paths. A position with one sets a marker bit after the null bits
- *     and packs, for each column, its value count and then its values in block order.
+ *     and packs, for each column, its value count and then its values in block order. {@link #lookup} finds such a
+ *     position as that one key.
  * </p>
  */
 public final class PackedValuesBlockHash extends PartitionedBlockHash {
@@ -555,9 +559,6 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
         ByteSizeValue targetBlockSize,
         boolean multivaluesMiss
     ) {
-        if (wholeMultivalues) {
-            throw new UnsupportedOperationException("lookup isn't supported with whole multivalues");
-        }
         if (fixedLongsHash != null) {
             BreakingBytesRefBuilder scratch = new BreakingBytesRefBuilder(
                 resultFactory.breaker(),
@@ -625,7 +626,8 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
             boolean multivaluesMiss
         ) {
             this.multivaluedKeys = multivaluesMiss ? multivaluedKeys(page) : new Block[0];
-            boolean direct = multivaluedKeys.length > 0;
+            // Whole multivalues are read as they are in the block, as AddWork reads them.
+            boolean direct = wholeMultivalues || multivaluedKeys.length > 0;
             this.groups = specs.stream().map(s -> new Group(s, page, batchSize, direct)).toArray(Group[]::new);
             this.resultFactory = resultFactory;
             this.positionCount = page.getPositionCount();
@@ -658,6 +660,8 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                         skipValues(groups);
                     } else if (singleEntry) {
                         lookupSingleEntry(ords);
+                    } else if (wholeMultivalues) {
+                        lookupWholeEntry(ords);
                     } else {
                         lookupMultipleEntries(ords);
                     }
@@ -669,6 +673,35 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
 
         private void lookupSingleEntry(IntBlock.Builder ords) {
             fillBytesSv(groups, bytes);
+            long found = bytesRefHash.find(bytes.bytesRefView());
+            if (found < 0) {
+                ords.appendNull();
+            } else {
+                ords.appendInt(Math.toIntExact(found));
+            }
+        }
+
+        /**
+         * Looks up a position that holds a multivalue as the one key {@link AddWork} packs for it. The packing must stay
+         * the same as there.
+         */
+        private void lookupWholeEntry(IntBlock.Builder ords) {
+            int marker = groups.length;
+            bytes.bytes()[marker / 8] |= (byte) (1 << (marker % 8));
+            for (int g = 0; g < groups.length; g++) {
+                Group group = groups[g];
+                int start = bytes.length();
+                bytes.grow(start + Integer.BYTES);
+                INT_HANDLE.set(bytes.bytes(), start, group.valueCount);
+                bytes.setLength(start + Integer.BYTES);
+                for (int v = 0; v < group.valueCount; v++) {
+                    if (group.encoder.read(group.valueOffset + v, bytes) == 0) {
+                        assert group.valueCount == 1 : "null value in non-singleton list";
+                        bytes.bytes()[g / 8] |= (byte) (1 << (g % 8));
+                    }
+                }
+                group.valueOffset += group.valueCount;
+            }
             long found = bytesRefHash.find(bytes.bytesRefView());
             if (found < 0) {
                 ords.appendNull();
@@ -958,6 +991,11 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
         public void releaseAll(CircuitBreaker breaker) {
             delegate.releaseAll(breaker);
         }
+
+        @Override
+        public void writePartition(int partition, StreamOutput out) throws IOException {
+            delegate.writePartition(partition, out);
+        }
     }
 
     @Override
@@ -989,6 +1027,34 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
             return swiss.combinePartition(withSeenNull.delegate, partitionIndex, resultIds);
         }
         throw new UnsupportedOperationException(getClass().getSimpleName() + " doesn't support partitioning");
+    }
+
+    /**
+     * The bytes this holds on the breaker: the table, the key being built and the batch scratch. Doesn't walk the table,
+     * but for the id pages of one of fixed-width keys.
+     */
+    long ramBytesUsed() {
+        if (fixedLongsHash != null) {
+            return fixedLongsHash.ramBytesUsed() + fixedWork.usedBytes;
+        }
+        return bytesRefHash.ramBytesUsed() + bytes.ramBytesUsed() + (batchWork == null ? 0 : batchWork.usedBytes());
+    }
+
+    @Override
+    public void writePartitionKeys(PartitionedHashTable.PartitionedHashKeys keys, int partition, StreamOutput out) throws IOException {
+        PartitionedHashKeysWithSeenNull withSeenNull = (PartitionedHashKeysWithSeenNull) keys;
+        out.writeBoolean(withSeenNull.seenNull);
+        withSeenNull.delegate.writePartition(partition, out);
+    }
+
+    @Override
+    public PartitionedHashTable.PartitionedHashKeys readPartitionKeys(StreamInput in, int partition, CircuitBreaker breaker)
+        throws IOException {
+        boolean seenNull = in.readBoolean();
+        PartitionedHashKeys keys = fixedLongsHash != null
+            ? FixedLongsSwissHash.readPartitionKeys(in, partition, breaker)
+            : BytesRefSwissHash.readPartitionKeys(in, partition, breaker);
+        return new PartitionedHashKeysWithSeenNull(keys, seenNull);
     }
 
     @Override
@@ -1067,6 +1133,9 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
 
         /** Fixed encoded key length in bytes, or {@code -1} if rows have variable length. */
         int fixedKeyLength();
+
+        /** The bytes of scratch this holds on the breaker. */
+        long usedBytes();
     }
 
     private static final class FixedWidthBatchWork implements BatchWork {
@@ -1255,6 +1324,11 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
             } finally {
                 Releasables.closeExpectNoException(builders);
             }
+        }
+
+        @Override
+        public long usedBytes() {
+            return usedBytes;
         }
 
         @Override
@@ -2062,6 +2136,11 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
             } finally {
                 Releasables.closeExpectNoException(builders);
             }
+        }
+
+        @Override
+        public long usedBytes() {
+            return usedBytes;
         }
 
         @Override

@@ -41,6 +41,11 @@ public final class ValuesIntAggregatorFunctionSupplier implements AggregatorFunc
   }
 
   @Override
+  public boolean groupingSupportsPartitioning(AggregatorMode mode) {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return "values of ints";
   }

@@ -41,6 +41,11 @@ public final class ValuesLongAggregatorFunctionSupplier implements AggregatorFun
   }
 
   @Override
+  public boolean groupingSupportsPartitioning(AggregatorMode mode) {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return "values of longs";
   }

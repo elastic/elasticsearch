@@ -41,6 +41,11 @@ public final class CountDistinctExactBytesRefAggregatorFunctionSupplier implemen
   }
 
   @Override
+  public boolean groupingSupportsPartitioning(AggregatorMode mode) {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return "count_distinct_exact of bytes";
   }

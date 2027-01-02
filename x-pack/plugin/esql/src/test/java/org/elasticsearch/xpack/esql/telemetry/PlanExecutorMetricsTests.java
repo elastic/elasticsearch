@@ -89,6 +89,7 @@ import org.elasticsearch.xpack.esql.session.EsqlSession;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.session.Result;
 import org.elasticsearch.xpack.esql.session.Versioned;
+import org.elasticsearch.xpack.esql.spill.SpillScopes;
 import org.elasticsearch.xpack.esql.view.InMemoryViewService;
 import org.elasticsearch.xpack.esql.view.PutViewAction;
 import org.mockito.stubbing.Answer;
@@ -153,7 +154,8 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             new PlannerSettings.Holder(clusterService),
             cpsDecider,
             null,
-            null
+            null,
+            SpillScopes.disabled()
         );
     }
 

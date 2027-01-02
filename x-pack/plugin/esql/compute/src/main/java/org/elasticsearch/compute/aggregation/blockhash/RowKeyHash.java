@@ -7,14 +7,19 @@
 
 package org.elasticsearch.compute.aggregation.blockhash;
 
+import org.apache.lucene.util.Accountable;
+import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.IntArray;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.ReleasableIterator;
 import org.elasticsearch.core.Releasables;
 
 import java.util.ArrayList;
@@ -32,11 +37,17 @@ import java.util.List;
  *     created on the first one. The ids of both are mapped to one range. Otherwise the packed hash takes every row.
  * </p>
  */
-public final class RowKeyHash implements Releasable {
+public final class RowKeyHash implements Releasable, Accountable {
+    private static final long SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(RowKeyHash.class);
+
     /**
      * The number of group ids a hash hands back at once, as for {@code STATS ... BY}.
      */
     private static final int EMIT_BATCH_SIZE = Operator.TARGET_PAGE_SIZE / Long.SIZE;
+    /**
+     * The size of each block of ids a hash hands back to {@link #lookup}.
+     */
+    private static final ByteSizeValue LOOKUP_BLOCK_SIZE = ByteSizeValue.ofKb(64);
 
     private final BlockFactory blockFactory;
     private final List<BlockHash.GroupSpec> multivalueSpecs;
@@ -123,8 +134,19 @@ public final class RowKeyHash implements Releasable {
             return groupIds;
         }
         if (multivalues == null) {
-            multivalues = newMultivalues();
-            multivalueGroups = new GroupMap();
+            // both or neither: a hash without its groups would answer a lookup with its own ids
+            PackedValuesBlockHash hash = newMultivalues();
+            boolean success = false;
+            try {
+                multivalueGroups = new GroupMap();
+                success = true;
+            } finally {
+                if (success) {
+                    multivalues = hash;
+                } else {
+                    hash.close();
+                }
+            }
         }
         if (multivalued.length == groupIds.length) {
             // Every row holds a multivalue, so there's nothing to split.
@@ -173,6 +195,82 @@ public final class RowKeyHash implements Releasable {
         }
     }
 
+    /**
+     * The group of each row of {@code page} whose key was added before, and {@code -1} for every other row. Adds nothing,
+     * so neither the groups nor {@link #numKeys} change: for a caller that, from some point on, only needs to know which
+     * rows belong to the groups it already has. Allocates per page, not per row.
+     */
+    public int[] lookup(Page page) {
+        int[] groupIds = new int[page.getPositionCount()];
+        if (singleValues == null) {
+            find(multivalues, null, page, null, groupIds);
+            return groupIds;
+        }
+        Block keys = page.getBlock(singleKeyChannel);
+        int[] multivalued = multivaluedPositions(keys);
+        if (multivalued.length < groupIds.length) {
+            int[] singleValued = multivalued.length == 0 ? null : complement(multivalued, groupIds.length);
+            findKeys(singleValues, singleValueGroups, keys, singleValued, groupIds);
+        }
+        if (multivalued.length == 0) {
+            return groupIds;
+        }
+        if (multivalues == null) {
+            // No multivalue was ever added, so none of these rows has a group.
+            for (int p : multivalued) {
+                groupIds[p] = -1;
+            }
+        } else {
+            findKeys(multivalues, multivalueGroups, keys, multivalued.length == groupIds.length ? null : multivalued, groupIds);
+        }
+        return groupIds;
+    }
+
+    /**
+     * Looks up the rows {@code positions} of {@code keys} in {@code hash} and writes the group of each at its row in
+     * {@code groupIds}, {@code -1} if it has none.
+     * @param groups maps the ids of {@code hash} to groups, or {@code null} if its ids are the groups
+     * @param positions the rows to look up, or {@code null} for every row
+     */
+    private static void findKeys(BlockHash hash, @Nullable GroupMap groups, Block keys, @Nullable int[] positions, int[] groupIds) {
+        if (positions == null) {
+            keys.incRef();
+        }
+        Page page = new Page(positions == null ? keys : keys.filter(false, positions));
+        try {
+            find(hash, groups, page, positions, groupIds);
+        } finally {
+            page.releaseBlocks();
+        }
+    }
+
+    /**
+     * Looks up every row of {@code page} in {@code hash}, see {@link #findKeys}.
+     */
+    private static void find(BlockHash hash, @Nullable GroupMap groups, Page page, @Nullable int[] positions, int[] groupIds) {
+        int i = 0;
+        try (ReleasableIterator<IntBlock> lookup = hash.lookup(page, LOOKUP_BLOCK_SIZE)) {
+            while (lookup.hasNext()) {
+                try (IntBlock ids = lookup.next()) {
+                    for (int p = 0; p < ids.getPositionCount(); p++) {
+                        int group = -1;
+                        if (ids.isNull(p) == false) {
+                            // These rows hold one key each: at most one value per column, or a whole multivalue.
+                            assert ids.getValueCount(p) == 1 : "expected one id per row but got [" + ids.getValueCount(p) + "]";
+                            int id = ids.getInt(ids.getFirstValueIndex(p));
+                            group = groups == null ? id : groups.find(id);
+                        }
+                        groupIds[positions == null ? i : positions[i]] = group;
+                        i++;
+                    }
+                }
+            }
+        }
+        if (i != page.getPositionCount()) {
+            throw new IllegalStateException("looked up [" + i + "] rows of [" + page.getPositionCount() + "] in " + hash);
+        }
+    }
+
     private static int[] multivaluedPositions(Block keys) {
         if (keys.mayHaveMultivaluedFields() == false) {
             return new int[0];
@@ -211,6 +309,38 @@ public final class RowKeyHash implements Releasable {
         return groupCount;
     }
 
+    /**
+     * The bytes the hashes and group maps hold on the breaker. Doesn't walk the tables, so it's cheap enough for a status.
+     */
+    @Override
+    public long ramBytesUsed() {
+        long size = SHALLOW_SIZE;
+        if (singleValues != null) {
+            size += tableBytes(singleValues) + singleValueGroups.groups.ramBytesUsed();
+        }
+        if (multivalues != null) {
+            size += multivalues.ramBytesUsed();
+        }
+        if (multivalueGroups != null) {
+            size += multivalueGroups.groups.ramBytesUsed();
+        }
+        return size;
+    }
+
+    /**
+     * The table of a hash {@link BlockHash#build} picks for a single key with a specialized hash.
+     */
+    private static long tableBytes(BlockHash hash) {
+        return switch (hash) {
+            case LongBlockHash h -> h.hash.ramBytesUsed();
+            case IntBlockHash h -> h.hash.ramBytesUsed();
+            case BytesRefBlockHash h -> h.hash.ramBytesUsed();
+            // Its three ids need no table.
+            case BooleanBlockHash h -> 0;
+            default -> throw new IllegalStateException("unexpected hash [" + hash + "]");
+        };
+    }
+
     @Override
     public void close() {
         Releasables.close(singleValues, singleValueGroups, multivalues, multivalueGroups);
@@ -230,6 +360,14 @@ public final class RowKeyHash implements Releasable {
          * Entries up to here are set: a group, or {@code -1} for an id not seen yet.
          */
         private long size;
+
+        /**
+         * The group of {@code id}, or {@code -1} if it was never seen. Adds nothing. A hash can hand back an id it has
+         * no key for, like the id it reserves for {@code null}, and this is where that id finds no group.
+         */
+        int find(int id) {
+            return id < size ? groups.get(id) : -1;
+        }
 
         int group(int id) {
             if (id >= size) {

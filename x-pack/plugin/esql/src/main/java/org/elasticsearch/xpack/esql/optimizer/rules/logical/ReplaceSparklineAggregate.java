@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Sparkline;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.ToPartial;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Top;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.parser.ParserUtils;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
@@ -58,7 +59,7 @@ import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.dateTimeTo
  *     BY host, $$timestamp = BUCKET(@timestamp, 10, "2024-01-01", "2024-02-01")
  *
  *     -- Phase 2: gather sorted (key, value) arrays per outer group
- *     STATS s          = TOP(s, 100, "asc", $$timestamp),
+ *     STATS s          = TOP(COALESCE(s, 0), 100, "asc", $$timestamp),
  *           $$timestamp = TOP($$timestamp, 100, "asc"),
  *           count         = FROM_PARTIAL($$count, COUNT(*))
  *     BY host
@@ -224,6 +225,19 @@ public class ReplaceSparklineAggregate extends OptimizerRules.ParameterizedOptim
         return new FirstPhaseAggregateData(phase1Plan, sparklineValueAliases, toPartialAliases, originalAggFuncs, dateBucketAttr);
     }
 
+    private static Literal zeroLiteral(Source source, DataType type) {
+        if (type == DataType.INTEGER) {
+            return new Literal(source, 0, type);
+        } else if (type == DataType.LONG) {
+            return new Literal(source, 0L, type);
+        } else if (type == DataType.DOUBLE) {
+            return new Literal(source, 0.0, type);
+        } else if (type == DataType.FLOAT) {
+            return new Literal(source, 0.0f, type);
+        }
+        throw new IllegalArgumentException("unsupported sparkline value type [" + type + "]");
+    }
+
     // Builds the second phase aggregate STATS sparklineTops..., topKeys, fromPartials... BY groupings
     private SecondPhaseAggregateData buildSecondPhaseAggregate(
         Source source,
@@ -240,7 +254,20 @@ public class ReplaceSparklineAggregate extends OptimizerRules.ParameterizedOptim
         List<Alias> topValuesAliases = new ArrayList<>();
         for (int i = 0; i < firstPhase.sparklineValueAliases().size(); i++) {
             Attribute sparklineValueAttribute = firstPhase.sparklineValueAliases().get(i).toAttribute();
-            Top topValuesAggregate = new Top(source, dateBucketAttribute, limit, order, sparklineValueAttribute);
+            // TOP skips rows whose output value is null, but the keys TOP does not,
+            // so a null inner-aggregate result would shorten the value array and
+            // misalign every later value with its date key in the operator.
+            // Coalescing nulls to zero keeps both arrays the same length; the
+            // operator fills empty buckets with zero anyway.
+            Expression topOutput = sparklineValueAttribute;
+            if (sparklineValueAttribute.dataType().isNumeric()) {
+                topOutput = new Coalesce(
+                    source,
+                    sparklineValueAttribute,
+                    List.of(zeroLiteral(source, sparklineValueAttribute.dataType()))
+                );
+            }
+            Top topValuesAggregate = new Top(source, dateBucketAttribute, limit, order, topOutput);
             Alias topValuesAlias = new Alias(
                 source,
                 sparklineValueAttribute.name(),

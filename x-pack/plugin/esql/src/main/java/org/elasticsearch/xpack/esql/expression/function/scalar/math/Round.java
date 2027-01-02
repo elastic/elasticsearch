@@ -35,7 +35,6 @@ import org.elasticsearch.xpack.esql.expression.unit.UnitAware;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 
 import java.io.IOException;
-import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
 import java.util.function.BiFunction;
@@ -47,6 +46,7 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isTyp
 import static org.elasticsearch.xpack.esql.core.util.NumericUtils.unsignedLongAsNumber;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.bigIntegerToUnsignedLong;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.longToUnsignedLong;
+import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.unsignedLongToBigInteger;
 
 public class Round extends EsqlScalarFunction implements OptionalArgument, AnyNullIsNull, NonFiniteSupport, UnitAware.PreservesUnit {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(Expression.class, "Round", Round::new);
@@ -55,11 +55,16 @@ public class Round extends EsqlScalarFunction implements OptionalArgument, AnyNu
         .capabilities(
             // Fixes on function {@code ROUND} that avoid it throwing exceptions on runtime for unsigned long cases.
             "ul_fixes",
-            "int_overflow_warns"
+            "int_overflow_warns",
+            "negative_decimals_round_up",
+            "ul_no_false_overflow",
+            "precision_zero_is_identity"
         )
         .name("round");
 
     private static final BiFunction<Source, ExpressionEvaluator.Factory, ExpressionEvaluator.Factory> EVALUATOR_IDENTITY = (s, e) -> e;
+
+    private static final long TEN_POW_18 = 1_000_000_000_000_000_000L;
 
     private final Expression field, decimals;
 
@@ -174,7 +179,9 @@ public class Round extends EsqlScalarFunction implements OptionalArgument, AnyNu
         return Math.toIntExact(Maths.round(val, decimals));
     }
 
-    @Evaluator(extraName = "Long")
+    // rounding a long up at a negative precision can exceed Long.MAX_VALUE, which is reported the same
+    // way the unsigned_long path reports it: a warning and a null rather than a failed query
+    @Evaluator(extraName = "Long", warnExceptions = ArithmeticException.class)
     static long process(long val, long decimals) {
         return Maths.round(val, decimals);
     }
@@ -186,13 +193,12 @@ public class Round extends EsqlScalarFunction implements OptionalArgument, AnyNu
             return longToUnsignedLong(0, false);
         }
 
+        // Below 10^18 the rounded value always fits into a long. Above that it may only fit into an unsigned long.
         Number ul = unsignedLongAsNumber(val);
-        if (ul instanceof BigInteger bi) {
-            BigInteger rounded = Maths.round(bi, decimals);
-            return bigIntegerToUnsignedLong(rounded);
-        } else {
+        if (ul instanceof Long && ul.longValue() < TEN_POW_18) {
             return longToUnsignedLong(Maths.round(ul.longValue(), decimals), false);
         }
+        return bigIntegerToUnsignedLong(Maths.round(unsignedLongToBigInteger(val), decimals));
     }
 
     @Evaluator(extraName = "Double")

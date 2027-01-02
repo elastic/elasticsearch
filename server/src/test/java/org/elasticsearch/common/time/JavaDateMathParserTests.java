@@ -35,6 +35,14 @@ public class JavaDateMathParserTests extends ESTestCase {
     private final DateFormatter formatter = DateFormatter.forPattern("date_optional_time||epoch_millis");
     private final DateMathParser parser = formatter.toDateMathParser();
 
+    public void testParseMathOverflow() {
+        ElasticsearchParseException e = expectThrows(
+            ElasticsearchParseException.class,
+            () -> parser.parse("now+999999999y", () -> 0L, false, ZoneOffset.UTC)
+        );
+        assertThat(e.getMessage(), containsString("failed to parse date math [+999999999y]"));
+    }
+
     public void testRoundUpParserBasedOnList() {
         DateFormatter formatter = new JavaDateFormatter(
             "test",

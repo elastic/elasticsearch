@@ -340,7 +340,7 @@ public class BlockHashRunsTests extends ComputeTestCase {
         int[] keys = new int[64];
         Arrays.fill(keys, 0, 32, 1);
         Arrays.fill(keys, 32, 64, 2);
-        try (BlockHash hash = BlockHash.build(List.of(new BlockHash.GroupSpec(0, keyType)), blockFactory(), 8192, false)) {
+        try (BlockHash hash = BlockHash.build(List.of(new BlockHash.GroupSpec(0, keyType)), blockFactory(), 8192, false, true)) {
             Seen seen = add(hash, keys);
             assertThat(seen.how, equalTo("runs"));
             assertRuns(seen, new int[][] { { 0, 32, 1 }, { 32, 64, 2 } });

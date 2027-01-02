@@ -239,7 +239,7 @@ public class GroupableTypesTests extends AnalyzerTestCase {
                 continue;
             }
             ElementType elementType = PlannerUtils.toElementType(type);
-            BlockHash.build(List.of(new BlockHash.GroupSpec(0, elementType)), blockFactory, 16 * 1024, false).close();
+            BlockHash.build(List.of(new BlockHash.GroupSpec(0, elementType)), blockFactory, 16 * 1024, false, true).close();
         }
     }
 

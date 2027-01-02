@@ -318,7 +318,7 @@ public class GroupingEqualityTests extends ESTestCase {
                 }
             } else {
                 BlockHash hash = kind == BlockHashKind.SINGLE
-                    ? BlockHash.build(List.of(new BlockHash.GroupSpec(0, type)), blockFactory, 1024, false)
+                    ? BlockHash.build(List.of(new BlockHash.GroupSpec(0, type)), blockFactory, 1024, false, true)
                     : BlockHash.buildPackedValuesBlockHash(List.of(new BlockHash.GroupSpec(0, type)), blockFactory, 1024);
                 try {
                     Set<Integer> first = set(collect(hash, new Page(blocks[0]), false)[0]);
@@ -360,7 +360,7 @@ public class GroupingEqualityTests extends ESTestCase {
             return;
         }
         BlockHash hash = kind == BlockHashKind.SINGLE
-            ? BlockHash.build(List.of(new BlockHash.GroupSpec(0, type)), blockFactory, 1024, false)
+            ? BlockHash.build(List.of(new BlockHash.GroupSpec(0, type)), blockFactory, 1024, false, true)
             : BlockHash.buildPackedValuesBlockHash(List.of(new BlockHash.GroupSpec(0, type)), blockFactory, 1024);
         try {
             int[][] first = collect(hash, new Page(original), false);
@@ -383,7 +383,7 @@ public class GroupingEqualityTests extends ESTestCase {
             }
         }
         BlockHash hash = kind == BlockHashKind.SINGLE
-            ? BlockHash.build(List.of(new BlockHash.GroupSpec(0, type)), blockFactory, 1024, false)
+            ? BlockHash.build(List.of(new BlockHash.GroupSpec(0, type)), blockFactory, 1024, false, true)
             : BlockHash.buildPackedValuesBlockHash(List.of(new BlockHash.GroupSpec(0, type)), blockFactory, 1024);
         try {
             int[][] first = collect(hash, new Page(original), false);
@@ -635,7 +635,7 @@ public class GroupingEqualityTests extends ESTestCase {
         assertFalse(sameGroup(DataType.DENSE_VECTOR, List.of(0.0f), List.of(-0.0f), BlockHashKind.ROW));
         expectThrows(
             IllegalArgumentException.class,
-            () -> BlockHash.build(List.of(new BlockHash.GroupSpec(0, ElementType.FLOAT)), blockFactory, 16, false).close()
+            () -> BlockHash.build(List.of(new BlockHash.GroupSpec(0, ElementType.FLOAT)), blockFactory, 16, false, true).close()
         );
     }
 
@@ -650,7 +650,7 @@ public class GroupingEqualityTests extends ESTestCase {
                 assertRoundTrip(
                     type.typeName() + " single",
                     input,
-                    BlockHash.build(List.of(new BlockHash.GroupSpec(0, elementType)), blockFactory, 1024, false)
+                    BlockHash.build(List.of(new BlockHash.GroupSpec(0, elementType)), blockFactory, 1024, false, true)
                 );
                 assertRoundTrip(
                     type.typeName() + " packed",
@@ -665,7 +665,7 @@ public class GroupingEqualityTests extends ESTestCase {
                 assertRoundTrip(
                     type.typeName() + " single",
                     input,
-                    BlockHash.build(List.of(new BlockHash.GroupSpec(0, elementType)), blockFactory, 1024, false)
+                    BlockHash.build(List.of(new BlockHash.GroupSpec(0, elementType)), blockFactory, 1024, false, true)
                 );
                 assertRoundTrip(
                     type.typeName() + " packed",
@@ -692,7 +692,7 @@ public class GroupingEqualityTests extends ESTestCase {
             )) {
                 try (Block block = multivalue(elementType)) {
                     BlockHash hash = kind == BlockHashKind.SINGLE
-                        ? BlockHash.build(List.of(new BlockHash.GroupSpec(0, elementType)), blockFactory, 1024, false)
+                        ? BlockHash.build(List.of(new BlockHash.GroupSpec(0, elementType)), blockFactory, 1024, false, true)
                         : BlockHash.buildPackedValuesBlockHash(List.of(new BlockHash.GroupSpec(0, elementType)), blockFactory, 1024);
                     assertRoundTrip(elementType + " " + kind, block, hash);
                 }
@@ -835,7 +835,7 @@ public class GroupingEqualityTests extends ESTestCase {
                 }
             }
             BlockHash hash = kind == BlockHashKind.SINGLE
-                ? BlockHash.build(List.of(new BlockHash.GroupSpec(0, elementType)), factory, 1024, false)
+                ? BlockHash.build(List.of(new BlockHash.GroupSpec(0, elementType)), factory, 1024, false, true)
                 : BlockHash.buildPackedValuesBlockHash(List.of(new BlockHash.GroupSpec(0, elementType)), factory, 1024);
             int[][] ids = collect(hash, new Page(block), true);
             assertThat(ids[0].length, equalTo(1));

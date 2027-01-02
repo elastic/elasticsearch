@@ -509,11 +509,6 @@ tests:
   - :x-pack:plugin:ilm:javaRestTest
   method: testResumingSearchableSnapshotFromPartialToFull
   issue: https://github.com/elastic/elasticsearch/issues/171853
-- class: org.elasticsearch.xpack.esql.action.IntoExternalSourceIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testWorkerLostAfterTheWriteWasSentFailsInto
-  issue: https://github.com/elastic/elasticsearch/issues/171921
 - class: org.elasticsearch.xpack.remotecluster.RemoteClusterSecurityEsqlFetchRcs2IT
   tasks:
   - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
@@ -522,3 +517,47 @@ tests:
   tasks:
   - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
   issue: https://github.com/elastic/elasticsearch/issues/171953
+- class: org.elasticsearch.xpack.esql.datasources.ExternalListingBoundsTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testPhase2FanOutPagedBoundsAndEarlyStopRefund
+  issue: https://github.com/elastic/elasticsearch/issues/171981
+- class: org.elasticsearch.xpack.esql.ccq.MultiClusterSpecStatsIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:multi-clusters:v9.0.8#csvSpecTests#oldToNew
+  method: test {csv-spec:stats.nestedExpressionMultipleParams}
+  issue: https://github.com/elastic/elasticsearch/issues/172009
+- class: org.elasticsearch.xpack.esql.ccq.MultiClusterSpecStatsPercentileIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:multi-clusters:v9.0.8#csvSpecTests#oldToNew
+  issue: https://github.com/elastic/elasticsearch/issues/172011
+- class: org.elasticsearch.xpack.ccr.CcrAliasesIT
+  tasks:
+  - :x-pack:plugin:ccr:internalClusterTest
+  method: testStress
+  issue: https://github.com/elastic/elasticsearch/issues/163486
+- class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardMixedOperationsIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testMixedOperationsDuringSplit
+  issue: https://github.com/elastic/elasticsearch/issues/172035
+- class: org.elasticsearch.xpack.esql.action.ExternalTopKBoundRelayIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testNullsFirstAndNullsLastPreserved
+  issue: https://github.com/elastic/elasticsearch/issues/172038
+- class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterEsqlOldCoordinatorSpecStatsIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.0.8#csvSpecTestsOldCoordinator
+  method: test {csv-spec:stats.nestedExpressionMultipleParams}
+  issue: https://github.com/elastic/elasticsearch/issues/172013
+- class: org.elasticsearch.xpack.logsdb.LogsdbIndexingRollingUpgradeIT
+  tasks:
+  - :x-pack:plugin:logsdb:qa:rolling-upgrade:v9.5.10#bwcTest
+  method: testIndexingLogsdb
+  issue: https://github.com/elastic/elasticsearch/issues/172044
+- class: org.elasticsearch.xpack.esql.plugin.EsqlSearchLoadIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testExternalCsvOnCoordinatorReportsSearchLoad
+  issue: https://github.com/elastic/elasticsearch/issues/172046

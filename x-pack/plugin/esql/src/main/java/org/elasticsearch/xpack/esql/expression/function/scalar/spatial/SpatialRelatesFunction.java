@@ -279,7 +279,11 @@ public abstract class SpatialRelatesFunction extends BinarySpatialFunction
                 builder.appendNull();
             } else {
                 final GeometryDocValueReader reader = asGeometryDocValueReader(coordinateEncoder, shapeIndexer, left, position);
-                builder.appendBoolean(geometryRelatesGeometry(reader, right));
+                if (reader == null) {
+                    builder.appendNull();
+                } else {
+                    builder.appendBoolean(geometryRelatesGeometry(reader, right));
+                }
             }
         }
 
@@ -289,8 +293,12 @@ public abstract class SpatialRelatesFunction extends BinarySpatialFunction
                 builder.appendNull();
             } else {
                 final GeometryDocValueReader reader = asGeometryDocValueReader(coordinateEncoder, shapeIndexer, left, position);
-                final Component2D component2D = asLuceneComponent2D(crsType, right, position);
-                builder.appendBoolean(geometryRelatesGeometry(reader, component2D));
+                if (reader == null) {
+                    builder.appendNull();
+                } else {
+                    final Component2D component2D = asLuceneComponent2D(crsType, right, position);
+                    builder.appendBoolean(geometryRelatesGeometry(reader, component2D));
+                }
             }
         }
 

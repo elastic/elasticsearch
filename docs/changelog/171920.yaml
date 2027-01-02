@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171920
+summary: No warnings for spatial relations on empty geometries
+type: bug

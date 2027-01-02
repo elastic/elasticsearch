@@ -78,7 +78,7 @@ For services that call out over HTTP, a request flows:
 
 ## Registry & system indices
 
-`registry/ModelRegistry` persists endpoint configurations and syncs them from cluster state for fast `getModel(inferenceId)` lookups. Three system indices:
+`registry/ModelRegistry` persists endpoint configurations in the `.inference` system index and resolves `getModel(inferenceId)` via a search request against `InferenceIndex.INDEX_PATTERN` (falling back to default configs). Three system indices:
 
 - `InferenceIndex` → `.inference` — endpoint configs (service, task_type, service_settings, task_settings, chunking_settings). Root mappings are strict; the settings sub-objects are `dynamic:false` to allow service-specific fields.
 - `InferenceSecretsIndex` → `.inference-secrets` — credentials, kept in a **separate index** from config so secrets can be secured/backed-up independently.

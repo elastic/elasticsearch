@@ -17,8 +17,10 @@ import org.elasticsearch.geometry.utils.WellKnownText;
 
 import java.io.IOException;
 import java.text.ParseException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.Supplier;
 
 public class PolygonTests extends BaseGeometryTestCase<Polygon> {
     @Override
@@ -192,6 +194,24 @@ public class PolygonTests extends BaseGeometryTestCase<Polygon> {
 
     @Override
     protected Polygon mutateInstance(Polygon instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        LinearRing shell = instance.getPolygon();
+        List<LinearRing> holes = new ArrayList<>();
+        for (int i = 0; i < instance.getNumberOfHoles(); i++) {
+            holes.add(instance.getHole(i));
+        }
+        // the shell and the holes must have the same number of dimensions
+        Supplier<LinearRing> randomRing = () -> GeometryTestUtils.randomPolygon(instance.hasZ()).getPolygon();
+        switch (between(0, 1)) {
+            case 0 -> shell = randomValueOtherThan(shell, randomRing);
+            case 1 -> {
+                if (holes.isEmpty() || randomBoolean()) {
+                    holes.add(randomRing.get());
+                } else {
+                    holes.remove(between(0, holes.size() - 1));
+                }
+            }
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return new Polygon(shell, holes);
     }
 }

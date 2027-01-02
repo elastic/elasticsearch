@@ -17,7 +17,10 @@ import org.elasticsearch.test.AbstractWireTestCase;
 
 import java.io.IOException;
 import java.text.ParseException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 abstract class BaseGeometryTestCase<T extends Geometry> extends AbstractWireTestCase<T> {
 
@@ -43,6 +46,23 @@ abstract class BaseGeometryTestCase<T extends Geometry> extends AbstractWireTest
         } catch (ParseException e) {
             throw new ElasticsearchException(e);
         }
+    }
+
+    /**
+     * Returns the shapes of the given collection with a single shape replaced, added or removed.
+     */
+    protected static <G extends Geometry> List<G> mutateShapes(GeometryCollection<G> collection, Supplier<G> randomShape) {
+        List<G> shapes = new ArrayList<>();
+        collection.forEach(shapes::add);
+        int i = between(0, shapes.size() - 1);
+        // a collection cannot be empty, so only remove a shape if there is another one left
+        switch (between(0, shapes.size() > 1 ? 2 : 1)) {
+            case 0 -> shapes.set(i, randomValueOtherThan(shapes.get(i), randomShape));
+            case 1 -> shapes.add(randomShape.get());
+            case 2 -> shapes.remove(i);
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return shapes;
     }
 
     public void testVisitor() {

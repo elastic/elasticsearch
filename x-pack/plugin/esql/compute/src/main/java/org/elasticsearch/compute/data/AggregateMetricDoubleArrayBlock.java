@@ -262,6 +262,17 @@ public final class AggregateMetricDoubleArrayBlock extends AbstractBlockRefCount
         }
     }
 
+    @Override
+    public void writeValuesTo(StreamOutput out) throws IOException {
+        if (out.getTransportVersion().supports(WRITE_TYPED_BLOCK) == false) {
+            writeTo(out);
+            return;
+        }
+        for (Block block : List.of(minBlock, maxBlock, sumBlock, countBlock)) {
+            Block.writeTypedBlock(block, out, true);
+        }
+    }
+
     private Block replaceConstantNullBlock(Block block, IntFunction<Builder> builderProducer) {
         if (block instanceof ConstantNullBlock) {
             try (var builder = builderProducer.apply(block.getPositionCount())) {

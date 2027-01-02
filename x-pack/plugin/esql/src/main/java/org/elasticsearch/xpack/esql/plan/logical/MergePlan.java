@@ -235,9 +235,10 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
     ) {
         // Several branches may hold different nested fields under one name
         boolean keepNestedFields = branches.size() == 1;
+        List<Attribute> converted = Expressions.toReferenceAttributesPreservingIds(mergedColumns, existingOutput, keepNestedFields);
         return withScoreAttributeFromChildren(
             branches,
-            Expressions.toReferenceAttributesPreservingIds(mergedColumns, existingOutput, keepNestedFields)
+            keepNestedFields ? converted : Expressions.keepExistingNestedFields(converted, existingOutput)
         );
     }
 

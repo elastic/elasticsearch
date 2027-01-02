@@ -7,8 +7,12 @@
 
 package org.elasticsearch.xpack.esql.core.type;
 
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
 
+import java.io.IOException;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -25,11 +29,14 @@ import java.util.TreeMap;
  * The fields of the nested objects are resolved as the fields of an index are, so a field the indices map with different types is
  * a type conflict, and a nested object inside this one is a field of this class with its own children.
  * <p>
- * It is written as the {@link EsField} it extends: a plan read back from the wire has that field, without the nested fields. They
- * are only for the analysis on the coordinator, which replaces this field with a plain one before the plan is sent, see
- * {@code CollectionColumnBoundary}. So {@link #equals} compares them, and a round trip does not give this class back.
+ * It is written with its nested fields to a node that reads the value of the nested type at {@link #ESQL_NESTED_VALUE}, as that
+ * node reads them from the child documents. To an older node it is written as the {@link EsField} it extends, without them. The
+ * {@link #parentRuntimeFields} are only for the analysis on the coordinator and are never written, see
+ * {@code CollectionColumnBoundary}.
  */
 public final class NestedEsField extends EsField implements ChildTypes {
+    public static final TransportVersion ESQL_NESTED_VALUE = TransportVersion.fromName("esql_nested_value");
+
     private final Map<String, EsField> nestedFields;
     private final Set<String> parentRuntimeFields;
     private volatile ChildFields lazyChildFields;
@@ -56,6 +63,25 @@ public final class NestedEsField extends EsField implements ChildTypes {
             : "the parent of nested objects has the nested type, not [" + field.getDataType() + "]";
         this.nestedFields = nestedFields;
         this.parentRuntimeFields = Set.copyOf(parentRuntimeFields);
+    }
+
+    NestedEsField(StreamInput in) throws IOException {
+        super(in);
+        this.nestedFields = in.readImmutableMap(EsField::readFrom);
+        this.parentRuntimeFields = Set.of();
+    }
+
+    @Override
+    public void writeContent(StreamOutput out) throws IOException {
+        super.writeContent(out);
+        if (out.getTransportVersion().supports(ESQL_NESTED_VALUE)) {
+            out.writeMap(nestedFields, (o, x) -> x.writeTo(out));
+        }
+    }
+
+    @Override
+    public String getWriteableName(TransportVersion transportVersion) {
+        return transportVersion.supports(ESQL_NESTED_VALUE) ? "NestedEsField" : super.getWriteableName(transportVersion);
     }
 
     /** The fields under this one are those of one nested object, by their name in it, and not the properties. */

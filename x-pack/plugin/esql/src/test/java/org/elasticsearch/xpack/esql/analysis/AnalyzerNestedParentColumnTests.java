@@ -9,27 +9,35 @@ package org.elasticsearch.xpack.esql.analysis;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.rules.CollectionColumnBoundary;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.type.CompactMultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
+import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDateNanos;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
+import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
@@ -45,11 +53,16 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.field;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.index;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.resolution;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 
@@ -99,7 +112,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
             "FROM ne | EVAL o = items | NESTED_EXPAND items",
             "FROM ne | WHERE NESTED_ANY(items.qty > 1)"
         )) {
-            LogicalPlan plan = nestedAnalyzer().statement(query);
+            LogicalPlan plan = nestedAnalyzerWithoutValues().statement(query);
             List<Attribute> carrying = new ArrayList<>();
             plan.forEachDown(p -> {
                 p.output().stream().filter(AnalyzerNestedParentColumnTests::carriesChildren).forEach(carrying::add);
@@ -112,6 +125,264 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
             assertThat(query, carrying, is(empty()));
             assertThat(query, mappedParent(plan).dataType(), equalTo(DataType.NESTED));
         }
+    }
+
+    public void testTheParentAndItsCopiesAreInTheOutputWhereEveryNodeReadsTheirValue() {
+        for (String mode : MODES) {
+            for (var query : Map.of(
+                "FROM ne | KEEP id, items",
+                List.of("id", "items"),
+                "FROM ne | EVAL o = items | KEEP id, o",
+                List.of("id", "o"),
+                "FROM ne | RENAME items AS p | EVAL o = p | KEEP id, p, o",
+                List.of("id", "p", "o"),
+                "FROM ne | WHERE NESTED_ANY(items.qty > 1) | KEEP id, items",
+                List.of("id", "items"),
+                "FROM ne | EVAL o = items | NESTED_EXPAND o | KEEP id, items",
+                List.of("id", "items")
+            ).entrySet()) {
+                LogicalPlan plan = nestedAnalyzerWithValues().statement(mode + query.getKey());
+                assertThat(mode + query.getKey(), names(plan), equalTo(query.getValue()));
+                assertThat(mode + query.getKey(), types(plan).subList(1, types(plan).size()), everyItem(equalTo(DataType.NESTED)));
+            }
+        }
+    }
+
+    public void testAnExpandedParentKeepsTheWholeArrayOfItsRow() {
+        for (var query : Map.of(
+            "FROM ne | NESTED_EXPAND items | KEEP id, items",
+            List.of("id", "items"),
+            "FROM ne | NESTED_EXPAND items | KEEP i*",
+            List.of("id", "items", "items.loc", "items.qty", "items.sku"),
+            "FROM ne | EVAL o = items | NESTED_EXPAND o | KEEP id, o",
+            List.of("id", "o")
+        ).entrySet()) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement(query.getKey());
+            assertThat(query.getKey(), names(plan), equalTo(query.getValue()));
+            assertThat(query.getKey(), columnsOfNulls(plan), is(empty()));
+            assertThat(query.getKey(), ((NestedEsField) mappedParent(plan).field()).childFields().keySet(), hasItems("qty", "sku"));
+        }
+    }
+
+    public void testAQueryWithoutAKeepReturnsEveryNestedParent() {
+        LogicalPlan withValues = nestedAnalyzerWithValues().statement("FROM ne");
+        assertThat(names(withValues), hasItems("items", "events"));
+        assertThat(columnsOfNulls(withValues), is(empty()));
+        assertThat(columnsOfNulls(nestedAnalyzerWithoutValues().statement("FROM ne")), hasItems("items", "events"));
+    }
+
+    /** Each branch reads the value of its own rows, so the merged column holds it where every branch gives the same nested fields. */
+    public void testTheCollectionOfAMergeHoldsAValueWhereEveryBranchHasTheSameNestedFields() {
+        for (String query : List.of(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | KEEP id, items",
+            "FROM (FROM ne), (FROM ne) | KEEP id, items",
+            "FROM (FROM ne | WHERE id == \"1\"), (FROM ne | WHERE id == \"2\") | KEEP id, items"
+        )) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+            assertThat(query, names(plan), equalTo(List.of("id", "items")));
+            assertThat(query, types(plan), equalTo(List.of(DataType.KEYWORD, DataType.NESTED)));
+            assertThat(query, columnsOfNulls(plan), is(empty()));
+        }
+    }
+
+    /** A branch without the column fills it with nulls, which take the nested fields of the other branches. */
+    public void testTheCollectionOfAMergeHoldsAValueBesideABranchWithoutIt() {
+        String query = "FROM (FROM ne | KEEP id, items), (FROM ne_orders) | KEEP id, items";
+        LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+        assertThat(names(plan), equalTo(List.of("id", "items")));
+        assertThat(columnsOfNulls(plan), is(empty()));
+    }
+
+    public void testACopyOfTheCollectionOfAMergeHoldsItsValue() {
+        for (String query : List.of(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL o = items | KEEP id, o",
+            "FROM (FROM ne), (FROM ne) | RENAME items AS o | KEEP id, o"
+        )) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+            assertThat(query, names(plan), equalTo(List.of("id", "o")));
+            assertThat(query, columnsOfNulls(plan), is(empty()));
+        }
+    }
+
+    /** Each branch reads the value of its own rows, so the merged column holds it where the branches give different nested fields. */
+    public void testTheCollectionOfAMergeWhoseBranchesHaveDifferentNestedFieldsHoldsAValue() {
+        for (String query : List.of(
+            "FROM (FROM ne | KEEP id, items), (FROM ne_attrs | KEEP id, items) | KEEP id, items",
+            "FROM ne | FORK (EVAL o = items | KEEP id, o) (EVAL o = events | KEEP id, o) | KEEP id, o"
+        )) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+            assertThat(query, types(plan), equalTo(List.of(DataType.KEYWORD, DataType.NESTED)));
+            assertThat(query, columnsOfNulls(plan), is(empty()));
+        }
+    }
+
+    public void testTheCollectionOfAMergeCarriesTheChildrenOfEveryBranch() {
+        LogicalPlan plan = nestedAnalyzerWithValues().statement(
+            "FROM (FROM ne | KEEP id, items), (FROM ne_attrs | KEEP id, items) | KEEP id, items"
+        );
+        assertThat(carriedChildTypes(plan, "items"), hasEntry("qty", DataType.LONG));
+        assertThat(carriedChildTypes(plan, "items"), hasEntry("sku", DataType.KEYWORD));
+        assertThat(carriedChildTypes(plan, "items"), hasEntry("attrs.score", DataType.LONG));
+        assertThat(carriedChildTypes(plan, "items"), hasEntry("attrs.label", DataType.KEYWORD));
+    }
+
+    /** A child the branches give types with no common type is unsupported in the merged column, so no row holds it. */
+    public void testAChildOfDifferentTypesInTheBranchesOfAMergeIsUnsupported() {
+        for (String query : List.of(
+            "FROM (FROM ne | KEEP id, items), (FROM ne_qty_keyword | KEEP id, items) | KEEP id, items",
+            "FROM (FROM ne | KEEP id, items), (FROM ne_qty_keyword | KEEP id, items) | EVAL o = items | KEEP id, o"
+        )) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+            String column = names(plan).getLast();
+            assertThat(query, columnsOfNulls(plan), is(empty()));
+            assertThat(query, carriedChildTypes(plan, column), hasEntry("qty", DataType.UNSUPPORTED));
+            assertThat(query, carriedChildTypes(plan, column), hasEntry("sku", DataType.KEYWORD));
+        }
+    }
+
+    /**
+     * A child the branches map as {@code date} and {@code date_nanos} has their common type, as a column of subqueries has, and the
+     * branch that maps it as {@code date} reads it through the conversion.
+     */
+    public void testAChildOfDateAndDateNanosInTheBranchesOfSubqueriesIsReadAsDateNanos() {
+        LogicalPlan plan = nestedAnalyzerWithValues().statement(
+            "FROM (FROM ne_ts_millis | KEEP id, items), (FROM ne_ts_nanos | KEEP id, items) | KEEP id, items"
+        );
+        assertThat(columnsOfNulls(plan), is(empty()));
+        assertThat(carriedChildTypes(plan, "items"), equalTo(Map.of("ts", DataType.DATE_NANOS)));
+        assertThat(readChild(plan, "ne_ts_millis", "ts"), instanceOf(CompactMultiTypeEsField.class));
+        CompactMultiTypeEsField conversion = (CompactMultiTypeEsField) readChild(plan, "ne_ts_millis", "ts");
+        assertThat(conversion.getConversionExpressionForType(DataType.DATETIME), instanceOf(ToDateNanos.class));
+        assertThat(readChild(plan, "ne_ts_nanos", "ts"), not(instanceOf(UnionTypeEsField.class)));
+        assertThat(readChild(plan, "ne_ts_nanos", "ts").getDataType(), is(DataType.DATE_NANOS));
+    }
+
+    /** The indices of one {@code FROM} that map a child as {@code date} and {@code date_nanos} read it through the conversion too. */
+    public void testAChildOfDateAndDateNanosInTheIndicesOfOneFromIsReadAsDateNanos() {
+        LogicalPlan plan = nestedAnalyzerWithValues().statement("FROM ne_ts | KEEP id, items");
+        assertThat(carriedChildTypes(plan, "items"), equalTo(Map.of("ts", DataType.DATE_NANOS)));
+        assertThat(readChild(plan, "ne_ts", "ts"), instanceOf(UnionTypeEsField.class));
+        assertThat(readChild(plan, "ne_ts", "ts").getDataType(), is(DataType.DATE_NANOS));
+    }
+
+    /** A {@code FORK} gives a child no common type, as it gives a column none. */
+    public void testAChildOfDateAndDateNanosInTheBranchesOfAForkIsRejected() {
+        nestedAnalyzerWithValues().error(
+            "FROM ne_fork_dates | FORK (EVAL o = items | KEEP id, o) (EVAL o = events | KEEP id, o) | KEEP id, o",
+            containsString("Column [o.ts] has conflicting data types in FORK branches: [DATE_NANOS] and [DATETIME]")
+        );
+    }
+
+    /** Each branch writes the merged column's values with its schema, so the parent each branch reads carries the merged children. */
+    public void testTheParentReadInEachBranchCarriesTheChildrenOfTheMerge() {
+        for (String query : List.of(
+            "FROM (FROM ne | KEEP id, items), (FROM ne_attrs | KEEP id, items) | KEEP id, items",
+            "FROM (FROM ne | KEEP id, items), (FROM ne_qty_keyword | KEEP id, items) | EVAL o = items | KEEP id, o"
+        )) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+            Map<String, DataType> merged = carriedChildTypes(plan, names(plan).getLast());
+            List<EsRelation> relations = new ArrayList<>();
+            plan.forEachDown(EsRelation.class, relations::add);
+            assertThat(query, relations, hasSize(2));
+            for (EsRelation relation : relations) {
+                assertThat(query, childTypes(CollectionColumnBoundary.column(relation.output(), "items")), equalTo(merged));
+            }
+        }
+    }
+
+    /** A value has one schema, so a column whose value also reaches a merge with other children carries those children too. */
+    public void testAColumnThatFeedsAMergeCarriesTheChildrenOfTheMerge() {
+        LogicalPlan plan = nestedAnalyzerWithValues().statement(
+            "FROM ne | FORK (EVAL o = items | KEEP id, items, o) (EVAL o = events | KEEP id, items, o) | KEEP id, items, o"
+        );
+        assertThat(columnsOfNulls(plan), is(empty()));
+        assertThat(carriedChildTypes(plan, "o"), allOf(hasEntry("qty", DataType.LONG), hasEntry("start", DataType.LONG)));
+        assertThat(carriedChildTypes(plan, "items"), equalTo(carriedChildTypes(plan, "o")));
+    }
+
+    /** A {@code FORK} rejects a child its branches give different types, as it rejects a column of different types. */
+    public void testAChildOfDifferentTypesInTheBranchesOfAForkIsRejected() {
+        nestedAnalyzerWithValues().error(
+            "FROM ne_fork_clash | FORK (EVAL o = items | KEEP id, o) (EVAL o = events | KEEP id, o) | KEEP id, o",
+            containsString("Column [o.qty] has conflicting data types in FORK branches: [KEYWORD] and [LONG]")
+        );
+    }
+
+    public void testTheChildrenOfTheBranchesOfAForkThatAgreeOnTheirTypesAreMerged() {
+        LogicalPlan plan = nestedAnalyzerWithValues().statement(
+            "FROM ne_fork_clash | FORK (EVAL o = events | KEEP id, o) (EVAL o = events | KEEP id, o) | KEEP id, o"
+        );
+        assertThat(carriedChildTypes(plan, "o"), equalTo(Map.of("qty", DataType.KEYWORD, "start", DataType.LONG)));
+    }
+
+    /** {@code load_all} adds a column to the output of a merge, which leaves the value of its other columns as it is. */
+    public void testTheCollectionOfAMergeHoldsItsValueWithLoadAll() {
+        for (String query : List.of(
+            "FROM ne | WHERE NESTED_ANY(items.qty > 1) | FORK (WHERE id == \"1\") (WHERE id == \"2\")",
+            "FROM (FROM ne | WHERE NESTED_ANY(items.qty > 1)), (FROM ne)"
+        )) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement("SET unmapped_fields=\"load_all\"; " + query);
+            assertThat(query, names(plan), hasItem("items"));
+            assertThat(query, columnsOfNulls(plan), is(empty()));
+            assertThat(query, carriedChildTypes(plan, "items"), hasEntry("qty", DataType.LONG));
+        }
+    }
+
+    /** The branches of a {@code FORK} agree on a child where the subqueries below give it one type, whatever their branches map. */
+    public void testAForkOfSubqueriesComparesTheMergedTypesOfAChild() {
+        LogicalPlan plan = nestedAnalyzerWithValues().statement(
+            "FROM (FROM ne_fork_dates | EVAL a = items, b = events | KEEP id, a, b), "
+                + "(FROM ne_fork_dates | EVAL a = events, b = events | KEEP id, a, b) "
+                + "| FORK (EVAL o = a | KEEP id, o) (EVAL o = b | KEEP id, o) | KEEP id, o"
+        );
+        assertThat(columnsOfNulls(plan), is(empty()));
+        assertThat(carriedChildTypes(plan, "o"), equalTo(Map.of("ts", DataType.DATE_NANOS)));
+    }
+
+    /** The first subquery gives both columns a {@code date}, but the merged type of {@code a} is {@code date_nanos}. */
+    public void testAForkOfSubqueriesRejectsAChildWhoseMergedTypesDiffer() {
+        nestedAnalyzerWithValues().error(
+            "FROM (FROM ne_fork_dates | EVAL a = items, b = items | KEEP id, a, b), "
+                + "(FROM ne_fork_dates | EVAL a = events, b = items | KEEP id, a, b) "
+                + "| FORK (EVAL o = a | KEEP id, o) (EVAL o = b | KEEP id, o) | KEEP id, o",
+            containsString("Column [o.ts] has conflicting data types in FORK branches")
+        );
+    }
+
+    public void testTheCollectionOfAMergeWithABranchThatHoldsNoValueIsAColumnOfNulls() {
+        String query = "FROM (FROM ne | KEEP id, items), (FROM ne_orders | LOOKUP JOIN ne_lookup ON id | KEEP id, items) | KEEP id, items";
+        assertThat(columnsOfNulls(nestedAnalyzerWithValues().statement(query)), equalTo(List.of("items")));
+    }
+
+    public void testTheCollectionOfALookupIndexIsAColumnOfNullsYet() {
+        String query = "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | KEEP id, items";
+        LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+        assertThat(names(plan), equalTo(List.of("id", "items")));
+        assertThat(columnsOfNulls(plan), equalTo(List.of("items")));
+    }
+
+    public void testTheCollectionOfAMergeIsAColumnOfNullsWhereANodeCannotReadItsValue() {
+        for (String query : List.of(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | KEEP id, items",
+            "FROM (FROM ne), (FROM ne) | KEEP id, items",
+            "FROM (FROM ne | KEEP id, items), (FROM ne_attrs | KEEP id, items) | KEEP id, items"
+        )) {
+            assertThat(query, columnsOfNulls(nestedAnalyzerWithoutValues().statement(query)), equalTo(List.of("items")));
+        }
+    }
+
+    /** The parent and its copies carry the path and type of each child the data node reads, and not the private schema. */
+    public void testTheParentAndItsCopiesCarryTheChildrenTheDataNodeReads() {
+        LogicalPlan plan = nestedAnalyzerWithValues().statement("FROM ne | EVAL o = items | KEEP id, o, items");
+        List<IndexNestedAttribute> copies = new ArrayList<>();
+        plan.forEachDown(p -> p.forEachExpression(IndexNestedAttribute.class, copies::add));
+        assertThat(copies, not(empty()));
+        List<NestedEsField> fields = new ArrayList<>(copies.stream().map(IndexNestedAttribute::field).toList());
+        fields.add((NestedEsField) mappedParent(plan).field());
+        for (NestedEsField field : fields) {
+            assertThat(field.childFields().keySet(), hasItems("qty", "sku"));
+        }
+        assertThat(columnsOfNulls(plan), is(empty()));
     }
 
     public void testReadingACopyOfACopyNamesTheCollectionItCameFrom() {
@@ -130,28 +401,38 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
                 "FROM ne | EVAL o = items | NESTED_EXPAND o",
                 "FROM ne | EVAL o = items | WHERE NESTED_ANY(o, o.qty > 1) | KEEP *"
             )) {
-                assertThat(mode + query, columnsOfNulls(nestedAnalyzer().statement(mode + query)), hasItem("items"));
+                assertThat(mode + query, columnsOfNulls(nestedAnalyzerWithoutValues().statement(mode + query)), hasItem("items"));
             }
             String renamed = mode + "FROM ne | RENAME items AS i | NESTED_EXPAND i | KEEP *";
-            assertThat(renamed, columnsOfNulls(nestedAnalyzer().statement(renamed)), hasItem("i"));
+            assertThat(renamed, columnsOfNulls(nestedAnalyzerWithoutValues().statement(renamed)), hasItem("i"));
         }
     }
 
-    /** The result shows the parent as the unsupported column a node that does not know the nested type gives. */
-    public void testTheResultShowsTheParentAsUnsupported() {
-        assertThat(new ColumnInfoImpl("items", DataType.NESTED, null).type(), equalTo(DataType.UNSUPPORTED));
-        assertThat(DataType.NESTED.outputType(), equalTo(DataType.UNSUPPORTED.outputType()));
+    /**
+     * The result shows a column that holds no value as the unsupported column a node that does not know the nested type gives, and
+     * one that holds the nested objects of its row as a nested column.
+     */
+    public void testTheResultShowsAColumnWithoutAValueAsUnsupported() {
+        String query = "FROM ne | EVAL o = items | NESTED_EXPAND items | KEEP id, o, items";
+        List<DataType> withValues = nestedAnalyzerWithValues().statement(query).output().stream().map(Attribute::resultType).toList();
+        assertThat(withValues, equalTo(List.of(DataType.KEYWORD, DataType.NESTED, DataType.NESTED)));
+        List<DataType> withoutValues = nestedAnalyzerWithoutValues().statement(query).output().stream().map(Attribute::resultType).toList();
+        assertThat(withoutValues, equalTo(List.of(DataType.KEYWORD, DataType.UNSUPPORTED, DataType.UNSUPPORTED)));
+        String lookup = "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | KEEP id, items";
+        List<DataType> fromLookup = nestedAnalyzerWithValues().statement(lookup).output().stream().map(Attribute::resultType).toList();
+        assertThat(fromLookup, equalTo(List.of(DataType.KEYWORD, DataType.UNSUPPORTED)));
+        assertThat(new ColumnInfoImpl("items", DataType.NESTED, null).outputType(), equalTo("nested"));
     }
 
-    public void testTheCollectionColumnsOfAMergeAreColumnsOfNullsInTheOutput() {
+    public void testTheCollectionColumnsOfAMergeOfExpansionsHoldTheirValues() {
         for (String query : List.of(
             "FROM ne | FORK (NESTED_EXPAND items) (NESTED_EXPAND items)",
             "FROM ne | FORK (NESTED_EXPAND items) (WHERE id == \"1\")",
             "FROM (FROM ne | NESTED_EXPAND items), (FROM ne | NESTED_EXPAND items)"
         )) {
-            LogicalPlan plan = nestedAnalyzer().statement(query);
-            assertThat(query, columnsOfNulls(plan), hasItem("items"));
-            assertThat(query, names(plan), hasItem("items.sku"));
+            LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+            assertThat(query, columnsOfNulls(plan), is(empty()));
+            assertThat(query, names(plan), hasItems("items", "items.sku"));
         }
     }
 
@@ -177,14 +458,44 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         );
     }
 
-    /** {@code INTO} gets the collection column as a column of nulls, which it does not write, as it does an unsupported one. */
-    public void testIntoGetsTheCollectionColumnAsAColumnOfNulls() {
+    /** {@code INTO} writes no collection column, whether it holds the nested objects of its row or, on an older cluster, nulls. */
+    public void testIntoGetsNoCollectionColumn() {
         assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
-        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | NESTED_EXPAND items | INTO dst");
-        List<Attribute> written = new ArrayList<>();
-        plan.forEachDown(Into.class, into -> written.addAll(into.child().output()));
-        assertThat(written.stream().map(Attribute::name).toList(), hasItem("items.sku"));
-        assertThat(written.stream().filter(Attribute::isAlwaysNull).map(Attribute::name).toList(), hasItem("items"));
+        for (TestAnalyzer analyzer : List.of(nestedAnalyzerWithValues(), nestedAnalyzerWithoutValues())) {
+            List<Attribute> written = new ArrayList<>();
+            analyzer.statement("FROM ne | NESTED_EXPAND items | EVAL o = items | INTO dst")
+                .forEachDown(Into.class, into -> written.addAll(into.child().output()));
+            assertThat(written.stream().map(Attribute::name).toList(), hasItems("id", "items.sku"));
+            assertThat(written.stream().filter(CollectionColumnBoundary::isCollectionColumn).toList(), is(empty()));
+        }
+    }
+
+    /** Only the write leaves a collection out: a {@code DEDUP} before it compares the nested objects, as it does without the write. */
+    public void testDedupBeforeIntoComparesACollectionThatHoldsItsValue() {
+        assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
+        LogicalPlan plan = nestedAnalyzerWithValues().statement("FROM ne | KEEP id, items | DEDUP | INTO dst");
+        List<String> keys = new ArrayList<>();
+        plan.forEachDown(Dedup.class, dedup -> dedup.keys().forEach(key -> keys.add(key.name())));
+        assertThat(keys, equalTo(List.of("id", "items")));
+        plan.forEachDown(Into.class, into -> assertThat(valueColumns(into.child()), is(empty())));
+    }
+
+    /** A column holds its value, or none, at every node that has it: a copy is not read at one node and nulls at the next. */
+    public void testACopyBelowIntoHoldsTheSameAtEveryNode() {
+        assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
+        for (String query : List.of(
+            "FROM ne | EVAL o = items | KEEP id, o | INTO dst",
+            "FROM ne | NESTED_EXPAND items | EVAL o = items | KEEP id, o | INTO dst",
+            "FROM ne | RENAME items AS o | KEEP id, o | INTO dst"
+        )) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+            Map<NameId, Boolean> alwaysNull = new HashMap<>();
+            plan.forEachDown(p -> p.output().forEach(column -> {
+                Boolean other = alwaysNull.putIfAbsent(column.id(), column.isAlwaysNull());
+                assertThat(query + " at " + p.nodeName() + ": " + column, other == null || other == column.isAlwaysNull(), is(true));
+            }));
+            plan.forEachDown(Into.class, into -> assertThat(query, valueColumns(into.child()), is(empty())));
+        }
     }
 
     public void testNoNodeAboveTheIndexHoldsThePrivateSchemaOfACollectionColumnWithoutANestedCommand() {
@@ -223,10 +534,82 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
             "FROM ne | EVAL o = items | NESTED_EXPAND o | KEEP id, o, o.sku | DESCRIBE",
             "FROM ne | EVAL o = items | WHERE NESTED_ANY(o, o.qty > 0) | KEEP id, o | DESCRIBE"
         )) {
-            LocalRelation described = nestedAnalyzer().statement(query).collect(LocalRelation.class).getFirst();
+            LocalRelation described = nestedAnalyzerWithoutValues().statement(query).collect(LocalRelation.class).getFirst();
             assertThat(query, describedColumns(described), hasItem("o"));
             assertThat(query, describedType(described, "o"), equalTo("unsupported"));
         }
+    }
+
+    public void testDescribeShowsACollectionThatHoldsItsValueAsNested() {
+        for (var query : Map.of(
+            "FROM ne | EVAL o = items | NESTED_EXPAND items | KEEP id, o, items | DESCRIBE",
+            Map.of("o", "nested", "items", "nested"),
+            "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | KEEP id, items | DESCRIBE",
+            Map.of("items", "unsupported"),
+            "FROM ne | EVAL o = items | WHERE NESTED_ANY(o, o.qty > 0) | KEEP id, o, items | DESCRIBE",
+            Map.of("o", "nested", "items", "nested")
+        ).entrySet()) {
+            LocalRelation described = nestedAnalyzerWithValues().statement(query.getKey()).collect(LocalRelation.class).getFirst();
+            query.getValue().forEach((column, type) -> assertThat(query.getKey(), describedType(described, column), equalTo(type)));
+        }
+    }
+
+    /** DEDUP compares a collection column by the nested objects of its row, where it holds them. */
+    public void testDedupComparesACollectionThatHoldsItsValue() {
+        for (var query : Map.of(
+            "FROM ne | EVAL o = items | KEEP id, o | DEDUP",
+            List.of("id", "o"),
+            "FROM ne | KEEP id, items | DEDUP",
+            List.of("id", "items"),
+            "FROM ne | EVAL o = items | NESTED_EXPAND items | KEEP id, o, items, items.sku | DEDUP",
+            List.of("id", "o", "items", "items.sku")
+        ).entrySet()) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement(query.getKey());
+            List<String> keys = new ArrayList<>();
+            plan.forEachDown(Dedup.class, dedup -> dedup.keys().forEach(key -> keys.add(key.name())));
+            assertThat(query.getKey(), keys, equalTo(query.getValue()));
+        }
+    }
+
+    /** A collection that a later {@code INTO} or merge never gets still holds its value, which an earlier {@code DEDUP} compares. */
+    public void testDedupBelowAnIntoOrAMergeComparesACollectionThatDoesNotReachIt() {
+        List<String> queries = new ArrayList<>(
+            List.of("FROM (FROM ne | KEEP events | DEDUP | STATS rows = COUNT(*)), (FROM ne | STATS rows = COUNT(*))")
+        );
+        if (EsqlCapabilities.Cap.INTO_COMMAND.isEnabled()) {
+            queries.add("FROM ne | KEEP events | DEDUP | STATS rows = COUNT(*) | INTO dst");
+        }
+        for (String query : queries) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+            List<String> keys = new ArrayList<>();
+            plan.forEachDown(Dedup.class, dedup -> dedup.keys().forEach(key -> keys.add(key.name())));
+            assertThat(query, keys, equalTo(List.of("events")));
+        }
+    }
+
+    public void testLimitByGroupsByACollectionThatHoldsItsValue() {
+        assumeTrue("LIMIT BY required", EsqlCapabilities.Cap.ESQL_LIMIT_BY.isEnabled());
+        for (String query : List.of("FROM ne | LIMIT 1 BY items", "FROM ne | EVAL o = items | LIMIT 1 BY o, id")) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+            List<DataType> keyTypes = new ArrayList<>();
+            plan.forEachDown(LimitBy.class, limitBy -> limitBy.groupings().forEach(key -> keyTypes.add(key.dataType())));
+            assertThat(query, keyTypes, hasItem(DataType.NESTED));
+            assertThat(query, columnsOfNulls(plan), not(hasItem("items")));
+        }
+    }
+
+    /** A collection that holds no value is {@code null} in every row, so it cannot group the rows of a {@code LIMIT BY}. */
+    public void testLimitByRejectsACollectionThatHoldsNoValue() {
+        assumeTrue("LIMIT BY required", EsqlCapabilities.Cap.ESQL_LIMIT_BY.isEnabled());
+        for (String query : List.of("FROM ne | LIMIT 1 BY items", "FROM ne | EVAL o = items | LIMIT 1 BY o, id")) {
+            nestedAnalyzerWithoutValues().error(query, containsString(COLUMN_ERROR));
+        }
+        nestedAnalyzerWithValues().error("FROM ne_orders | LOOKUP JOIN ne_lookup ON id | LIMIT 1 BY items", containsString(COLUMN_ERROR));
+    }
+
+    public void testLimitByStillRejectsAnExpressionThatReadsACollection() {
+        assumeTrue("LIMIT BY required", EsqlCapabilities.Cap.ESQL_LIMIT_BY.isEnabled());
+        nestedAnalyzerWithValues().error("FROM ne | LIMIT 1 BY items IS NULL", containsString(COLUMN_ERROR));
     }
 
     public void testDedupLeavesOutACollectionAlias() {
@@ -236,7 +619,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
             "FROM ne | EVAL o = items | NESTED_EXPAND o | KEEP id, o, o.sku | DEDUP",
             "FROM ne | EVAL o = items | WHERE NESTED_ANY(o, o.qty > 0) | KEEP id, o | DEDUP"
         )) {
-            LogicalPlan plan = nestedAnalyzer().statement(query);
+            LogicalPlan plan = nestedAnalyzerWithoutValues().statement(query);
             List<String> keys = new ArrayList<>();
             plan.forEachDown(Dedup.class, dedup -> dedup.keys().forEach(key -> keys.add(key.name())));
             assertThat(query, keys, hasItem("id"));
@@ -250,7 +633,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
             "FROM ne | WHERE NESTED_ANY(items.qty > 1) | EVAL o = items | KEEP id, o",
             "FROM ne | EVAL o = items | KEEP id, o | WHERE NESTED_ANY(o, o.qty > 1)"
         )) {
-            LogicalPlan plan = nestedAnalyzer().statement("SET unmapped_fields=\"load_all\"; " + query);
+            LogicalPlan plan = nestedAnalyzerWithoutValues().statement("SET unmapped_fields=\"load_all\"; " + query);
             assertThat(query, names(plan), equalTo(List.of("id", "o")));
             assertThat(query, columnsOfNulls(plan), equalTo(List.of("o")));
         }
@@ -264,7 +647,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
                 "FROM ne | EVAL o = items | WHERE NESTED_ANY(o, o.qty > 1) | KEEP id, o",
                 "FROM ne | NESTED_EXPAND items | KEEP id, items"
             )) {
-                LogicalPlan plan = nestedAnalyzer().statement(mode + query);
+                LogicalPlan plan = nestedAnalyzerWithoutValues().statement(mode + query);
                 assertThat(mode + query, names(plan).getFirst(), equalTo("id"));
                 assertThat(mode + query, columnsOfNulls(plan), equalTo(names(plan).subList(1, 2)));
             }
@@ -325,7 +708,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
             List.of("FROM ne | EVAL items = items", "items")
         )) {
             String query = queryAndCopy.get(0);
-            LogicalPlan plan = nestedAnalyzer().statement(query);
+            LogicalPlan plan = nestedAnalyzerWithoutValues().statement(query);
             assertThat(query, names(plan), hasItem("id"));
             assertThat(query, columnsOfNulls(plan), hasItem(queryAndCopy.get(1)));
         }
@@ -678,7 +1061,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
                 "FROM ne | KEEP id, items | WHERE NESTED_ANY(items.qty > 1)",
                 "FROM ne | EVAL o = items | KEEP id, o | WHERE NESTED_ANY(o, o.qty > 1)"
             )) {
-                LogicalPlan plan = nestedAnalyzer().statement(mode + query);
+                LogicalPlan plan = nestedAnalyzerWithoutValues().statement(mode + query);
                 assertThat(mode + query, names(plan).getFirst(), equalTo("id"));
                 assertThat(mode + query, columnsOfNulls(plan), equalTo(names(plan).subList(1, 2)));
                 List<String> columns = onlyRelation(plan).output()
@@ -729,7 +1112,21 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     }
 
     private TestAnalyzer nestedAnalyzer() {
-        return AnalyzerNestedExpandTests.nestedAnalyzer(minimumVersionAtLeast(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE))
+        return nestedAnalyzer(minimumVersionAtLeast(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE));
+    }
+
+    /** An analyzer for a cluster with a node that cannot read the value of a nested parent, which is then a column of nulls. */
+    private static TestAnalyzer nestedAnalyzerWithoutValues() {
+        return nestedAnalyzer(TransportVersionUtils.getPreviousVersion(NestedEsField.ESQL_NESTED_VALUE));
+    }
+
+    /** An analyzer for a cluster whose nodes all read the value of a nested parent. */
+    private TestAnalyzer nestedAnalyzerWithValues() {
+        return nestedAnalyzer(minimumVersionAtLeast(NestedEsField.ESQL_NESTED_VALUE));
+    }
+
+    private static TestAnalyzer nestedAnalyzer(TransportVersion minimumVersion) {
+        return AnalyzerNestedExpandTests.nestedAnalyzer(minimumVersion)
             .addIndex(
                 "ne_clash",
                 resolution(
@@ -758,6 +1155,54 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
                         field("items", "nested"),
                         field("items.qty", "long"),
                         field("x", "keyword")
+                    )
+                )
+            )
+            .addIndex(
+                "ne_fork_clash",
+                resolution(
+                    "ne_fork_clash",
+                    index(
+                        "ne_fork_clash",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.qty", "long"),
+                        field("events", "nested"),
+                        field("events.qty", "keyword"),
+                        field("events.start", "long")
+                    )
+                )
+            )
+            .addIndex("ne_ts_millis", resolution("ne_ts_millis", tsIndex("ne_ts_millis", "date")))
+            .addIndex("ne_ts_nanos", resolution("ne_ts_nanos", tsIndex("ne_ts_nanos", "date_nanos")))
+            .addIndex("ne_ts", resolution("ne_ts", tsIndex("ne_ts_a", "date"), tsIndex("ne_ts_b", "date_nanos")))
+            .addIndex(
+                "ne_fork_dates",
+                resolution(
+                    "ne_fork_dates",
+                    index(
+                        "ne_fork_dates",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.ts", "date"),
+                        field("events", "nested"),
+                        field("events.ts", "date_nanos")
+                    )
+                )
+            )
+            .addIndex(
+                "ne_qty_keyword",
+                resolution(
+                    "ne_qty_keyword",
+                    index(
+                        "ne_qty_keyword",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.sku", "keyword"),
+                        field("items.qty", "keyword")
                     )
                 )
             )
@@ -825,6 +1270,47 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     /** The names of the output columns of {@code plan} that are collection columns of nulls. */
     private static List<String> columnsOfNulls(LogicalPlan plan) {
         return plan.output().stream().filter(a -> a.dataType() == DataType.NESTED && a.isAlwaysNull()).map(Attribute::name).toList();
+    }
+
+    /** The names of the output columns of {@code plan} that hold the nested objects of their row. */
+    private static List<String> valueColumns(LogicalPlan plan) {
+        return plan.output()
+            .stream()
+            .filter(a -> a.dataType() == DataType.NESTED && a.isAlwaysNull() == false)
+            .map(Attribute::name)
+            .toList();
+    }
+
+    /** The type of each child the output column {@code name} carries, by its path. */
+    private static Map<String, DataType> carriedChildTypes(LogicalPlan plan, String name) {
+        return childTypes(plan.output().stream().filter(a -> a.name().equals(name)).findFirst().orElseThrow());
+    }
+
+    private static Map<String, DataType> childTypes(Attribute column) {
+        NestedEsField field = column instanceof IndexNestedAttribute nested
+            ? nested.field()
+            : (NestedEsField) ((FieldAttribute) column).field();
+        Map<String, DataType> types = new HashMap<>();
+        field.childFields().forEach((path, child) -> types.put(path, child.getDataType()));
+        return types;
+    }
+
+    /** An index whose nested field {@code items} has the one child {@code ts}, mapped as {@code type}. */
+    private static FieldCapabilitiesIndexResponse tsIndex(String name, String type) {
+        return index(name, IndexMode.STANDARD, field("id", "keyword"), field("items", "nested"), field("items.ts", type));
+    }
+
+    /** The child {@code path} of the field {@code items} that the relation of {@code index} reads. */
+    private static EsField readChild(LogicalPlan plan, String index, String path) {
+        List<EsRelation> relations = new ArrayList<>();
+        plan.forEachDown(EsRelation.class, relation -> {
+            if (relation.indexPattern().equals(index)) {
+                relations.add(relation);
+            }
+        });
+        assertThat(relations, hasSize(1));
+        FieldAttribute items = (FieldAttribute) CollectionColumnBoundary.column(relations.getFirst().output(), "items");
+        return ((NestedEsField) items.field()).childFields().get(path);
     }
 
     private static boolean carriesChildren(Attribute attribute) {

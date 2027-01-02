@@ -10,6 +10,8 @@ package org.elasticsearch.compute.data;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.MockBigArrays;
@@ -17,6 +19,7 @@ import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.aggregation.SumLongAggregatorFunction;
 import org.elasticsearch.compute.aggregation.SumLongAggregatorFunctionSupplier;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.compute.test.BlockTestUtils;
 import org.elasticsearch.compute.test.RandomBlock;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.compute.test.TestWarningsSource;
@@ -31,7 +34,9 @@ import java.util.List;
 import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 
 public class BlockSerializationTests extends SerializationTestCase {
 
@@ -91,6 +96,132 @@ public class BlockSerializationTests extends SerializationTestCase {
             try (Block deserBlock = serializeDeserializeBlock(origBlock)) {
                 EqualsHashCodeTestUtils.checkEqualsAndHashCode(origBlock, unused -> deserBlock);
             }
+        }
+    }
+
+    public void testPagesWithTheSameValuesWriteTheSameValues() throws IOException {
+        BlockFactory bigArraysFactory = bigArraysFactory();
+        long[] values = randomLongs(between(2, 100)).toArray();
+        try (
+            Page array = new Page(longsWithANull(blockFactory, values));
+            Page bigArray = new Page(longsWithANull(bigArraysFactory, values));
+            Page arrayVector = new Page(blockFactory.newLongArrayVector(new long[] { values[0] }, 1).asBlock());
+            Page constant = new Page(blockFactory.newConstantLongBlockWith(values[0], 1))
+        ) {
+            assertThat(array.getBlock(0), instanceOf(LongArrayBlock.class));
+            assertThat(bigArray.getBlock(0), instanceOf(LongBigArrayBlock.class));
+            assertThat(written(bigArray, false), not(equalTo(written(array, false))));
+            assertThat(written(bigArray, true), equalTo(written(array, true)));
+            assertThat(written(constant, false), not(equalTo(written(arrayVector, false))));
+            assertThat(written(constant, true), equalTo(written(arrayVector, true)));
+            for (Page page : List.of(array, bigArray, arrayVector, constant)) {
+                assertValuesReadBack(page);
+            }
+        }
+    }
+
+    public void testABlockOfNullsWritesTheSameValuesAsConstantNulls() throws IOException {
+        int positions = between(1, 10);
+        try (
+            Page typed = new Page(nullLongs(blockFactory, positions));
+            Page constant = new Page(blockFactory.newConstantNullBlock(positions))
+        ) {
+            assertThat(written(typed, false), not(equalTo(written(constant, false))));
+            assertThat(written(typed, true), equalTo(written(constant, true)));
+            assertValuesReadBack(typed);
+            assertValuesReadBack(constant);
+        }
+    }
+
+    public void testTheBlocksOfACompoundBlockWriteTheirValues() throws IOException {
+        double[] values = randomDoubles(between(1, 10)).toArray();
+        try (
+            Page typedCounts = new Page(aggregateMetric(values, nullInts(blockFactory, values.length)));
+            Page constantCounts = new Page(aggregateMetric(values, (IntBlock) blockFactory.newConstantNullBlock(values.length)))
+        ) {
+            assertThat(written(typedCounts, false), not(equalTo(written(constantCounts, false))));
+            assertThat(written(typedCounts, true), equalTo(written(constantCounts, true)));
+            assertValuesReadBack(typedCounts);
+            assertValuesReadBack(constantCounts);
+        }
+    }
+
+    public void testHistogramBlocksWithTheSameValuesWriteTheSameValues() throws IOException {
+        List<TDigestHolder> digests = randomList(1, 5, BlockTestUtils::randomTDigest);
+        try (Page array = new Page(tDigests(blockFactory, digests)); Page bigArray = new Page(tDigests(bigArraysFactory(), digests))) {
+            assertThat(written(bigArray, false), not(equalTo(written(array, false))));
+            assertThat(written(bigArray, true), equalTo(written(array, true)));
+            assertValuesReadBack(array);
+            assertValuesReadBack(bigArray);
+        }
+    }
+
+    private BlockFactory bigArraysFactory() {
+        return BlockFactory.builder(bigArrays).breaker(blockFactory.breaker()).maxPrimitiveArraySize(ByteSizeValue.ofBytes(1)).build();
+    }
+
+    private void assertValuesReadBack(Page page) throws IOException {
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            page.writeValuesTo(out);
+            try (BlockStreamInput in = blockStreamInput(out); Page read = new Page(in)) {
+                assertThat(read, equalTo(page));
+            }
+        }
+    }
+
+    private AggregateMetricDoubleBlock aggregateMetric(double[] values, IntBlock counts) {
+        return new AggregateMetricDoubleArrayBlock(
+            blockFactory.newDoubleArrayVector(values.clone(), values.length).asBlock(),
+            blockFactory.newDoubleArrayVector(values.clone(), values.length).asBlock(),
+            blockFactory.newDoubleArrayVector(values.clone(), values.length).asBlock(),
+            counts
+        );
+    }
+
+    private static TDigestBlock tDigests(BlockFactory factory, List<TDigestHolder> digests) {
+        try (TDigestBlock.Builder builder = factory.newTDigestBlockBuilder(digests.size())) {
+            digests.forEach(builder::appendTDigest);
+            return builder.build();
+        }
+    }
+
+    private static LongBlock nullLongs(BlockFactory factory, int positions) {
+        try (LongBlock.Builder builder = factory.newLongBlockBuilder(positions)) {
+            for (int i = 0; i < positions; i++) {
+                builder.appendNull();
+            }
+            return builder.build();
+        }
+    }
+
+    private static IntBlock nullInts(BlockFactory factory, int positions) {
+        try (IntBlock.Builder builder = factory.newIntBlockBuilder(positions)) {
+            for (int i = 0; i < positions; i++) {
+                builder.appendNull();
+            }
+            return builder.build();
+        }
+    }
+
+    private static LongBlock longsWithANull(BlockFactory factory, long[] values) {
+        try (LongBlock.Builder builder = factory.newLongBlockBuilder(values.length + 1)) {
+            builder.appendLong(values[0]);
+            builder.appendNull();
+            for (int i = 1; i < values.length; i++) {
+                builder.appendLong(values[i]);
+            }
+            return builder.build();
+        }
+    }
+
+    private static BytesReference written(Page page, boolean values) throws IOException {
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            if (values) {
+                page.writeValuesTo(out);
+            } else {
+                page.writeTo(out);
+            }
+            return out.bytes();
         }
     }
 

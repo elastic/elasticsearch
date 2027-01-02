@@ -419,6 +419,13 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
         static final String ARROW_JSON = "arrow.json";
 
         AsJson(ArrowResponseState state, DataType esqlType) {
+            this(state, esqlType, ValueConversions::sourceToJson);
+        }
+
+        /**
+         * @param valueConverter a function that takes (value, scratch) input parameters and returns the value as json
+         */
+        AsJson(ArrowResponseState state, DataType esqlType, BiFunction<BytesRef, BytesRef, BytesRef> valueConverter) {
             super(
                 state,
                 esqlType,
@@ -432,7 +439,7 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
                     ExtensionType.EXTENSION_METADATA_KEY_METADATA,
                     ""
                 ),
-                ValueConversions::sourceToJson
+                valueConverter
             );
         }
 

@@ -61,6 +61,12 @@ public final class IndexNestedAttribute extends ReferenceAttribute implements Ne
         return field.isCollection();
     }
 
+    /** A copy of the parent holds its nested objects, as the parent does. A copy that holds none is a plain reference. */
+    @Override
+    public boolean isAlwaysNull() {
+        return false;
+    }
+
     @Override
     public SortedMap<String, List<EsField>> childFields() {
         SortedMap<String, List<EsField>> childFields = lazyChildFields;

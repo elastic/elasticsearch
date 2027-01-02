@@ -243,6 +243,12 @@ public final class LongRangeArrayBlock extends AbstractBlockRefCounted implement
         toBlock.writeTo(out);
     }
 
+    @Override
+    public void writeValuesTo(StreamOutput out) throws IOException {
+        fromBlock.writeValuesTo(out);
+        toBlock.writeValuesTo(out);
+    }
+
     public static Block readFrom(StreamInput in) throws IOException {
         boolean success = false;
         LongBlock from = null;

@@ -21,6 +21,7 @@ import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.io.stream.BytesStream;
@@ -28,16 +29,22 @@ import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.rest.ChunkedRestResponseBodyPart;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.json.JsonXContent;
+import org.elasticsearch.xpack.esql.common.collection.CollectionSchema;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.WritableByteChannel;
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -47,10 +54,21 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
     public static class Column {
         private final DataType esqlType;
         private final String name;
+        @Nullable
+        private final List<Map<String, Object>> children;
 
         public Column(DataType esqlType, String name) {
+            this(esqlType, name, null);
+        }
+
+        /**
+         * A column whose values hold collections of objects with {@code children}, their {@link CollectionSchema#tree}, which the
+         * Arrow field carries under {@link BlockArrowFormatter#ESQL_CHILDREN_METADATA}, or {@code null} where its values hold none.
+         */
+        public Column(DataType esqlType, String name, @Nullable List<Map<String, Object>> children) {
             this.esqlType = esqlType;
             this.name = name;
+            this.children = children;
         }
     }
 
@@ -238,7 +256,29 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
         }
 
         private Schema arrowSchema() {
-            return new Schema(response.columns.stream().map(c -> arrowField(c.converter(), c.column().name, c.asList())).toList());
+            return new Schema(
+                response.columns.stream()
+                    .map(c -> withChildren(arrowField(c.converter(), c.column().name, c.asList()), c.column().children))
+                    .toList()
+            );
+        }
+
+        private static Field withChildren(Field field, @Nullable List<Map<String, Object>> children) {
+            if (children == null) {
+                return field;
+            }
+            FieldType type = field.getFieldType();
+            Map<String, String> metadata = new HashMap<>(type.getMetadata());
+            try (XContentBuilder json = JsonXContent.contentBuilder()) {
+                metadata.put(BlockArrowFormatter.ESQL_CHILDREN_METADATA, Strings.toString(json.value(children)));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            return new Field(
+                field.getName(),
+                new FieldType(type.isNullable(), type.getType(), type.getDictionary(), metadata),
+                field.getChildren()
+            );
         }
     }
 
@@ -484,6 +524,8 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
             case AGGREGATE_METRIC_DOUBLE -> state -> new AggregateMetricDoubleArrowFormatter(state, type);
             case EXPONENTIAL_HISTOGRAM -> state -> new ExponentialHistogramArrowFormatter(state, type);
             case FLATTENED -> state -> new BytesRefArrowFormatter.AsJson(state, type);
+            // nested: the json array of the nested objects of the row, which the coordinator wrote
+            case NESTED -> state -> new BytesRefArrowFormatter.AsJson(state, type, (value, scratch) -> value);
             // Geo grid cells don't fit in GeoArrow. Geohash and geohex are output as their long block value.
             // Geohash uses all 64 bits (60 bits of hash + 4 bits of level), so it's output as unsigned.
             // Geohex never sets bit 63, so signed int64 is fine.
@@ -505,7 +547,7 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
             case TIME_DURATION -> null;
             case DOC_DATA_TYPE -> null;
             case PARTIAL_AGG -> null;
-            case TIME_SERIES_METADATA_DATA_TYPE, NESTED -> null;
+            case TIME_SERIES_METADATA_DATA_TYPE -> null;
         };
     }
 }

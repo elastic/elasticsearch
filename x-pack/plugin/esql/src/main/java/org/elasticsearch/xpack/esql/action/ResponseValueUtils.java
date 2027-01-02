@@ -11,9 +11,11 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.compress.NotXContentException;
+import org.elasticsearch.common.io.stream.ReleasableBytesStreamOutput;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlock;
 import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DoubleBlock;
@@ -26,11 +28,16 @@ import org.elasticsearch.compute.data.LongRangeBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.TDigestBlock;
 import org.elasticsearch.compute.data.TDigestHolder;
+import org.elasticsearch.core.Streams;
 import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
+import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
+import org.elasticsearch.xpack.esql.common.collection.CollectionContainerCodec;
+import org.elasticsearch.xpack.esql.common.collection.CollectionSchema;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
@@ -59,7 +66,6 @@ import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.versionToS
  * Collection of static utility methods for helping transform response data between pages and values.
  */
 public final class ResponseValueUtils {
-
     /**
      * Returns an iterator of iterators over the values in the given pages. There is one iterator
      * for each block.
@@ -220,10 +226,32 @@ public final class ResponseValueUtils {
                 return TimeSeriesIdFieldMapper.encodeTsid(val);
             };
             case DENSE_VECTOR -> (block, offset, scratch) -> ((FloatBlock) block).getFloat(offset);
-            case FLATTENED -> (block, offset, scratch) -> ((BytesRefBlock) block).getBytesRef(offset, scratch).utf8ToString();
+            case FLATTENED, NESTED -> (block, offset, scratch) -> ((BytesRefBlock) block).getBytesRef(offset, scratch).utf8ToString();
             case NULL, UNSUPPORTED -> (block, offset, scratch) -> null;
             case SHORT, BYTE, FLOAT, HALF_FLOAT, SCALED_FLOAT, OBJECT, DATE_PERIOD, TIME_DURATION, DOC_DATA_TYPE, PARTIAL_AGG,
-                TIME_SERIES_METADATA_DATA_TYPE, NESTED -> throw EsqlIllegalArgumentException.illegalDataType(dataType);
+                TIME_SERIES_METADATA_DATA_TYPE -> throw EsqlIllegalArgumentException.illegalDataType(dataType);
         };
+    }
+
+    /**
+     * Appends to {@code target} one value of a column of the {@link DataType#NESTED} type, written by {@link CollectionContainerCodec}
+     * with {@code schema}, as the json array of its nested objects. Each child that has a value is written as a column of its type
+     * writes it. The circuit breaker of {@code blockFactory} accounts for the decoded objects and for the json while it is built.
+     */
+    public static void appendNestedAsJson(
+        BytesRefBlock.Builder target,
+        BlockFactory blockFactory,
+        BytesRef value,
+        CollectionSchema schema,
+        ZoneId zoneId
+    ) {
+        try (ReleasableBytesStreamOutput out = new ReleasableBytesStreamOutput(1024, blockFactory.bigArrays())) {
+            try (XContentBuilder builder = new XContentBuilder(JsonXContent.jsonXContent, Streams.noCloseStream(out))) {
+                PositionToXContent.nestedToXContent(builder, blockFactory, value, schema, zoneId);
+            }
+            target.appendBytesReference(out.bytes());
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 }

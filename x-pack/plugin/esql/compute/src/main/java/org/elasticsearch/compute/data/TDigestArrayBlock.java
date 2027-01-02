@@ -207,16 +207,25 @@ public final class TDigestArrayBlock extends AbstractDelegatingCompoundBlock<TDi
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
+        writeTo(out, false);
+    }
+
+    @Override
+    public void writeValuesTo(StreamOutput out) throws IOException {
+        writeTo(out, true);
+    }
+
+    private void writeTo(StreamOutput out, boolean values) throws IOException {
         if (out.getTransportVersion().supports(AbstractDelegatingCompoundBlock.MULTIVALUE_SUPPORT)) {
             writeMultiValueMetadata(out);
         } else if (doesHaveMultivaluedFields()) {
             throw new IllegalStateException("Cannot serialize multi-valued tdigest block on old transport version");
         }
-        Block.writeTypedBlock(encodedDigests, out);
-        Block.writeTypedBlock(minima, out);
-        Block.writeTypedBlock(maxima, out);
-        Block.writeTypedBlock(sums, out);
-        Block.writeTypedBlock(valueCounts, out);
+        Block.writeTypedBlock(encodedDigests, out, values);
+        Block.writeTypedBlock(minima, out, values);
+        Block.writeTypedBlock(maxima, out, values);
+        Block.writeTypedBlock(sums, out, values);
+        Block.writeTypedBlock(valueCounts, out, values);
     }
 
     public static TDigestArrayBlock readFrom(BlockStreamInput input) throws IOException {

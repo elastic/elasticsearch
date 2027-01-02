@@ -92,6 +92,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.analytics.mapper.EncodedTDigest;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.ResponseValueUtils;
+import org.elasticsearch.xpack.esql.common.collection.CollectionSchema;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
@@ -123,7 +124,9 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.nullValue;
 
 public class ArrowResponseTests extends ESTestCase {
 
@@ -249,6 +252,19 @@ public class ArrowResponseTests extends ESTestCase {
         "flattened",
         factory -> factory.newBytesRefBlockBuilder(0),
         block -> block.appendBytesRef(new BytesRef("{\"foo\": " + randomIntBetween(-42, 42) + "}")),
+        (b, i, s) -> b.getBytesRef(i, s).utf8ToString(),
+        (v, i) -> new String(v.get(i), StandardCharsets.UTF_8),
+        metadata -> {
+            assertEquals("arrow.json", metadata.get("ARROW:extension:name"));
+            assertEquals("", metadata.get("ARROW:extension:metadata"));
+        }
+    );
+
+    /** The json array of one nested object with a {@code long} field {@code n}, as the coordinator writes it. */
+    static final ValueType NESTED_VALUES = new ValueTypeImpl<BytesRefBlock.Builder, BytesRefBlock, VarCharVector>(
+        "nested",
+        factory -> factory.newBytesRefBlockBuilder(0),
+        block -> block.appendBytesRef(new BytesRef("[{\"n\":" + randomIntBetween(-42, 42) + "}]")),
         (b, i, s) -> b.getBytesRef(i, s).utf8ToString(),
         (v, i) -> new String(v.get(i), StandardCharsets.UTF_8),
         metadata -> {
@@ -685,6 +701,7 @@ public class ArrowResponseTests extends ESTestCase {
         Map.entry(DataType.TSID_DATA_TYPE, BINARY_VALUES),
         Map.entry(DataType.SOURCE, SOURCE_VALUES),
         Map.entry(DataType.FLATTENED, FLATTENED_VALUES),
+        Map.entry(DataType.NESTED, NESTED_VALUES),
 
         Map.entry(DataType.NULL, NULL_VALUES),
         Map.entry(DataType.UNSUPPORTED, NULL_VALUES),
@@ -2222,6 +2239,42 @@ public class ArrowResponseTests extends ESTestCase {
             assertTrue(vector.isNull(3));
 
             assertFalse(reader.loadNextBatch());
+        }
+    }
+
+    public void testNestedColumnCarriesTheTreeOfItsChildren() throws IOException {
+        BytesRefBlock block;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(1)) {
+            block = builder.appendBytesRef(new BytesRef("[{\"qty\":1}]")).build();
+        }
+        List<Map<String, Object>> children = CollectionSchema.of(CollectionSchema.Child.of("qty", DataType.LONG)).tree();
+        ArrowResponse response = new ArrowResponse(
+            List.of(new ArrowResponse.Column(DataType.NESTED, "items", children)),
+            List.of(new Page(block))
+        );
+        try (
+            block;
+            ReleasableBytesReference bytes = serializeBlocksDirectly(response);
+            ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+            VectorSchemaRoot root = reader.getVectorSchemaRoot()
+        ) {
+            Map<String, String> metadata = root.getSchema().findField("items").getMetadata();
+            assertThat(metadata.get(BlockArrowFormatter.ESQL_TYPE_METADATA), equalTo("nested"));
+            assertThat(metadata.get(BlockArrowFormatter.ESQL_CHILDREN_METADATA), equalTo("[{\"name\":\"qty\",\"type\":\"long\"}]"));
+            assertTrue(reader.loadNextBatch());
+            VarCharVector vector = (VarCharVector) root.getVector("items");
+            assertThat(new String(vector.get(0), StandardCharsets.UTF_8), equalTo("[{\"qty\":1}]"));
+        }
+    }
+
+    public void testColumnWithoutChildrenHasNoTree() throws IOException {
+        ArrowResponse response = new ArrowResponse(List.of(new ArrowResponse.Column(DataType.NESTED, "items")), List.of());
+        try (
+            ReleasableBytesReference bytes = serializeBlocksDirectly(response);
+            ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+            VectorSchemaRoot root = reader.getVectorSchemaRoot()
+        ) {
+            assertThat(root.getSchema().findField("items").getMetadata().get(BlockArrowFormatter.ESQL_CHILDREN_METADATA), nullValue());
         }
     }
 

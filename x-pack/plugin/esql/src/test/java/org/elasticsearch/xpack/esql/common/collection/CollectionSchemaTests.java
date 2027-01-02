@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.ChildTypes;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -92,6 +93,41 @@ public class CollectionSchemaTests extends ESTestCase {
         CollectionSchema schema = new CollectionSchema(children);
         children.clear();
         assertThat(schema.children(), contains(Child.of("qty", DataType.LONG)));
+    }
+
+    public void testTreeIsTheNameTypeAndChildrenOfEachChild() {
+        assertThat(
+            ITEMS.tree(),
+            equalTo(
+                List.of(
+                    Map.of("name", "qty", "type", "long"),
+                    Map.of("name", "dims.w", "type", "double"),
+                    Map.of("name", "parts", "type", "nested", "children", List.of(Map.of("name", "sku", "type", "keyword")))
+                )
+            )
+        );
+    }
+
+    public void testColumnMetadataIsTheTreeOfTheValueOfEachColumnThatHoldsOne() {
+        IndexNestedAttribute items = attribute(nested(Map.of("qty", value("qty", DataType.LONG), "sku", value("sku", DataType.KEYWORD))));
+        Attribute plain = new ReferenceAttribute(Source.EMPTY, null, "plain", DataType.NESTED, Nullability.TRUE, null, false);
+        Attribute id = new ReferenceAttribute(Source.EMPTY, null, "id", DataType.KEYWORD, Nullability.TRUE, null, false);
+        assertThat(
+            CollectionSchema.columnMetadata(List.of(id, items, plain)),
+            equalTo(
+                Map.of(
+                    items.id(),
+                    Map.of("children", List.of(Map.of("name", "qty", "type", "long"), Map.of("name", "sku", "type", "keyword")))
+                )
+            )
+        );
+    }
+
+    public void testAColumnThatHoldsNoValueHasNoValueSchema() {
+        assertThat(
+            CollectionSchema.ofValue(new ReferenceAttribute(Source.EMPTY, null, "plain", DataType.NESTED, Nullability.TRUE, null, false)),
+            nullValue()
+        );
     }
 
     public void testFromAnIndexNestedFieldIsTheTreeOfItsChildrenInPathOrder() {

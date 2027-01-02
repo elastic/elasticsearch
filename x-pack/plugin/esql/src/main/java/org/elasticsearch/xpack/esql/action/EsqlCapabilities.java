@@ -5298,6 +5298,23 @@ public class EsqlCapabilities {
         NESTED_COLLECTION_REFERENCE(NESTED_EXPAND.isEnabled()),
 
         /**
+         * The column of an index's nested parent holds the nested objects of its row in a query that discovers nested fields, one
+         * with {@code NESTED_EXPAND} or {@code NESTED_ANY}: the result returns it, and its copies, as an array of the objects, typed
+         * {@code nested}, in each row of a {@code NESTED_EXPAND} too. The nested parent of a {@code LOOKUP JOIN} index is still an
+         * unsupported column of nulls.
+         */
+        NESTED_COLLECTION_VALUE(NESTED_EXPAND.isEnabled()),
+
+        /**
+         * The nested parent of a {@code FORK} or of subqueries in {@code FROM} holds the nested objects of its row, as the row's branch
+         * read them, where every branch gives it nested objects or fills it with nulls. Its children are those of every branch. A child
+         * the branches give different types follows the rules of a column of different types: {@code FORK} rejects it, and subqueries
+         * give it the common type of its types, such as {@code date_nanos} for {@code date} and {@code date_nanos}, or leave it
+         * unsupported, out of every row, where there is none.
+         */
+        NESTED_COLLECTION_VALUE_ACROSS_MERGES(NESTED_EXPAND.isEnabled()),
+
+        /**
          * A full-text function over a child of {@code NESTED_EXPAND} searches, and scores, the child documents with the mapping of the
          * field, as it does inside {@code NESTED_ANY}. Nodes without this reject it, so a mixed cluster must not run tests of the
          * new behavior.

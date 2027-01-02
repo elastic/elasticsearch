@@ -143,6 +143,12 @@ public final class ConstantNullBlock extends AbstractBlockRefCounted
         out.writeVInt(getPositionCount());
     }
 
+    /** Its bytes depend on its position count alone. */
+    @Override
+    public void writeValuesTo(StreamOutput out) throws IOException {
+        writeTo(out);
+    }
+
     @Override
     public MvOrdering mvOrdering() {
         return MvOrdering.UNORDERED;

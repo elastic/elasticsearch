@@ -139,6 +139,7 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.eql.action.EqlSearchRequest;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
+import org.elasticsearch.xpack.esql.common.collection.CollectionSchema;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -155,6 +156,8 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
+import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.AsyncConnectorSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
@@ -200,7 +203,9 @@ import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunctio
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildSearch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildren;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedContainerPackOperator;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandOperator;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedValueJsonOperator;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.inference.InferenceService;
@@ -1142,7 +1147,74 @@ public class LocalExecutionPlanner {
     }
 
     private PhysicalOperation planFieldExtractNode(FieldExtractExec fieldExtractExec, LocalExecutionPlannerContext context) {
+        if (fieldExtractExec.attributesToExtract().stream().anyMatch(LocalExecutionPlanner::isNestedParent)) {
+            return planFieldExtractWithNestedParents(fieldExtractExec, context);
+        }
         return physicalOperationProviders.fieldExtractPhysicalOperation(fieldExtractExec, plan(fieldExtractExec.child(), context), context);
+    }
+
+    private static boolean isNestedParent(Attribute attribute) {
+        return attribute instanceof FieldAttribute field && field.dataType() == DataType.NESTED;
+    }
+
+    /**
+     * Extracts the other fields as usual, then the value of each nested parent with {@link #planNestedValue}, which reads it from the
+     * child documents of the row's document rather than from a field of that document.
+     */
+    private PhysicalOperation planFieldExtractWithNestedParents(FieldExtractExec fieldExtractExec, LocalExecutionPlannerContext context) {
+        List<FieldAttribute> nested = new ArrayList<>();
+        List<Attribute> others = new ArrayList<>();
+        for (Attribute attribute : fieldExtractExec.attributesToExtract()) {
+            if (isNestedParent(attribute)) {
+                nested.add((FieldAttribute) attribute);
+            } else {
+                others.add(attribute);
+            }
+        }
+        PhysicalOperation source = plan(fieldExtractExec.child(), context);
+        if (others.isEmpty() == false) {
+            source = physicalOperationProviders.fieldExtractPhysicalOperation(
+                fieldExtractExec.withAttributesToExtract(others),
+                source,
+                context
+            );
+        }
+        for (FieldAttribute parent : nested) {
+            source = planNestedValue(parent, source.layout.get(fieldExtractExec.sourceAttribute().id()).channel(), source, context);
+        }
+        return source;
+    }
+
+    /**
+     * Reads the value of the parent of nested objects: for each row, its nested objects with the fields the column carries, packed by
+     * {@link NestedContainerPackOperator}. Where a query can read none of their fields, they are objects without fields. A parent read
+     * back without its fields, as one an older node planned, reads as nulls.
+     */
+    private PhysicalOperation planNestedValue(
+        FieldAttribute parent,
+        int docChannel,
+        PhysicalOperation source,
+        LocalExecutionPlannerContext context
+    ) {
+        NestedEsField field = parent.field() instanceof NestedEsField nested ? nested : null;
+        CollectionSchema schema = field == null ? CollectionSchema.of() : CollectionSchema.ofValue(field);
+        List<String> names = schema.children().stream().map(CollectionSchema.Child::name).toList();
+        List<UnionTypeEsField> unionTypes = names.stream()
+            .map(name -> field.childFields().get(name) instanceof UnionTypeEsField union ? union : null)
+            .toList();
+        NestedChildren.Factory children = field == null
+            ? null
+            : NestedChildren.factory(
+                context.shardContexts,
+                parent.fieldName().string(),
+                names,
+                schema.children().stream().map(CollectionSchema.Child::type).toList(),
+                unionTypes,
+                context.plannerSettings,
+                configuration
+            );
+        Layout layout = source.layout.builder().append(parent).build();
+        return source.with(new NestedContainerPackOperator.Factory(docChannel, children, schema), layout);
     }
 
     private PhysicalOperation planReadDimsNode(ReadDimsExec readDimsExec, LocalExecutionPlannerContext context) {
@@ -1269,8 +1341,8 @@ public class LocalExecutionPlanner {
     }
 
     private PhysicalOperation planOutput(OutputExec outputExec, LocalExecutionPlannerContext context) {
-        PhysicalOperation source = plan(outputExec.child(), context);
         var output = outputExec.output();
+        PhysicalOperation source = withNestedValuesAsJson(plan(outputExec.child(), context), output);
 
         return source.withSink(
             new OutputOperatorFactory(
@@ -1278,6 +1350,33 @@ public class LocalExecutionPlanner {
                 alignPageToAttributes(output, source.layout),
                 outputExec.getPageConsumer()
             ),
+            source.layout
+        );
+    }
+
+    /**
+     * {@code source} with each column of {@code output} that holds nested objects given as their json, see
+     * {@link NestedValueJsonOperator}, with the schema of its value, see {@link CollectionSchema#ofValue(Attribute)}.
+     */
+    private PhysicalOperation withNestedValuesAsJson(PhysicalOperation source, List<Attribute> output) {
+        List<Integer> channels = new ArrayList<>();
+        List<CollectionSchema> schemas = new ArrayList<>();
+        for (Attribute attribute : output) {
+            CollectionSchema schema = CollectionSchema.ofValue(attribute);
+            if (schema != null) {
+                int channel = source.layout.get(attribute.id()).channel();
+                if (channels.contains(channel) == false) {
+                    channels.add(channel);
+                    schemas.add(schema);
+                }
+            }
+        }
+        if (channels.isEmpty()) {
+            return source;
+        }
+        int[] channelArray = channels.stream().mapToInt(Integer::intValue).toArray();
+        return source.with(
+            new NestedValueJsonOperator.Factory(channelArray, schemas, QuerySettings.TIME_ZONE.get(configuration.resolvedSettings())),
             source.layout
         );
     }
@@ -1342,8 +1441,8 @@ public class LocalExecutionPlanner {
     }
 
     private PhysicalOperation planStreamingOutput(StreamingOutputExec exec, LocalExecutionPlannerContext context) {
-        PhysicalOperation source = plan(exec.child(), context);
         var output = exec.output();
+        PhysicalOperation source = withNestedValuesAsJson(plan(exec.child(), context), output);
         Function<Page, Page> alignment = alignPageToAttributes(output, source.layout);
         return source.withSink(new StreamingPageOperator.Factory(exec.pageStream(), alignment), source.layout);
     }

@@ -154,6 +154,25 @@ public final class Expressions {
         }).toList());
     }
 
+    /**
+     * Keep the nested fields the columns of {@code existingOutput} carry. The analyzer gives a column of a merge the nested field with
+     * the children of every branch, which a column rebuilt from the branches does not have.
+     */
+    public static List<Attribute> keepExistingNestedFields(List<Attribute> converted, List<Attribute> existingOutput) {
+        Map<String, Attribute> existing = new HashMap<>();
+        for (Attribute attr : existingOutput) {
+            if (attr instanceof NestedAttribute<?>) {
+                existing.put(attr.name(), attr);
+            }
+        }
+        if (existing.isEmpty()) {
+            return converted;
+        }
+        List<Attribute> kept = new ArrayList<>(converted);
+        kept.replaceAll(attr -> attr.dataType() == DataType.NESTED ? existing.getOrDefault(attr.name(), attr) : attr);
+        return kept;
+    }
+
     public static boolean anyMatch(List<? extends Expression> exps, Predicate<? super Expression> predicate) {
         for (Expression exp : exps) {
             if (exp.anyMatch(predicate)) {

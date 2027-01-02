@@ -240,6 +240,12 @@ public final class DoubleRangeArrayBlock extends AbstractBlockRefCounted impleme
         Block.writeTypedBlock(toBlock, out);
     }
 
+    @Override
+    public void writeValuesTo(StreamOutput out) throws IOException {
+        Block.writeTypedBlock(fromBlock, out, true);
+        Block.writeTypedBlock(toBlock, out, true);
+    }
+
     public static Block readFrom(BlockStreamInput in) throws IOException {
         boolean success = false;
         DoubleBlock from = null;

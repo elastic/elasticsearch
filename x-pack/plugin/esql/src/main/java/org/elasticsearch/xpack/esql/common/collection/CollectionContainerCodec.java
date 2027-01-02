@@ -11,6 +11,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.ByteBufferStreamInput;
 import org.elasticsearch.common.io.stream.ReleasableBytesStreamOutput;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -24,7 +25,10 @@ import java.nio.ByteBuffer;
 
 /**
  * Stores a {@link CollectionContainer} as a single bytes value: a format byte, then the page of objects. The page uses the blocks'
- * own wire format, so every type and multivalue a block holds survives. The value holds no schema: the reader passes the
+ * own wire format, so every type and multivalue a block holds survives, written by {@link Page#writeValuesTo}: collections with
+ * the same values give the same bytes, however the blocks that hold them are stored, which {@code DEDUP} and {@code LIMIT BY}
+ * rely on as they compare and group the values of a column by their bytes. A child of a type whose blocks have no such encoding,
+ * see {@link Block#writeValuesTo}, is written by its storage. The value holds no schema: the reader passes the
  * {@link CollectionSchema} the value was written with, which the plan knows. Producer and consumer can be nodes of different
  * versions, so both read and write the value at {@link #VERSION}.
  * <p>
@@ -43,6 +47,7 @@ import java.nio.ByteBuffer;
  *     <li>A leading format byte names the layout of the rest, so a reader rejects a layout it does not know instead of misreading
  *     it. That does not make a new layout safe to write: it needs a transport version of its own, and the layout before it has to
  *     be written until every node supports that version.</li>
+ *     <li>Every value of a column must be written in one layout, as values are compared by their bytes.</li>
  * </ul>
  */
 public final class CollectionContainerCodec {
@@ -61,7 +66,7 @@ public final class CollectionContainerCodec {
         try (ReleasableBytesStreamOutput out = new ReleasableBytesStreamOutput(1024, blockFactory.bigArrays())) {
             out.setTransportVersion(VERSION);
             out.writeByte(FORMAT);
-            collection.page().writeTo(out);
+            collection.page().writeValuesTo(out);
             int length = out.size();
             target.appendBytesReference(out.bytes());
             return length;

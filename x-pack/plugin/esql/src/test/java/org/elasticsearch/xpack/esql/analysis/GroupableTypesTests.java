@@ -162,8 +162,15 @@ public class GroupableTypesTests extends AnalyzerTestCase {
     /**
      * Groupable without {@code ==}. An indirect counter is accepted as a grouping expression even though the
      * counter types themselves are not groupable; that exception is {@link #testIndirectCounterStaysAccepted}.
+     * {@code DEDUP} groups a {@code nested} column by its packed objects, while {@code ==} on it is a read of the
+     * collection as a value, which {@code CollectionColumnBoundary} rejects.
      */
-    private static final Set<DataType> GROUPABLE_WITHOUT_EQUALS = Set.of(DataType.NULL, DataType.SOURCE, DataType.TSID_DATA_TYPE);
+    private static final Set<DataType> GROUPABLE_WITHOUT_EQUALS = Set.of(
+        DataType.NULL,
+        DataType.SOURCE,
+        DataType.TSID_DATA_TYPE,
+        DataType.NESTED
+    );
 
     /**
      * {@code ==} exists, and the type stays non-groupable. Making {@code date_range} groupable is a follow-up.

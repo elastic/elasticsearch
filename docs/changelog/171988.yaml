@@ -1,0 +1,6 @@
+pr: 171988
+summary: "ESQL: Verify KNN query vector is constant after optimization"
+area: ES|QL
+type: bug
+issues:
+  - 171833

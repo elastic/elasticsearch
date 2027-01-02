@@ -626,6 +626,9 @@ public class Knn extends SingleFieldFullTextFunction implements OptionalArgument
 
     @Override
     public void postOptimizationVerification(Failures failures) {
+        // Inherited check that the query vector is a constant; without it a
+        // non-constant vector fails later with a 500 instead of a 400.
+        super.postOptimizationVerification(failures);
         // Check that a k has been set. Runtime searches are evaluated per row and don't use k.
         if (false == isRuntimeSearch() && false == hasK()) {
             failures.add(

@@ -1826,6 +1826,17 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
      * Non-foldable pattern (a field reference) must be rejected at post-optimization verification
      * with an error indicating the argument must be a constant.
      */
+    /**
+     * A non-constant KNN query vector (a field reference) must be rejected at
+     * post-optimization verification with a validation error, not fail later
+     * with a 500 when the query is evaluated.
+     */
+    public void testKnnNonConstantQueryVectorReportsError() {
+        var err = error(subqueryAnalyzer().query("from colors | eval qvec = rgb_vector | where knn(rgb_vector, qvec) | limit 10"));
+        assertThat(err, containsString("Query must be a constant string"));
+        assertThat(err, containsString("[knn(rgb_vector, qvec)]"));
+    }
+
     public void testLikeNonFoldablePatternReportsError() {
         assumeTrue("requires like_rlike_constant_expression", EsqlCapabilities.Cap.LIKE_RLIKE_CONSTANT_EXPRESSION.isEnabled());
         var err = error(defaultAnalyzer().query("from test | where first_name like last_name"));

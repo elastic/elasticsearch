@@ -556,3 +556,8 @@ tests:
   - :x-pack:plugin:logsdb:qa:rolling-upgrade:v9.5.10#bwcTest
   method: testIndexingLogsdb
   issue: https://github.com/elastic/elasticsearch/issues/172044
+- class: org.elasticsearch.xpack.esql.plugin.EsqlSearchLoadIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testExternalCsvOnCoordinatorReportsSearchLoad
+  issue: https://github.com/elastic/elasticsearch/issues/172046

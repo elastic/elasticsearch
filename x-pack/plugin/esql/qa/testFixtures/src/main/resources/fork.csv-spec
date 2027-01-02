@@ -1624,3 +1624,22 @@ emp_no:integer | first_name:integer | c:long | _fork:keyword
 10002          | 7                  | 1      | fork1
 10003          | 5                  | 1      | fork2
 ;
+
+// One grouping changes the type of a column and a second grouping aliases that column, in FORK branches with INLINE STATS.
+forkBranchesWithInlineStatsShadowingAndAliasOfShadowedColumn
+required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
+required_capability: fix_grouping_shadowing_read_column
+
+FROM employees
+| KEEP emp_no, first_name
+| FORK (WHERE emp_no <= 10002 | INLINE STATS c = COUNT(*) BY first_name = LENGTH(first_name), original = first_name)
+       (WHERE emp_no == 10003 | INLINE STATS c = COUNT(*) BY first_name = LENGTH(first_name), original = first_name)
+| KEEP emp_no, first_name, original, c, _fork
+| SORT emp_no
+;
+
+emp_no:integer | first_name:integer | original:keyword | c:long | _fork:keyword
+10001          | 6                  | Georgi           | 1      | fork1
+10002          | 7                  | Bezalel          | 1      | fork1
+10003          | 5                  | Parto            | 1      | fork2
+;

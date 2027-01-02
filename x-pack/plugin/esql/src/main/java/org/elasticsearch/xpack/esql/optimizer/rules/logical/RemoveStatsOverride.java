@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.util.Maps;
+import org.elasticsearch.xpack.esql.analysis.rules.RenameShadowingGroupings;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
@@ -54,9 +55,9 @@ public final class RemoveStatsOverride extends OptimizerRules.OptimizerRule<Aggr
 
     /**
      * Same as {@link #keepLastNamedExpression(List)} but reports shadow messages via {@code warn}
-     * (e.g. deferred analysis warnings in {@link TranslateTimeSeriesAggregate}).
+     * (e.g. deferred analysis warnings in {@link TranslateTimeSeriesAggregate} and {@link RenameShadowingGroupings}).
      */
-    static <T extends Expression> List<T> keepLastNamedExpression(List<T> list, Consumer<String> warn) {
+    public static <T extends Expression> List<T> keepLastNamedExpression(List<T> list, Consumer<String> warn) {
         var newList = new ArrayList<>(list);
         var expressionsByName = Maps.<String, T>newMapWithExpectedSize(list.size());
 

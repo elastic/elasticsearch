@@ -37,6 +37,7 @@ import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
 import org.elasticsearch.xpack.esql.analysis.rules.CollectionColumnBoundary;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
+import org.elasticsearch.xpack.esql.analysis.rules.RenameShadowingGroupings;
 import org.elasticsearch.xpack.esql.analysis.rules.ReplaceAnyParams;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveFunctions;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlight;
@@ -454,12 +455,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         // verify throws on failure, so we only reach here once the plan is valid: flush the warnings deferred during analysis, and
         // record FILLNULL usage detail from the pre-analysis plan, where a target pattern is still told apart from an explicit name.
         verifier.recordFillNullUsage(plan);
+        // After verification, so its messages only show the names in the query, and after DESCRIBE dropped the input it describes.
+        LogicalPlan renamed = RenameShadowingGroupings.rename(replaceDescribe(verified), context().deferredHeaderWarnings()::add);
         context().deferredHeaderWarnings().forEach(HeaderWarning::addWarning);
         String viewBoundaryWarning = viewBoundaryNullFillWarning(context().viewBoundaryNullFills());
         if (viewBoundaryWarning != null) {
             HeaderWarning.addWarning(viewBoundaryWarning);
         }
-        return replaceDescribe(verified);
+        return renamed;
     }
 
     /**

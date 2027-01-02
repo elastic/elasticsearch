@@ -24,6 +24,7 @@ import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.set.Sets;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.http.HttpTransportSettings;
@@ -355,7 +356,7 @@ public final class ThreadContext implements Writeable {
      */
     public Writeable captureAsWriteable() {
         final ThreadContextStruct context = threadLocal.get();
-        return out -> context.writeTo(out, defaultHeader);
+        return out -> context.writeTo(out, defaultHeader, null);
     }
 
     /**
@@ -532,7 +533,14 @@ public final class ThreadContext implements Writeable {
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
-        threadLocal.get().writeTo(out, defaultHeader);
+        writeTo(out, null);
+    }
+
+    /**
+     * Writes this context with the named request header first, if present, so a reader can inspect it before reading the remaining headers.
+     */
+    public void writeTo(StreamOutput out, @Nullable String firstRequestHeader) throws IOException {
+        threadLocal.get().writeTo(out, defaultHeader, firstRequestHeader);
     }
 
     /**
@@ -1141,7 +1149,7 @@ public final class ThreadContext implements Writeable {
             return putHeaders(newHeaders);
         }
 
-        private void writeTo(StreamOutput out, Map<String, String> defaultHeaders) throws IOException {
+        private void writeTo(StreamOutput out, Map<String, String> defaultHeaders, @Nullable String firstRequestHeader) throws IOException {
             final Map<String, String> requestHeaders;
             if (defaultHeaders.isEmpty()) {
                 requestHeaders = this.requestHeaders;
@@ -1150,7 +1158,21 @@ public final class ThreadContext implements Writeable {
                 requestHeaders.putAll(this.requestHeaders);
             }
 
-            out.writeMap(requestHeaders, StreamOutput::writeString);
+            final String firstValue = firstRequestHeader == null ? null : requestHeaders.get(firstRequestHeader);
+            if (firstValue == null) {
+                out.writeMap(requestHeaders, StreamOutput::writeString);
+            } else {
+                // Same wire format as writeMap, with the selected entry first.
+                out.writeVInt(requestHeaders.size());
+                out.writeString(firstRequestHeader);
+                out.writeString(firstValue);
+                for (Map.Entry<String, String> entry : requestHeaders.entrySet()) {
+                    if (entry.getKey().equals(firstRequestHeader) == false) {
+                        out.writeString(entry.getKey());
+                        out.writeString(entry.getValue());
+                    }
+                }
+            }
             out.writeMap(responseHeaders, StreamOutput::writeStringCollection);
         }
     }

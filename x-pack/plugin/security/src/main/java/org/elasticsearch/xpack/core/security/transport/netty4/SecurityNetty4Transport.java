@@ -23,6 +23,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.network.NetworkService;
+import org.elasticsearch.common.network.ThreadWatchdog;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.PageCacheRecycler;
@@ -49,6 +50,7 @@ import org.elasticsearch.xpack.core.ssl.SSLService;
 import org.elasticsearch.xpack.core.ssl.SslProfile;
 import org.elasticsearch.xpack.security.authc.RemoteClusterAuthenticationService;
 
+import java.io.StreamCorruptedException;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.Collections;
@@ -167,7 +169,13 @@ public class SecurityNetty4Transport extends Netty4Transport {
             return new InboundPipeline(
                 getStatsTracker(),
                 threadPool.relativeTimeInMillisSupplier(),
-                new InboundDecoder(recycler, RemoteClusterPortSettings.MAX_REQUEST_HEADER_SIZE.get(settings), SERVER),
+                new InboundDecoder(
+                    recycler,
+                    RemoteClusterPortSettings.MAX_REQUEST_HEADER_SIZE.get(settings),
+                    RemoteClusterPortSettings.MAX_AUTHENTICATED_REQUEST_HEADER_SIZE.get(settings),
+                    RemoteClusterPortSettings.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER,
+                    SERVER
+                ),
                 new InboundAggregator(
                     getInflightBreaker(),
                     getRequestHandlers()::getHandler,
@@ -176,6 +184,24 @@ public class SecurityNetty4Transport extends Netty4Transport {
                 ),
                 this::inboundMessage
             ) {
+                // only accessed on the channel's event loop
+                private boolean awaitingOversizedHeaderAuthorization;
+
+                // getInboundPipeline runs on the channel's event loop, the thread that runs the continuation of an oversized header
+                private final ThreadWatchdog.ActivityTracker activityTracker = getActivityTrackerForCurrentThread();
+
+                /**
+                 * Runs inline when already on the channel's event loop, so an authentication that completes before returning, as it
+                 * does for a cached API key, resumes reads without a further task.
+                 */
+                private void runOnEventLoop(Runnable runnable) {
+                    if (channel.eventLoop().inEventLoop()) {
+                        runnable.run();
+                    } else {
+                        channel.eventLoop().execute(runnable);
+                    }
+                }
+
                 @Override
                 protected void headerReceived(Header header) {
                     if (header.isHandshake() == false) {
@@ -201,12 +227,60 @@ public class SecurityNetty4Transport extends Netty4Transport {
                                     );
                                     channel.eventLoop()
                                         .submit(() -> channel.pipeline().fireExceptionCaught(new HeaderValidationException(header, e)));
-                                }), () -> channel.config().setAutoRead(true))
+                                }), () -> runOnEventLoop(() -> {
+                                    // while an oversized header awaits authorization the decoder consumes nothing, so only that
+                                    // authentication may resume reads
+                                    if (awaitingOversizedHeaderAuthorization == false) {
+                                        channel.config().setAutoRead(true);
+                                    }
+                                }))
                             );
                         }
                     }
                     // go on with the message parts
                     super.headerReceived(header);
+                }
+
+                @Override
+                protected void oversizedHeaderAuthorizationRequired(TcpChannel tcpChannel, String credentials) {
+                    assert channel.eventLoop().inEventLoop() : Thread.currentThread().getName();
+                    // only the credentials have been buffered beyond the fixed header; read nothing more until they authenticate
+                    awaitingOversizedHeaderAuthorization = true;
+                    channel.config().setAutoRead(false);
+                    try (ThreadContext.StoredContext ignore = threadPool.getThreadContext().newStoredContext()) {
+                        remoteClusterAuthenticationService.authenticateHeaders(
+                            Map.of(RemoteClusterPortSettings.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER, credentials),
+                            ActionListener.wrap(aVoid -> channel.eventLoop().execute(() -> {
+                                // decodes and dispatches the pending bytes like channelRead, so the watchdog must see it as a read
+                                activityTracker.startActivity();
+                                try {
+                                    logger.debug("Transport CCS credentials authenticated for oversized header on channel [{}]", channel);
+                                    awaitingOversizedHeaderAuthorization = false;
+                                    channel.config().setAutoRead(true);
+                                    try {
+                                        oversizedHeaderAuthorized(tcpChannel);
+                                    } catch (Exception e) {
+                                        channel.pipeline().fireExceptionCaught(e);
+                                    }
+                                } finally {
+                                    activityTracker.stopActivity();
+                                }
+                            }), e -> {
+                                logger.debug(
+                                    "Transport CCS credentials authentication FAIL for oversized header with [{}], closing channel [{}]",
+                                    e.getMessage(),
+                                    channel
+                                );
+                                final StreamCorruptedException rejection = new StreamCorruptedException(
+                                    "header exceeds limit of ["
+                                        + RemoteClusterPortSettings.MAX_REQUEST_HEADER_SIZE.get(settings)
+                                        + "] and its cross cluster credentials failed to authenticate"
+                                );
+                                // reads stay paused, because the channel is being closed
+                                channel.eventLoop().execute(() -> channel.pipeline().fireExceptionCaught(rejection));
+                            })
+                        );
+                    }
                 }
             };
         }

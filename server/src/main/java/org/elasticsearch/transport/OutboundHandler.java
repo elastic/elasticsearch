@@ -250,6 +250,13 @@ public final class OutboundHandler {
         try {
             // The constructor charges the first page, so it can trip too.
             byteStreamOutput = new RecyclerBytesStreamOutput(recycler, circuitBreaker);
+            final ThreadContext threadContext = threadPool.getThreadContext();
+            // The fulfilling cluster authenticates the credentials before reading the rest of an oversized header.
+            final boolean credentialsFirst = messageDirection == MessageDirection.REQUEST
+                && RemoteClusterPortSettings.REMOTE_CLUSTER_PROFILE.equals(channel.getProfile());
+            final Writeable contextHeaders = credentialsFirst
+                ? out -> threadContext.writeTo(out, RemoteClusterPortSettings.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER)
+                : threadContext;
             message = serialize(
                 messageDirection,
                 action,
@@ -258,7 +265,7 @@ public final class OutboundHandler {
                 version,
                 compressionScheme,
                 writeable,
-                threadPool.getThreadContext(),
+                contextHeaders,
                 byteStreamOutput,
                 recycler
             );
@@ -310,7 +317,7 @@ public final class OutboundHandler {
         TransportVersion version,
         Compression.Scheme compressionScheme,
         Writeable writeable,
-        ThreadContext threadContext,
+        Writeable contextHeaders,
         RecyclerBytesStreamOutput byteStreamOutput,
         Recycler<BytesRef> recycler
     ) throws IOException {
@@ -318,7 +325,7 @@ public final class OutboundHandler {
         assert byteStreamOutput.position() == 0;
         byteStreamOutput.setTransportVersion(version);
         byteStreamOutput.skip(TcpHeader.HEADER_SIZE);
-        threadContext.writeTo(byteStreamOutput);
+        contextHeaders.writeTo(byteStreamOutput);
         if (messageDirection == MessageDirection.REQUEST) {
             // although we won't write a v8 handshake in production, tests for reading v8 handshakes need this condition for writing
             if (version.equals(TransportHandshaker.V8_HANDSHAKE_VERSION)) {

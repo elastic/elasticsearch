@@ -382,6 +382,15 @@ public class Netty4Transport extends TcpTransport {
         );
     }
 
+    /**
+     * The thread watchdog's activity tracker for the calling thread. Work that processes network reads outside of
+     * {@link Netty4MessageInboundHandler} must report its activity to the tracker of the channel's event loop thread, which is the thread
+     * that calls {@link #getInboundPipeline}, so that the watchdog notices if that thread gets stuck.
+     */
+    protected final ThreadWatchdog.ActivityTracker getActivityTrackerForCurrentThread() {
+        return threadWatchdog.getActivityTrackerForCurrentThread();
+    }
+
     protected InboundPipeline getInboundPipeline(Channel ch, boolean isRemoteClusterServerChannel) {
         return new InboundPipeline(
             getStatsTracker(),

@@ -73,6 +73,32 @@ public class InboundPipeline implements Releasable {
         }
     }
 
+    /**
+     * Lets decoding continue past the oversized header announced by {@link #oversizedHeaderAuthorizationRequired}, and decodes the bytes
+     * that are already pending. Does nothing if the pipeline closed while the header was being authorized. Must be called on the same
+     * thread as {@link #handleBytes}.
+     *
+     * @param channel the channel that was passed to {@link #oversizedHeaderAuthorizationRequired}
+     */
+    protected final void oversizedHeaderAuthorized(TcpChannel channel) throws IOException {
+        if (uncaughtException != null) {
+            throw new IllegalStateException("Pipeline state corrupted by uncaught exception", uncaughtException);
+        }
+        if (isClosed) {
+            return;
+        }
+        decoder.authorizeOversizedHeader();
+        if (pending.isEmpty()) {
+            return;
+        }
+        try {
+            doHandleBytes(channel);
+        } catch (Exception e) {
+            uncaughtException = e;
+            throw e;
+        }
+    }
+
     private void doHandleBytes(TcpChannel channel) throws IOException {
         do {
             CheckedConsumer<Object, IOException> decodeConsumer = f -> forwardFragment(channel, f);
@@ -104,6 +130,9 @@ public class InboundPipeline implements Releasable {
     private void forwardFragment(TcpChannel channel, Object fragment) throws IOException {
         if (fragment instanceof Header) {
             headerReceived((Header) fragment);
+        } else if (fragment instanceof InboundDecoder.OversizedHeaderAuthorizationRequired(String credentials)) {
+            assert aggregator.isAggregating() == false;
+            oversizedHeaderAuthorizationRequired(channel, credentials);
         } else if (fragment instanceof Compression.Scheme) {
             assert aggregator.isAggregating();
             aggregator.updateCompressionScheme((Compression.Scheme) fragment);
@@ -124,6 +153,14 @@ public class InboundPipeline implements Releasable {
     protected void headerReceived(Header header) {
         assert aggregator.isAggregating() == false;
         aggregator.headerReceived(header);
+    }
+
+    /**
+     * Called when the decoder pauses on an oversized header to have the credentials at its start authorized. Implementations must
+     * eventually either call {@link #oversizedHeaderAuthorized} with {@code channel} or close the channel.
+     */
+    protected void oversizedHeaderAuthorizationRequired(TcpChannel channel, String credentials) {
+        throw new IllegalStateException("this pipeline does not authorize oversized headers");
     }
 
     private void releasePendingBytes(int bytesConsumed) {

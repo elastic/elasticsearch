@@ -427,6 +427,10 @@ public class PersistentTasksNodeService implements ClusterStateListener {
             state = AllocatedPersistentTask.State.valueOf(in.readString());
         }
 
+        AllocatedPersistentTask.State getState() {
+            return state;
+        }
+
         @Override
         public String getWriteableName() {
             return NAME;

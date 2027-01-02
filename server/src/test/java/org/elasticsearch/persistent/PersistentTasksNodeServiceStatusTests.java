@@ -23,7 +23,7 @@ public class PersistentTasksNodeServiceStatusTests extends AbstractWireSerializi
 
     @Override
     protected Status mutateInstance(Status instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        return new Status(randomValueOtherThan(instance.getState(), () -> randomFrom(AllocatedPersistentTask.State.values())));
     }
 
     @Override

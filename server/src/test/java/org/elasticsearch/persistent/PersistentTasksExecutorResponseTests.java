@@ -21,24 +21,22 @@ public class PersistentTasksExecutorResponseTests extends AbstractWireSerializin
 
     @Override
     protected PersistentTaskResponse createTestInstance() {
-        if (randomBoolean()) {
-            return new PersistentTaskResponse(
-                new PersistentTask<PersistentTaskParams>(
-                    UUIDs.base64UUID(),
-                    TestPersistentTasksExecutor.NAME,
-                    new TestPersistentTasksPlugin.TestParams("test"),
-                    randomLong(),
-                    PersistentTasks.INITIAL_ASSIGNMENT
-                )
-            );
-        } else {
-            return new PersistentTaskResponse((PersistentTask<?>) null);
-        }
+        return new PersistentTaskResponse(randomBoolean() ? createTask() : null);
+    }
+
+    private static PersistentTask<PersistentTaskParams> createTask() {
+        return new PersistentTask<>(
+            UUIDs.base64UUID(),
+            TestPersistentTasksExecutor.NAME,
+            new TestPersistentTasksPlugin.TestParams("test"),
+            randomLong(),
+            PersistentTasks.INITIAL_ASSIGNMENT
+        );
     }
 
     @Override
     protected PersistentTaskResponse mutateInstance(PersistentTaskResponse instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        return new PersistentTaskResponse(instance.getTask() == null ? createTask() : null);
     }
 
     @Override

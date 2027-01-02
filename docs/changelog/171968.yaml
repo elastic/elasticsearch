@@ -1,0 +1,6 @@
+area: DLM
+issues:
+ - 167122
+pr: 171968
+summary: "DLM frozen: check the force merged index when skipping force merge"
+type: bug

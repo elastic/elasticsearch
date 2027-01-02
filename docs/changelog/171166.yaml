@@ -1,0 +1,5 @@
+pr: 171166
+summary: Correct the ES|QL cross-cluster security model requirement in the docs
+area: ES|QL
+type: docs
+issues: []

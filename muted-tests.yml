@@ -459,11 +459,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/170178
-- class: org.elasticsearch.xpack.security.authc.esnative.ReservedRealmElasticAutoconfigIntegTests
-  tasks:
-  - :x-pack:plugin:security:internalClusterTest
-  method: testAutoconfigSucceedsAfterPromotionFailure
-  issue: https://github.com/elastic/elasticsearch/issues/171538
 - class: org.elasticsearch.xpack.esql.CsvLoadAllFromLoadIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest

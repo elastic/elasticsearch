@@ -2728,6 +2728,20 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
         assertArrayEquals("Parsed vector is not equal to normalized original.", vector, vectorField.vectorValue(), 0.001f);
     }
 
+    public void testCosineDenseVectorNormalizesNearUnitValues() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(
+            fieldMapping(b -> new DenseVectorMappingBuilder().dims(2).index(true).similarity(VectorSimilarity.COSINE).build(b))
+        );
+        float[] vector = { 0.8f * 1.0004f, 0.6f * 1.0004f };
+        ParsedDocument doc = mapper.parse(source(b -> b.array("field", vector)));
+
+        var vectorField = asInstanceOf(KnnFloatVectorField.class, doc.rootDoc().getField("field"));
+        assertArrayEquals(new float[] { 0.8f, 0.6f }, vectorField.vectorValue(), 0.000001f);
+        IndexableField magnitudeField = doc.rootDoc().getField("field" + DenseVectorFieldMapper.COSINE_MAGNITUDE_FIELD_SUFFIX);
+        assertNotNull(magnitudeField);
+        assertEquals(1.0004f, Float.intBitsToFloat(magnitudeField.numericValue().intValue()), 0.000001f);
+    }
+
     public void testCosineDenseVectorValuesOlderIndexVersions() throws IOException {
         final int dims = randomIntBetween(64, 2048);
         VectorSimilarity similarity = VectorSimilarity.COSINE;

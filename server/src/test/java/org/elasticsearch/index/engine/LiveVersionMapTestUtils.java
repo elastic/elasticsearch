@@ -16,6 +16,8 @@ import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.index.translog.Translog;
 
+import java.util.Map;
+
 import static org.elasticsearch.test.ESTestCase.randomBoolean;
 import static org.elasticsearch.test.ESTestCase.randomInt;
 import static org.elasticsearch.test.ESTestCase.randomNonNegativeLong;
@@ -89,6 +91,18 @@ public class LiveVersionMapTestUtils {
 
     public static int versionLookupSize(LiveVersionMap.VersionLookup lookup) {
         return lookup.size();
+    }
+
+    public static LiveVersionMap.VersionLookup newVersionLookup(Map<BytesRef, VersionValue> map) {
+        return new LiveVersionMap.VersionLookup(map);
+    }
+
+    public static Map<BytesRef, VersionValue> getAllCurrent(LiveVersionMap map) {
+        return map.getAllCurrent();
+    }
+
+    public static Map<BytesRef, ? extends VersionValue> getAllTombstones(LiveVersionMap map) {
+        return map.getAllTombstones();
     }
 
     private static Releasable acquireLock(LiveVersionMap map, BytesRef uid) {

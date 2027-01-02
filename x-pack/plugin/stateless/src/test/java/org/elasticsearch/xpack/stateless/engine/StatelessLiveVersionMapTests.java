@@ -7,8 +7,12 @@
 
 package org.elasticsearch.xpack.stateless.engine;
 
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.tests.util.RamUsageTester;
+import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.engine.LiveVersionMap;
+import org.elasticsearch.index.engine.VersionValue;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.test.ESTestCase;
 import org.hamcrest.Matchers;
@@ -17,18 +21,25 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
 
 import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.enforceSafeAccess;
 import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.get;
+import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.getAllCurrent;
+import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.getAllTombstones;
 import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.isUnsafe;
 import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.isUnsafeForGets;
 import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.maybePutIndex;
 import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.newDeleteVersionValue;
 import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.newIndexVersionValue;
 import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.newLiveVersionMap;
+import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.newVersionLookup;
 import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.pruneTombstones;
 import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.putDelete;
 import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.putIndex;
@@ -36,7 +47,9 @@ import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.randomIndex
 import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.reclaimableRefreshRamBytes;
 import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.refreshingBytes;
 import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.safeGenerationForGets;
+import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.uid;
 import static org.elasticsearch.index.engine.LiveVersionMapTestUtils.versionLookupSize;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.core.IsEqual.equalTo;
@@ -205,6 +218,101 @@ public class StatelessLiveVersionMapTests extends ESTestCase {
         flush(map, currentGeneration, preCommitGeneration);
         archive.afterUnpromotablesRefreshed(preCommitGeneration.get());
         assertThat(archive.getMinDeleteTimestamp(), equalTo(Long.MAX_VALUE));
+    }
+
+    /**
+     * A refresh hands a lookup holding a delete to an archive generation that already exists, and the search shards acknowledge an
+     * older generation while that lookup is being merged in. The archive must still report the delete's timestamp, because that
+     * is what keeps the tombstone from being pruned before the search shards have the delete.
+     */
+    @LuceneTestCase.AwaitsFix(bugUrl = "https://github.com/elastic/elasticsearch/issues/149677")
+    public void testArchiveMinDeleteTimestampWhenAcknowledgementRacesWithMerge() throws Exception {
+        final var preCommitGeneration = new AtomicLong(1);
+        final var archive = new StatelessLiveVersionMapArchive(preCommitGeneration::get);
+        final var map = newLiveVersionMap(archive);
+        putIndex(map, "1", newIndexVersionValue(null, 1, 1, 1));
+        refresh(map);
+        assertThat(archive.archivePerGeneration().keySet(), contains(2L));
+
+        final var mergeStarted = new CountDownLatch(1);
+        final var continueMerge = new CountDownLatch(1);
+        final var lookup = newVersionLookup(new ConcurrentHashMap<>() {
+            @Override
+            public Set<Map.Entry<BytesRef, VersionValue>> entrySet() {
+                mergeStarted.countDown();
+                safeAwait(continueMerge);
+                return super.entrySet();
+            }
+        });
+        final long deleteTimestamp = randomLongBetween(1, 1000);
+        lookup.updateMinDeletedTimestamp(newDeleteVersionValue(2, 2, 1, deleteTimestamp));
+
+        final var refreshThread = new Thread(() -> archive.afterRefresh(lookup), "refresh");
+        refreshThread.start();
+        // the refresh is copying the lookup into the generation that exists, unless the archive has no need to copy
+        assertTrue(waitUntil(() -> mergeStarted.getCount() == 0 || refreshThread.isAlive() == false));
+        final var acknowledgeThread = new Thread(() -> archive.afterUnpromotablesRefreshed(1), "acknowledge");
+        acknowledgeThread.start();
+        // the acknowledgement runs while the copy is paused, unless the archive makes it wait for the copy
+        acknowledgeThread.join(TimeValue.timeValueSeconds(1).millis());
+        continueMerge.countDown();
+        refreshThread.join();
+        acknowledgeThread.join();
+
+        assertThat(archive.getMinDeleteTimestamp(), equalTo(deleteTimestamp));
+    }
+
+    @LuceneTestCase.AwaitsFix(bugUrl = "https://github.com/elastic/elasticsearch/issues/149677")
+    public void testMapStaysUnsafeForGetsWhenRefreshRunsInsideUnrecordedWrite() throws Exception {
+        final var map = newLiveVersionMap(new StatelessLiveVersionMapArchive(() -> 1L));
+        writeWithRefreshInside(map, getAllTombstones(map), "1", () -> maybePutIndex(map, "1", newIndexVersionValue(null, 1, 1, 1)));
+        assertTrue(isUnsafeForGets(map));
+    }
+
+    @LuceneTestCase.AwaitsFix(bugUrl = "https://github.com/elastic/elasticsearch/issues/149677")
+    public void testEntryIsFoundWhenRefreshRunsInsideWrite() throws Exception {
+        final var map = newLiveVersionMap(new StatelessLiveVersionMapArchive(() -> 1L));
+        writeWithRefreshInside(map, getAllCurrent(map), "1", () -> putIndex(map, "1", newIndexVersionValue(null, 1, 1, 1)));
+        assertNotNull(get(map, "1"));
+    }
+
+    @LuceneTestCase.AwaitsFix(bugUrl = "https://github.com/elastic/elasticsearch/issues/149677")
+    public void testTombstoneIsKeptWhenRefreshRunsInsideDelete() throws Exception {
+        final var map = newLiveVersionMap(new StatelessLiveVersionMapArchive(() -> 1L));
+        writeWithRefreshInside(map, getAllCurrent(map), "1", () -> putDelete(map, "1", newDeleteVersionValue(1, 1, 1, 1)));
+        // no search shard has the delete yet, however old it is
+        pruneTombstones(map, Long.MAX_VALUE, Long.MAX_VALUE);
+        assertNotNull(get(map, "1"));
+    }
+
+    /**
+     * Runs {@code write}, which writes {@code id} to {@code map}, with a whole refresh of {@code map} in the middle of it. The write is
+     * stopped at {@code mapItWritesTo}, one of the concurrent maps of {@code map}, after it has read which lookups to write to: a
+     * computation holds the entry of {@code id} there, and a write to a concurrent map waits for a computation on the same key.
+     */
+    private <V> void writeWithRefreshInside(LiveVersionMap map, Map<BytesRef, V> mapItWritesTo, String id, Runnable write)
+        throws Exception {
+        final var entryHeld = new CountDownLatch(1);
+        final var releaseEntry = new CountDownLatch(1);
+        final var holdThread = new Thread(() -> mapItWritesTo.compute(uid(id), (uid, value) -> {
+            entryHeld.countDown();
+            safeAwait(releaseEntry);
+            return value;
+        }), "hold");
+        holdThread.start();
+        safeAwait(entryHeld);
+        final var writeThread = new Thread(write, "write");
+        writeThread.start();
+        // the write waits for the entry, unless the version map has no need to write there
+        assertTrue(waitUntil(() -> writeThread.getState() == Thread.State.BLOCKED || writeThread.isAlive() == false));
+        final var refreshThread = new Thread(() -> refresh(map), "refresh");
+        refreshThread.start();
+        // the refresh runs while the write is paused, unless the version map makes it wait for the write
+        refreshThread.join(TimeValue.timeValueSeconds(1).millis());
+        releaseEntry.countDown();
+        holdThread.join();
+        writeThread.join();
+        refreshThread.join();
     }
 
     public void testUnsafeMapIsRecordedInArchiveUntilUnpromotablesAreRefreshed() {

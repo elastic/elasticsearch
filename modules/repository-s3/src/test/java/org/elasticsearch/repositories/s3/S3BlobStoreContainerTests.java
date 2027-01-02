@@ -52,6 +52,8 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Optional;
@@ -64,7 +66,9 @@ import java.util.stream.IntStream;
 import static org.elasticsearch.repositories.blobstore.BlobStoreTestUtil.randomPurpose;
 import static org.elasticsearch.repositories.s3.S3BlobContainer.ConditionalOperation;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
@@ -74,6 +78,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class S3BlobStoreContainerTests extends ESTestCase {
+
+    private static final int MAX_MULTIPART_PARTS = S3Repository.MAX_MULTIPART_PARTS.getDefault(Settings.EMPTY);
 
     public void testExecuteSingleUploadBlobSizeTooLarge() {
         final long blobSize = ByteSizeUnit.GB.toBytes(randomIntBetween(6, 10));
@@ -97,6 +103,7 @@ public class S3BlobStoreContainerTests extends ESTestCase {
     public void testExecuteSingleUploadBlobSizeLargerThanBufferSize() {
         final S3BlobStore blobStore = mock(S3BlobStore.class);
         when(blobStore.bufferSizeInBytes()).thenReturn(ByteSizeUnit.MB.toBytes(1));
+        when(blobStore.maxMultipartParts()).thenReturn(MAX_MULTIPART_PARTS);
 
         final S3BlobContainer blobContainer = new S3BlobContainer(mock(BlobPath.class), blobStore);
         final String blobName = randomAlphaOfLengthBetween(1, 10);
@@ -130,6 +137,7 @@ public class S3BlobStoreContainerTests extends ESTestCase {
         final S3BlobStore blobStore = mock(S3BlobStore.class);
         when(blobStore.bucket()).thenReturn(bucketName);
         when(blobStore.bufferSizeInBytes()).thenReturn((long) bufferSize);
+        when(blobStore.maxMultipartParts()).thenReturn(MAX_MULTIPART_PARTS);
         when(blobStore.supportsConditionalWrites()).thenReturn(true);
 
         final S3BlobContainer blobContainer = new S3BlobContainer(blobPath, blobStore);
@@ -199,6 +207,9 @@ public class S3BlobStoreContainerTests extends ESTestCase {
     public void testExecuteMultipartUploadBlobSizeTooLarge() {
         final long blobSize = ByteSizeUnit.TB.toBytes(randomIntBetween(6, 10));
         final S3BlobStore blobStore = mock(S3BlobStore.class);
+        // the part size is calculated from these before the size of the blob is checked
+        when(blobStore.bufferSizeInBytes()).thenReturn(ByteSizeUnit.MB.toBytes(randomIntBetween(5, 1024)));
+        when(blobStore.maxMultipartParts()).thenReturn(MAX_MULTIPART_PARTS);
         final S3BlobContainer blobContainer = new S3BlobContainer(mock(BlobPath.class), blobStore);
 
         final IllegalArgumentException e = expectThrows(
@@ -218,6 +229,9 @@ public class S3BlobStoreContainerTests extends ESTestCase {
     public void testExecuteMultipartUploadBlobSizeTooSmall() {
         final long blobSize = ByteSizeUnit.MB.toBytes(randomIntBetween(1, 4));
         final S3BlobStore blobStore = mock(S3BlobStore.class);
+        // the part size is calculated from these before the size of the blob is checked
+        when(blobStore.bufferSizeInBytes()).thenReturn(ByteSizeUnit.MB.toBytes(randomIntBetween(5, 1024)));
+        when(blobStore.maxMultipartParts()).thenReturn(MAX_MULTIPART_PARTS);
         final S3BlobContainer blobContainer = new S3BlobContainer(mock(BlobPath.class), blobStore);
 
         final IllegalArgumentException e = expectThrows(
@@ -242,7 +256,20 @@ public class S3BlobStoreContainerTests extends ESTestCase {
         testExecuteMultipart(true);
     }
 
+    public void testExecuteMultipartUploadGrowsPartSizeToFitMaxParts() throws IOException {
+        final long bufferSize = S3Repository.MIN_PART_SIZE_USING_MULTIPART.getBytes();
+        // needs more than the largest number of parts of the buffer size
+        final long blobSize = ByteSizeUnit.GB.toBytes(randomIntBetween(49, 128));
+        assertThat(blobSize, greaterThan(bufferSize * MAX_MULTIPART_PARTS));
+
+        testExecuteMultipart(false, blobSize, bufferSize);
+    }
+
     void testExecuteMultipart(boolean doCopy) throws IOException {
+        testExecuteMultipart(doCopy, ByteSizeUnit.GB.toBytes(randomIntBetween(1, 128)), ByteSizeUnit.MB.toBytes(randomIntBetween(5, 1024)));
+    }
+
+    void testExecuteMultipart(boolean doCopy, long blobSize, long bufferSize) throws IOException {
         final String bucketName = randomAlphaOfLengthBetween(1, 10);
         final String blobName = randomAlphaOfLengthBetween(1, 10);
         final String sourceBucketName = randomAlphaOfLengthBetween(1, 10);
@@ -257,13 +284,12 @@ public class S3BlobStoreContainerTests extends ESTestCase {
             IntStream.of(randomIntBetween(1, 5)).forEach(value -> sourceBlobPath.add("path_" + value));
         }
 
-        final long blobSize = ByteSizeUnit.GB.toBytes(randomIntBetween(1, 128));
-        final long bufferSize = ByteSizeUnit.MB.toBytes(randomIntBetween(5, 1024));
         final long maxCopySizeBeforeMultipart = ByteSizeUnit.MB.toBytes(randomIntBetween(5, 1024));
 
         final S3BlobStore blobStore = mock(S3BlobStore.class);
         when(blobStore.bucket()).thenReturn(bucketName);
         when(blobStore.bufferSizeInBytes()).thenReturn(bufferSize);
+        when(blobStore.maxMultipartParts()).thenReturn(MAX_MULTIPART_PARTS);
         when(blobStore.maxCopySizeBeforeMultipart()).thenReturn(maxCopySizeBeforeMultipart);
         when(blobStore.supportsConditionalWrites()).thenReturn(true);
 
@@ -298,7 +324,11 @@ public class S3BlobStoreContainerTests extends ESTestCase {
         final ArgumentCaptor<RequestBody> uploadPartBodyCaptor = ArgumentCaptor.forClass(RequestBody.class);
 
         final List<String> expectedEtags = new ArrayList<>();
-        final long partSize = Math.min(doCopy ? maxCopySizeBeforeMultipart : bufferSize, blobSize);
+        // an upload grows its parts when the blob does not fit in the largest number of parts of the buffer size
+        final long partSize = Math.min(
+            doCopy ? maxCopySizeBeforeMultipart : S3BlobContainer.multipartUploadPartSize(blobStore, blobSize),
+            blobSize
+        );
         long totalBytes = 0;
         do {
             expectedEtags.add(randomAlphaOfLength(50));
@@ -387,7 +417,7 @@ public class S3BlobStoreContainerTests extends ESTestCase {
 
                 assertEquals(
                     "part " + i,
-                    uploadRequest.sdkPartType() == SdkPartType.LAST ? Optional.of(numberOfParts.v2()) : Optional.of(bufferSize),
+                    uploadRequest.sdkPartType() == SdkPartType.LAST ? Optional.of(numberOfParts.v2()) : Optional.of(partSize),
                     uploadPartBodies.get(i).optionalContentLength()
                 );
             }
@@ -433,6 +463,7 @@ public class S3BlobStoreContainerTests extends ESTestCase {
         final S3BlobStore blobStore = mock(S3BlobStore.class);
         when(blobStore.bucket()).thenReturn(bucketName);
         when(blobStore.bufferSizeInBytes()).thenReturn(bufferSize);
+        when(blobStore.maxMultipartParts()).thenReturn(MAX_MULTIPART_PARTS);
         when(blobStore.resolveStorageClass(any(OperationPurpose.class))).thenReturn(randomFrom(StorageClass.values()));
 
         final S3Client client = mock(S3Client.class);
@@ -543,6 +574,7 @@ public class S3BlobStoreContainerTests extends ESTestCase {
         final S3BlobStore blobStore = mock(S3BlobStore.class);
         when(blobStore.bucket()).thenReturn(bucketName);
         when(blobStore.bufferSizeInBytes()).thenReturn(bufferSize);
+        when(blobStore.maxMultipartParts()).thenReturn(MAX_MULTIPART_PARTS);
         when(blobStore.resolveStorageClass(any(OperationPurpose.class))).thenReturn(randomFrom(StorageClass.values()));
         when(blobStore.serverSideEncryption()).thenReturn(false);
         when(blobStore.supportsConditionalWrites()).thenReturn(false);
@@ -674,6 +706,7 @@ public class S3BlobStoreContainerTests extends ESTestCase {
         final void run() {
             when(blobStore.bucket()).thenReturn(bucketName);
             when(blobStore.bufferSizeInBytes()).thenReturn(bufferSize);
+            when(blobStore.maxMultipartParts()).thenReturn(MAX_MULTIPART_PARTS);
             when(blobStore.bigArrays()).thenReturn(
                 new MockBigArrays(new MockPageCacheRecycler(Settings.EMPTY), new NoneCircuitBreakerService())
             );
@@ -722,6 +755,7 @@ public class S3BlobStoreContainerTests extends ESTestCase {
         final S3BlobStore blobStore = mock(S3BlobStore.class);
         when(blobStore.bucket()).thenReturn(bucketName);
         when(blobStore.bufferSizeInBytes()).thenReturn(bufferSize);
+        when(blobStore.maxMultipartParts()).thenReturn(MAX_MULTIPART_PARTS);
         when(blobStore.resolveStorageClass(any(OperationPurpose.class))).thenReturn(randomFrom(StorageClass.values()));
         when(blobStore.serverSideEncryption()).thenReturn(false);
         when(blobStore.supportsConditionalWrites()).thenReturn(false);
@@ -973,6 +1007,200 @@ public class S3BlobStoreContainerTests extends ESTestCase {
         assertFalse(finalClientReference.decRef());
         assertTrue(finalClientReference.decRef());
         assertFalse(finalClientReference.hasReferences());
+    }
+
+    public void testMultipartUploadPartSizeIsBufferSizeWhenBlobFitsInMaxParts() {
+        final int maxParts = randomIntBetween(1, 500);
+        final long bufferSize = randomLongBetween(
+            S3Repository.MIN_PART_SIZE_USING_MULTIPART.getBytes(),
+            S3Repository.MAX_PART_SIZE_USING_MULTIPART.getBytes() / maxParts / 2
+        );
+        final S3BlobStore blobStore = mock(S3BlobStore.class);
+        when(blobStore.bufferSizeInBytes()).thenReturn(bufferSize);
+        when(blobStore.maxMultipartParts()).thenReturn(maxParts);
+
+        final long blobSize = randomLongBetween(1L, bufferSize * maxParts);
+        assertEquals(bufferSize, S3BlobContainer.multipartUploadPartSize(blobStore, blobSize));
+        assertThat(S3BlobContainer.numberOfMultiparts(blobSize, bufferSize).v1(), lessThanOrEqualTo((long) maxParts));
+    }
+
+    public void testMultipartUploadPartSizeGrowsWhenBlobDoesNotFitInMaxParts() {
+        final int maxParts = randomIntBetween(1, 500);
+        final long bufferSize = randomLongBetween(
+            S3Repository.MIN_PART_SIZE_USING_MULTIPART.getBytes(),
+            S3Repository.MAX_PART_SIZE_USING_MULTIPART.getBytes() / maxParts / 2
+        );
+        final S3BlobStore blobStore = mock(S3BlobStore.class);
+        when(blobStore.bufferSizeInBytes()).thenReturn(bufferSize);
+        when(blobStore.maxMultipartParts()).thenReturn(maxParts);
+
+        // too large for the largest number of parts of the buffer size, but small enough for that many parts of the largest part size
+        final long blobSize = randomLongBetween(
+            bufferSize * maxParts + 1,
+            Math.min(
+                S3Repository.MAX_PART_SIZE_USING_MULTIPART.getBytes() * maxParts,
+                S3Repository.MAX_FILE_SIZE_USING_MULTIPART.getBytes()
+            )
+        );
+        final long partSize = S3BlobContainer.multipartUploadPartSize(blobStore, blobSize);
+        assertThat(partSize, greaterThan(bufferSize));
+        assertThat(partSize, lessThanOrEqualTo(S3Repository.MAX_PART_SIZE_USING_MULTIPART.getBytes()));
+        // the blob fits in the largest number of parts, and would not with parts that are any smaller
+        assertThat(S3BlobContainer.numberOfMultiparts(blobSize, partSize).v1(), lessThanOrEqualTo((long) maxParts));
+        assertThat(S3BlobContainer.numberOfMultiparts(blobSize, partSize - 1).v1(), greaterThan((long) maxParts));
+    }
+
+    public void testMultipartUploadPartSizeWithDefaultSettings() {
+        final S3BlobStore blobStore = mock(S3BlobStore.class);
+        when(blobStore.bufferSizeInBytes()).thenReturn(ByteSizeUnit.MB.toBytes(32));
+        when(blobStore.maxMultipartParts()).thenReturn(MAX_MULTIPART_PARTS);
+
+        // the largest blob that fits in 10,000 parts of 32mb
+        assertEquals(ByteSizeUnit.MB.toBytes(32), S3BlobContainer.multipartUploadPartSize(blobStore, ByteSizeUnit.MB.toBytes(320_000)));
+        // one byte more needs larger parts
+        assertEquals(
+            ByteSizeUnit.MB.toBytes(32) + 1,
+            S3BlobContainer.multipartUploadPartSize(blobStore, ByteSizeUnit.MB.toBytes(320_000) + 1)
+        );
+        // the largest object that S3 accepts
+        assertEquals(
+            S3Repository.MAX_FILE_SIZE_USING_MULTIPART.getBytes() / MAX_MULTIPART_PARTS + 1,
+            S3BlobContainer.multipartUploadPartSize(blobStore, S3Repository.MAX_FILE_SIZE_USING_MULTIPART.getBytes())
+        );
+    }
+
+    public void testMultipartUploadPartSizeTooLarge() {
+        final int maxParts = randomIntBetween(1, 100);
+        final S3BlobStore blobStore = mock(S3BlobStore.class);
+        when(blobStore.bufferSizeInBytes()).thenReturn(S3Repository.MIN_PART_SIZE_USING_MULTIPART.getBytes());
+        when(blobStore.maxMultipartParts()).thenReturn(maxParts);
+
+        // the largest blob that fits in the largest number of parts of the largest size that S3 accepts
+        final long largestBlobSize = S3Repository.MAX_PART_SIZE_USING_MULTIPART.getBytes() * maxParts;
+        assertEquals(
+            S3Repository.MAX_PART_SIZE_USING_MULTIPART.getBytes(),
+            S3BlobContainer.multipartUploadPartSize(blobStore, largestBlobSize)
+        );
+
+        // one byte more does not fit
+        final long blobSize = largestBlobSize + 1;
+        final IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> S3BlobContainer.multipartUploadPartSize(blobStore, blobSize)
+        );
+        assertEquals(
+            "Multipart upload request size [" + blobSize + "] can't be uploaded in at most [" + maxParts + "] parts no larger than 5gb",
+            e.getMessage()
+        );
+    }
+
+    public void testConcurrentWriteBlobAtomicGrowsPartSizeToFitMaxParts() throws Exception {
+        final long bufferSize = S3Repository.MIN_PART_SIZE_USING_MULTIPART.getBytes();
+        final int maxParts = randomIntBetween(2, 5);
+        // needs more than maxParts parts of the buffer size
+        final long blobSize = randomLongBetween(bufferSize * maxParts + 1, bufferSize * maxParts * 3);
+
+        final S3BlobStore blobStore = mock(S3BlobStore.class);
+        when(blobStore.bucket()).thenReturn(randomIdentifier("bucket-"));
+        when(blobStore.bufferSizeInBytes()).thenReturn(bufferSize);
+        when(blobStore.maxMultipartParts()).thenReturn(maxParts);
+        when(blobStore.resolveStorageClass(any(OperationPurpose.class))).thenReturn(randomFrom(StorageClass.values()));
+
+        final S3Client client = configureMockClient(blobStore);
+        when(client.createMultipartUpload(any(CreateMultipartUploadRequest.class))).thenReturn(
+            CreateMultipartUploadResponse.builder().uploadId(randomIdentifier("upload-")).build()
+        );
+        final List<Long> partSizes = Collections.synchronizedList(new ArrayList<>());
+        final List<Integer> partNumbers = Collections.synchronizedList(new ArrayList<>());
+        // the offset and the length of the range of the blob that is requested for each part
+        final List<long[]> requestedRanges = Collections.synchronizedList(new ArrayList<>());
+        when(client.uploadPart(any(UploadPartRequest.class), any(RequestBody.class))).thenAnswer(invocation -> {
+            final UploadPartRequest request = invocation.getArgument(0);
+            partNumbers.add(request.partNumber());
+            partSizes.add(request.contentLength());
+            return UploadPartResponse.builder().eTag(randomAlphaOfLength(20)).build();
+        });
+        when(client.completeMultipartUpload(any(CompleteMultipartUploadRequest.class))).thenReturn(
+            CompleteMultipartUploadResponse.builder().build()
+        );
+
+        new S3BlobContainer(BlobPath.EMPTY, blobStore).writeBlobAtomic(
+            randomPurpose(),
+            randomIdentifier("blob-"),
+            blobSize,
+            (offset, length) -> {
+                requestedRanges.add(new long[] { offset, length });
+                return new ByteArrayInputStream(new byte[0]);
+            },
+            false,
+            Runnable::run
+        );
+
+        final long expectedPartSize = S3BlobContainer.multipartUploadPartSize(blobStore, blobSize);
+        assertThat(expectedPartSize, greaterThan(bufferSize));
+        assertThat(partNumbers.size(), lessThanOrEqualTo(maxParts));
+        assertThat(partNumbers.stream().mapToInt(Integer::intValue).max().getAsInt(), lessThanOrEqualTo(maxParts));
+        assertEquals(blobSize, partSizes.stream().mapToLong(Long::longValue).sum());
+        assertThat(partSizes.stream().mapToLong(Long::longValue).max().getAsLong(), equalTo(expectedPartSize));
+        assertEquals(partNumbers.size(), requestedRanges.size());
+        assertPartsCoverBlob(requestedRanges, blobSize, expectedPartSize);
+        verify(client, times(1)).completeMultipartUpload(any(CompleteMultipartUploadRequest.class));
+        verify(client, never()).abortMultipartUpload(any(AbortMultipartUploadRequest.class));
+        closeMockClient(blobStore);
+    }
+
+    public void testConcurrentWriteBlobAtomicUploadsNothingWhenPartSizeWouldBeTooLarge() {
+        final int maxParts = randomIntBetween(2, 5);
+        final S3BlobStore blobStore = mock(S3BlobStore.class);
+        when(blobStore.bufferSizeInBytes()).thenReturn(S3Repository.MIN_PART_SIZE_USING_MULTIPART.getBytes());
+        when(blobStore.maxMultipartParts()).thenReturn(maxParts);
+        // one byte too many for the largest number of parts of the largest size that S3 accepts
+        final long blobSize = S3Repository.MAX_PART_SIZE_USING_MULTIPART.getBytes() * maxParts + 1;
+
+        final IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new S3BlobContainer(BlobPath.EMPTY, blobStore).writeBlobAtomic(
+                randomPurpose(),
+                randomIdentifier("blob-"),
+                blobSize,
+                (offset, length) -> {
+                    throw new AssertionError("no part of the blob should be read");
+                },
+                false,
+                Runnable::run
+            )
+        );
+        assertEquals(
+            "Multipart upload request size [" + blobSize + "] can't be uploaded in at most [" + maxParts + "] parts no larger than 5gb",
+            e.getMessage()
+        );
+        // the upload is rejected before a client is obtained, so no request is sent and there is no multipart upload to abort
+        verify(blobStore, never()).clientReference();
+    }
+
+    /**
+     * Asserts that the parts are consecutive ranges that start at the beginning of the blob and end at its end, and that every part
+     * has the expected size except for the last one, which may be smaller.
+     *
+     * @param ranges the offset and the length of each part, in any order
+     */
+    private static void assertPartsCoverBlob(List<long[]> ranges, long blobSize, long expectedPartSize) {
+        final List<long[]> sortedRanges = new ArrayList<>(ranges);
+        sortedRanges.sort(Comparator.comparingLong(range -> range[0]));
+        long expectedOffset = 0;
+        for (int i = 0; i < sortedRanges.size(); i++) {
+            final long offset = sortedRanges.get(i)[0];
+            final long length = sortedRanges.get(i)[1];
+            assertEquals("offset of part " + i, expectedOffset, offset);
+            if (i < sortedRanges.size() - 1) {
+                assertEquals("length of part " + i, expectedPartSize, length);
+            } else {
+                assertThat("length of the last part", length, greaterThan(0L));
+                assertThat("length of the last part", length, lessThanOrEqualTo(expectedPartSize));
+            }
+            expectedOffset += length;
+        }
+        assertEquals(blobSize, expectedOffset);
     }
 
     public void testNumberOfMultipartsWithZeroPartSize() {

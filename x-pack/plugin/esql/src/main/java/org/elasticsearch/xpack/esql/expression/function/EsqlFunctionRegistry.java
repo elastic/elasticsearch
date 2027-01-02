@@ -60,6 +60,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Variance;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.VarianceOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.WeightedAvg;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.WindowFunnel;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Kql;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
@@ -706,7 +707,8 @@ public class EsqlFunctionRegistry {
                 // COUNT_DISTINCT_EXACT is snapshot-only while its public surface is still open.
                 CountDistinctExact.DEFINITION,
                 // dense vector functions
-                Magnitude.DEFINITION } };
+                Magnitude.DEFINITION,
+                WindowFunnel.DEFINITION } };
     }
 
     public EsqlFunctionRegistry snapshotRegistry() {

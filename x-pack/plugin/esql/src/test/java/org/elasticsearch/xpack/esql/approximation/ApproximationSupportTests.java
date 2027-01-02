@@ -70,6 +70,8 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Top;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.UnaryAggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.VarianceOverTime;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.WindowFunnel;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.WindowFunnelLevel;
 import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
@@ -307,6 +309,10 @@ public class ApproximationSupportTests extends ESTestCase {
 
         // Histograms are not suitable for approximation.
         HistogramMerge.class,
+
+        // Funnels depend on the order of individual events, which sampling drops.
+        WindowFunnel.class,
+        WindowFunnelLevel.class,
 
         // These aggs are superclasses of other aggs.
         AggregateFunction.class,

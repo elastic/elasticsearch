@@ -11,6 +11,12 @@ package org.elasticsearch.index.engine;
 
 import org.elasticsearch.index.merge.OnGoingMerge;
 
+/// Receives the lifecycle events of the merges that are run by the [ThreadPoolMergeExecutorService].
+///
+/// The callbacks are invoked synchronously, on any thread that triggers the event, which may hold locks. Implementations must be fast and
+/// non-blocking, must not call back into the engine, the merge scheduler or the merge executor, and must hand off any work that may block.
+///
+/// Every merge that is reported as aborted was previously reported as queued.
 public interface MergeEventListener {
 
     /**

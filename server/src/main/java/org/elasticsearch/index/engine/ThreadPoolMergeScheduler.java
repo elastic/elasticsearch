@@ -98,6 +98,9 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
 
     private volatile TragicEvent tragedy = null;
 
+    // Set when the engine is closing: merges that did not start running yet are aborted instead of being queued, backlogged or run.
+    private volatile boolean pendingMergesAborted = false;
+
     /**
      * Creates a thread-pool-based merge scheduler that runs merges in a thread pool.
      *
@@ -158,7 +161,7 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
 
     @Override
     public void merge(MergeSource mergeSource, MergeTrigger trigger) {
-        if (closed || tragedy != null) {
+        if (closed || tragedy != null || pendingMergesAborted) {
             // avoid pulling from the merge source when closing
             return;
         }
@@ -254,26 +257,31 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
         throw new MergePolicy.MergeException(t);
     }
 
-    private void submitNewMergeTask(PendingMerge pendingMerge) {
+    // exposed for tests
+    void submitNewMergeTask(PendingMerge pendingMerge) {
         boolean queued = false;
         try {
             // note that estimating the size of the merge might open a searcher
             final var mergeTask = newMergeTask(pendingMerge.source(), pendingMerge.merge(), pendingMerge.trigger());
-            if (tragedy == null) {
-                mergeMetrics.incrementQueuedMergeBytes(mergeTask.getOnGoingMerge(), mergeTask.getMergeMemoryEstimateBytes());
-                mergeQueued(mergeTask.onGoingMerge);
-
+            // Aborting a merge task accounts for it as if it had been queued, so count it as queued before aborting it, even when it is
+            // aborted instead of being submitted.
+            mergeMetrics.incrementQueuedMergeBytes(mergeTask.getOnGoingMerge(), mergeTask.getMergeMemoryEstimateBytes());
+            mergeQueued(mergeTask.onGoingMerge);
+            if (tragedy == null && pendingMergesAborted == false) {
                 queued = threadPoolMergeExecutorService.submitMergeTask(mergeTask); // may abort the merge immediately
                 // TODO Enable the following assertions once unit tests are fixed to not use Mockito
                 // assert queued || pendingMerge.merge().isAborted();
             } else {
-                // merge scheduler is failing due to a tragic event
+                // merge scheduler is failing due to a tragic event, or the engine is closing
                 mergeTask.abort();
             }
         } finally {
             if (queued && tragedy != null) {
                 // ensure that if `onTragicEvent` races with this, we still abort what we just submitted.
                 abortQueuedMergesAfterTragedy(null);
+            } else if (queued && pendingMergesAborted) {
+                // ensure that if `abortPendingMerges` races with this, we still abort what we just submitted.
+                abortNonRunningMerges();
             }
             checkMergeTaskThrottling();
         }
@@ -328,7 +336,7 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
     // synchronized so that {@code #closed}, {@code #runningMergeTasks} and {@code #backloggedMergeTasks} are modified atomically
     synchronized Schedule schedule(MergeTask mergeTask) {
         assert mergeTask.hasStartedRunning() == false;
-        if (closed || tragedy != null) {
+        if (closed || tragedy != null || pendingMergesAborted) {
             // do not run or backlog tasks when closing the merge scheduler, instead abort them
             return Schedule.ABORT;
         } else if (shouldSkipMerge()) {
@@ -449,7 +457,7 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
         MergeTask backlogged;
         while ((backlogged = backloggedMergeTasks.poll()) != null) {
             try {
-                abortMergeTask(backlogged);
+                threadPoolMergeExecutorService.abortBackloggedMergeTask(backlogged);
                 count += 1;
             } catch (Exception e) {
                 assert false : e;
@@ -464,11 +472,6 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
             throw firstException;
         }
         return count;
-    }
-
-    private void abortMergeTask(MergeTask mergeTask) {
-        // abort immediately using the thread pool executor to handle throttling
-        threadPoolMergeExecutorService.abortMergeTask(mergeTask);
     }
 
     private synchronized void enqueueBackloggedTasks() {
@@ -774,6 +777,55 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
             logger.trace("{}", message);
         }
         super.message(message);
+    }
+
+    @Override
+    public void abortPendingMerges() {
+        synchronized (this) {
+            // from now on merges that did not start running are aborted as soon as they are submitted or picked up
+            pendingMergesAborted = true;
+        }
+        abortNonRunningMerges();
+    }
+
+    /// Aborts the merge tasks of this scheduler that did not start running: those in the backlog and those in the merge executor's queue.
+    ///
+    /// Unlike [#abortQueuedMergesAfterTragedy], this does not hold the monitor of this scheduler while aborting. Aborting a merge task
+    /// runs the merge, which returns right away because it is aborted, and then updates the indexing throttling, which takes the
+    /// throttling lock and, for some engines, the monitor of this scheduler (see [#checkMergeTaskThrottling()]). Taking the monitor first
+    /// would invert that lock order. Only removing tasks from the backlog needs the monitor. No other thread can run or abort a task that
+    /// was removed from the backlog or from the queue.
+    ///
+    /// The merge tasks are removed and aborted one at a time. A merge can fail with a tragic event while this runs, which aborts the
+    /// merge tasks that are still in the backlog and in the queue, and then closes the IndexWriter. Aborting a merge after that can also
+    /// close the IndexWriter, on this thread, which waits for every merge pulled from it to be done. So this thread must not hold other
+    /// merge tasks that it removed but did not abort yet, or closing would wait for them forever.
+    private void abortNonRunningMerges() {
+        while (true) {
+            final MergeTask mergeTask;
+            synchronized (this) {
+                mergeTask = backloggedMergeTasks.poll();
+            }
+            if (mergeTask == null) {
+                break;
+            }
+            try {
+                threadPoolMergeExecutorService.abortBackloggedMergeTask(mergeTask);
+            } catch (Exception e) {
+                assert false : e;
+                logger.warn("exception when aborting backlogged merge task", e);
+            }
+        }
+        while (true) {
+            try {
+                if (threadPoolMergeExecutorService.abortQueuedMergeTask(mergeTask -> mergeTask.owner == this) == false) {
+                    break;
+                }
+            } catch (Exception e) {
+                assert false : e;
+                logger.warn("exception when aborting queued merge task", e);
+            }
+        }
     }
 
     @Override

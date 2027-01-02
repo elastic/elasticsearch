@@ -3625,6 +3625,8 @@ public class InternalEngine extends Engine {
                 logger.trace("rollback indexWriter");
                 try {
                     assert ClusterApplierService.assertNotApplyingClusterState();
+                    // the rollback waits for all merges handed to the scheduler, so first abort those that are queued behind other merges
+                    mergeScheduler.abortPendingMerges();
                     indexWriter.rollback();
                 } catch (AlreadyClosedException ex) {
                     failOnTragicEvent(ex);

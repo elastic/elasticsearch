@@ -79,7 +79,7 @@ public final class UnresolvedExternalRelation extends LeafPlan implements Unreso
      * verbatim. The analyzer's {@code ResolveExternalRelations} is the binding site: it resolves each name
      * a dataset answers to an {@link org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute}
      * and appends it to the leaf's output. This constructor does not validate the names — invalid names
-     * surface downstream with the existing "Unresolved metadata pattern" diagnostic.
+     * surface downstream with the same field or pattern diagnostic as indexed FROM.
      * <p>
      * {@code datasetName} is the registered dataset identifier when the relation was created by
      * {@link org.elasticsearch.xpack.esql.datasources.DatasetRewriter} from a {@code FROM <dataset>}

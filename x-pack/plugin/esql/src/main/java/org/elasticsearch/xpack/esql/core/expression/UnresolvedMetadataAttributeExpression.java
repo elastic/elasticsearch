@@ -72,7 +72,15 @@ public class UnresolvedMetadataAttributeExpression extends UnresolvedNamedExpres
 
     @Override
     public String unresolvedMessage() {
-        return "Unresolved metadata pattern [" + pattern + "]";
+        for (int i = 0; i < pattern.length(); i++) {
+            char c = pattern.charAt(i);
+            if (c == '\\') {
+                i++;
+            } else if (c == '*' || c == '?') {
+                return "Unresolved metadata pattern [" + pattern + "]";
+            }
+        }
+        return "Unknown metadata field [" + pattern + "]";
     }
 
     /**

@@ -202,11 +202,7 @@ public class ViewMetadataIT extends AbstractViewSubqueryIntegTestCase {
         createView("view_languages_it", "FROM languages");
 
         VerificationException ex = expectThrows(VerificationException.class, () -> run("FROM view_languages_it METADATA _fake").close());
-        // Same two problems a plain `FROM index METADATA _fake` reports: the unconsumed metadata request and the bad pattern.
-        assertThat(
-            ex.getMessage(),
-            equalTo("Found 2 problems\nline 1:1: unresolved metadata fields: [?_fake]\nline 1:33: Unresolved metadata pattern [_fake]")
-        );
+        assertThat(ex.getMessage(), equalTo("Found 1 problem\nline 1:33: Unknown metadata field [_fake]"));
     }
 
     public void testViewWithIndexPatternExclusionOmitsExcludedIndex() {

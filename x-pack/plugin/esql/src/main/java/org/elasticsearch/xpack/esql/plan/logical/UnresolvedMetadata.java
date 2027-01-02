@@ -103,9 +103,9 @@ public class UnresolvedMetadata extends UnaryPlan implements Unresolvable {
 
     @Override
     public String unresolvedMessage() {
-        List<NamedExpression> unresolved = metadataFields.stream().filter(e -> e.resolved() == false).toList();
-        if (unresolved.isEmpty() == false) {
-            return "unresolved metadata fields: " + unresolved;
+        if (metadataFields.stream().anyMatch(field -> field.resolved() == false)) {
+            // The verifier reports each unresolved expression at its own location.
+            return null;
         }
         return "metadata fields "
             + metadataFields.stream().map(NamedExpression::name).toList()

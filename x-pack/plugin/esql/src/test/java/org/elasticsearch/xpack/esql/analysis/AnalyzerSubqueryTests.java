@@ -1845,12 +1845,7 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
      */
     public void testUnknownOuterMetadataOnSubqueryIsVerificationError() {
         analyzer().addDefaultIndex()
-            .error(
-                "FROM (FROM test) METADATA _bogus",
-                equalTo(
-                    "Found 2 problems\nline 1:6: unresolved metadata fields: [?_bogus]\nline 1:27: Unresolved metadata pattern [_bogus]"
-                )
-            );
+            .error("FROM (FROM test) METADATA _bogus", equalTo("Found 1 problem\nline 1:27: Unknown metadata field [_bogus]"));
     }
 
     /**
@@ -1858,17 +1853,12 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
      */
     public void testUnknownOuterMetadataNextToKnownNameOnSubquery() {
         analyzer().addDefaultIndex()
-            .error(
-                "FROM (FROM test) METADATA _index, _bogus",
-                equalTo(
-                    "Found 2 problems\nline 1:6: unresolved metadata fields: [?_bogus]\nline 1:35: Unresolved metadata pattern [_bogus]"
-                )
-            );
+            .error("FROM (FROM test) METADATA _index, _bogus", equalTo("Found 1 problem\nline 1:35: Unknown metadata field [_bogus]"));
     }
 
     /**
-     * A known outer {@code METADATA} name that reaches the analyzer unresolved is typed on the wrapper, so the wrapper's message lists
-     * only the unknown name next to it and the known name adds no line of its own.
+     * A known outer {@code METADATA} name that reaches the analyzer unresolved is typed on the wrapper, so only the unknown
+     * name is reported.
      */
     public void testUnresolvedKnownOuterMetadataNameIsTypedOnSubquery() {
         LogicalPlan parsed = TEST_PARSER.parseQuery("FROM (FROM test) METADATA _index, _bogus");
@@ -1889,25 +1879,15 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
         );
         var analyzer = analyzer().addDefaultIndex().buildAnalyzer();
         VerificationException e = expectThrows(VerificationException.class, () -> analyzer.analyze(plan));
-        assertThat(
-            e.getMessage(),
-            equalTo("Found 2 problems\nline 1:6: unresolved metadata fields: [?_bogus]\nline 1:35: Unresolved metadata pattern [_bogus]")
-        );
+        assertThat(e.getMessage(), equalTo("Found 1 problem\nline 1:35: Unknown metadata field [_bogus]"));
     }
 
     /**
-     * A pattern outer {@code METADATA} name next to an unknown one: the wrapper's message lists both, and each is reported on a line
-     * of its own.
+     * A matching outer metadata pattern must not be reported alongside an unknown name.
      */
     public void testUnknownOuterMetadataNextToPatternOnSubquery() {
         analyzer().addDefaultIndex()
-            .error(
-                "FROM (FROM test) METADATA _ind*, _bogus",
-                equalTo(
-                    "Found 3 problems\nline 1:6: unresolved metadata fields: [?_ind*, ?_bogus]"
-                        + "\nline 1:27: Unresolved metadata pattern [_ind*]\nline 1:34: Unresolved metadata pattern [_bogus]"
-                )
-            );
+            .error("FROM (FROM test) METADATA _ind*, _bogus", equalTo("Found 1 problem\nline 1:34: Unknown metadata field [_bogus]"));
     }
 
     /**

@@ -625,7 +625,7 @@ public class AnalyzerExternalTests extends ESTestCase {
      * {@code _tier} (canonical name {@code DataTierFieldMapper.NAME}) is snapshot-only in the
      * standard metadata registry. The binding rule must mirror that: in non-snapshot builds, the
      * name is unresolved, so requesting it via {@code METADATA _tier} fails verification with the
-     * usual "Unresolved metadata pattern" diagnostic; in snapshot builds it binds normally.
+     * usual "Unknown metadata field" diagnostic; in snapshot builds it binds normally.
      */
     public void testStandardMetadataTierSnapshotOnly() {
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
@@ -635,7 +635,7 @@ public class AnalyzerExternalTests extends ESTestCase {
         String query = "FROM " + DATASET_NAME + " METADATA _tier";
 
         if (snapshotOnly) {
-            datasetError(external(), S3_PATH, query, containsString("Unresolved metadata pattern [_tier]"));
+            datasetError(external(), S3_PATH, query, containsString("Unknown metadata field [_tier]"));
         } else {
             var leafOutput = externalLeafOutput(analyzeDataset(external(), S3_PATH, query));
             boolean bound = leafOutput.stream().anyMatch(a -> a.name().equals("_tier"));
@@ -676,7 +676,7 @@ public class AnalyzerExternalTests extends ESTestCase {
             external(),
             S3_PATH,
             "FROM " + DATASET_NAME + " METADATA _bogus",
-            containsString("Unresolved metadata pattern [_bogus]")
+            equalTo("Found 1 problem\nline 1:" + (DATASET_NAME.length() + 16) + ": Unknown metadata field [_bogus]")
         );
     }
 
@@ -706,7 +706,7 @@ public class AnalyzerExternalTests extends ESTestCase {
                 external(),
                 S3_PATH,
                 "FROM " + DATASET_NAME + " METADATA _doc | " + command,
-                containsString("Unresolved metadata pattern [_doc]")
+                containsString("Unknown metadata field [_doc]")
             );
         }
     }
@@ -770,7 +770,7 @@ public class AnalyzerExternalTests extends ESTestCase {
             external(),
             S3_PATH,
             "FROM " + DATASET_NAME + " METADATA _file.path, _bogus, _index",
-            containsString("Unresolved metadata pattern [_bogus]")
+            containsString("Unknown metadata field [_bogus]")
         );
         assertThat(message, not(containsString("[" + FileMetadataColumns.PATH + "]")));
         assertThat(message, not(containsString("[" + MetadataAttribute.INDEX + "]")));
@@ -920,14 +920,14 @@ public class AnalyzerExternalTests extends ESTestCase {
         assertWarnings(Analyzer.shadowedExternalColumnsWarning(DATASET_NAME, List.of("_id")));
     }
 
-    public void testMetadataOrdinaryColumnIsUnresolvedPattern() {
+    public void testMetadataOrdinaryColumnIsUnknownField() {
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
 
         datasetError(
             external(),
             S3_PATH,
             "FROM " + DATASET_NAME + " METADATA emp_no",
-            containsString("Unresolved metadata pattern [emp_no]")
+            equalTo("Found 1 problem\nline 1:" + (DATASET_NAME.length() + 16) + ": Unknown metadata field [emp_no]")
         );
     }
 

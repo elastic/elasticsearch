@@ -99,8 +99,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
      * resolved standard / {@code _file.*} names are bound into {@link #output}; any name absent from
      * both {@code ExternalMetadataColumns.STANDARD_NAMES} and {@code FileMetadataColumns} stays here
      * as an {@code UnresolvedMetadataAttributeExpression} so the verifier's
-     * {@code checkUnresolvedAttributes} walk fires its native {@code "Unresolved metadata pattern
-     * [...]"} error — same diagnostic users see on indexed {@code FROM x METADATA _typo}.
+     * {@code checkUnresolvedAttributes} walk reports the same field or pattern error as indexed {@code FROM}.
      * <p>
      * Coordinator-only: by the time this node crosses the wire, the verifier has already failed
      * any plan containing an unresolved expression, so the field is empty on the data-node side
@@ -429,7 +428,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
      * METADATA clause expressions threaded through from the parser. Resolved entries are bound
      * into {@link #output}; unresolved entries (typo'd or unknown names) stay here so the
      * verifier's {@code checkUnresolvedAttributes} walk picks them up and reports the
-     * indexed-equivalent {@code "Unresolved metadata pattern [...]"} error.
+     * same field or pattern error as indexed {@code FROM}.
      */
     public List<? extends NamedExpression> metadataFields() {
         return metadataFields;

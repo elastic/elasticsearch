@@ -6185,10 +6185,7 @@ public class VerifierTests extends AnalyzerTestCase {
     }
 
     public void testUnsupportedMetadata() {
-        k8s().error(
-            "FROM k8s METADATA unknown_field",
-            equalTo("1:1: unresolved metadata fields: [?unknown_field]\nline 1:19: Unresolved metadata pattern [unknown_field]")
-        );
+        k8s().error("FROM k8s METADATA unknown_field", equalTo("1:19: Unknown metadata field [unknown_field]"));
     }
 
     public void testMMRDiversifyFieldIsValid() {

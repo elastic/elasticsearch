@@ -35,10 +35,9 @@ import org.elasticsearch.transport.ConnectTransportException;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSettings;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeoutCalculationService;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
-import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.WarmTarget;
 import org.elasticsearch.xpack.stateless.cache.SourceShardWarmingInfo;
 import org.elasticsearch.xpack.stateless.cache.WarmingRatioProviderFactory;
-import org.elasticsearch.xpack.stateless.commits.BccBlob;
+import org.elasticsearch.xpack.stateless.cache.WarmingTargets;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
@@ -193,50 +192,42 @@ public class StatelessSearchNodeRecoveryListener extends AbstractStatelessRecove
                 SubscribableListener.<SearchRecoveryWarmingInputs>newForked(l2 -> {
                     if (useInternalFilesReplicatedContentForSearchShards) {
                         Map<String, BlobFileRanges> blobFileRanges = ConcurrentCollections.newConcurrentMap();
-                        Map<BccBlob, WarmTarget> targetsToWarm = ConcurrentCollections.newConcurrentMap();
+                        final var warmingTargets = new WarmingTargets();
                         ObjectStoreService.readReferencedCompoundCommitsUsingCache(
                             compoundCommit.commitFiles(),
                             batchedCompoundCommit,
                             metadataReadDirectory,
                             IOContext.DEFAULT,
                             bccHeaderReadExecutor,
-                            referencedCompoundCommit -> {
+                            referencedCC -> {
                                 blobFileRanges.putAll(
                                     computeBlobFileRanges(
                                         true,
-                                        referencedCompoundCommit.statelessCompoundCommitReference().compoundCommit(),
-                                        referencedCompoundCommit.statelessCompoundCommitReference().headerOffsetInTheBccBlobFile(),
-                                        referencedCompoundCommit.referencedInternalFiles()
+                                        referencedCC.statelessCompoundCommitReference().compoundCommit(),
+                                        referencedCC.statelessCompoundCommitReference().headerOffsetInTheBccBlobFile(),
+                                        referencedCC.referencedInternalFiles()
                                     )
                                 );
-                                var bccBlobFile = referencedCompoundCommit.statelessCompoundCommitReference().bccBlob();
-                                // Aggregate a single warm target per BCC blob: the furthest offset to warm, stamped with the most recent
+                                // Aggregate a single warming target per BCC blob: the furthest offset to warm, stamped with the most recent
                                 // representative timestamp among the referenced CCs sharing that blob.
-                                // blobSize is 0 as a sentinel until the bccBlobSizeConsumer fills it in.
-                                targetsToWarm.merge(
-                                    bccBlobFile,
-                                    warmingService.computeWarmTarget(warmingRatioProvider, referencedCompoundCommit, searchDirectory),
-                                    WarmTarget::merge
-                                );
+                                warmingService.addWarmingTarget(warmingTargets, warmingRatioProvider, referencedCC, searchDirectory);
                             },
-                            (blobFile, bccSize) -> {
-                                assert targetsToWarm.containsKey(blobFile);
-                                targetsToWarm.merge(blobFile, WarmTarget.withUnknownTimestamp(0L, bccSize), WarmTarget::merge);
-                            },
+                            // blobSize is 0 as a sentinel until this bccBlobSizeConsumer fills it in.
+                            warmingTargets::setBlobSize,
                             l2.map(aVoid -> {
-                                assert targetsToWarm.values().stream().allMatch(t -> t.blobSize() > 0);
-                                var timestampByCacheKey = Maps.<FileCacheKey, Long>newHashMapWithExpectedSize(targetsToWarm.size());
-                                for (var entry : targetsToWarm.entrySet()) {
-                                    timestampByCacheKey.put(
-                                        new FileCacheKey(searchDirectory.getShardId(), entry.getKey()),
-                                        entry.getValue().timestampMillis()
-                                    );
-                                }
+                                assert warmingTargets.allBlobSizesKnown();
+                                final var timestampByCacheKey = Maps.<FileCacheKey, Long>newHashMapWithExpectedSize(warmingTargets.size());
+                                warmingTargets.forEach(
+                                    (blob, target) -> timestampByCacheKey.put(
+                                        new FileCacheKey(searchDirectory.getShardId(), blob),
+                                        target.timestampMillis()
+                                    )
+                                );
                                 if (timestampBackfillEnabled) {
                                     // This backfill also handles the initial BCC read in readSearchShardState.
                                     searchDirectory.backfillMetadataReadTimestamps(Collections.unmodifiableMap(timestampByCacheKey), true);
                                 }
-                                return new SearchRecoveryWarmingInputs(blobFileRanges, targetsToWarm);
+                                return new SearchRecoveryWarmingInputs(blobFileRanges, warmingTargets);
                             })
                         );
                     } else {
@@ -269,7 +260,7 @@ public class StatelessSearchNodeRecoveryListener extends AbstractStatelessRecove
                             compoundCommit,
                             searchDirectory,
                             warmingRatioProvider,
-                            warmingInputs != null ? warmingInputs.targetsToWarm() : null,
+                            warmingInputs != null ? warmingInputs.warmingTargets() : null,
                             sourceShardWarmingInfo,
                             resumeRecovery
                         );
@@ -280,7 +271,7 @@ public class StatelessSearchNodeRecoveryListener extends AbstractStatelessRecove
                             compoundCommit,
                             searchDirectory,
                             warmingRatioProvider,
-                            warmingInputs != null ? warmingInputs.targetsToWarm() : null,
+                            warmingInputs != null ? warmingInputs.warmingTargets() : null,
                             sourceShardWarmingInfo,
                             ActionListener.noop(),
                             resumeRecovery
@@ -396,10 +387,10 @@ public class StatelessSearchNodeRecoveryListener extends AbstractStatelessRecove
         );
     }
 
-    private record SearchRecoveryWarmingInputs(Map<String, BlobFileRanges> blobFileRanges, Map<BccBlob, WarmTarget> targetsToWarm) {
+    private record SearchRecoveryWarmingInputs(Map<String, BlobFileRanges> blobFileRanges, WarmingTargets warmingTargets) {
         public SearchRecoveryWarmingInputs {
             Objects.requireNonNull(blobFileRanges);
-            Objects.requireNonNull(targetsToWarm);
+            Objects.requireNonNull(warmingTargets);
         }
     }
 }

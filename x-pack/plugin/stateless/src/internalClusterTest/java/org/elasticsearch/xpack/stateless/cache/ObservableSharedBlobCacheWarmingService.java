@@ -27,7 +27,6 @@ import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -154,14 +153,14 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
         StatelessCompoundCommit commit,
         BlobStoreCacheDirectory directory,
         WarmingRatioProvider warmingRatioProvider,
-        @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+        @Nullable WarmingTargets warmingTargets,
         Runnable onShardOpenReady,
         SubscribableListener<SearchRecoveryMetricAttributes> warmDurationAttributes,
         BooleanSupplier recoveryCancelled,
         ActionListener<Void> fullWarmingListener
     ) {
         final var gate = searchWarmingCompletionGate.get();
-        final var effectiveListener = gate != null && endTargetsToWarm != null ? new ActionListener<Void>() {
+        final var effectiveListener = gate != null && warmingTargets != null ? new ActionListener<Void>() {
             @Override
             public void onResponse(Void unused) {
                 gate.addListener(fullWarmingListener);
@@ -178,7 +177,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
             commit,
             directory,
             warmingRatioProvider,
-            endTargetsToWarm,
+            warmingTargets,
             onShardOpenReady,
             warmDurationAttributes,
             recoveryCancelled,
@@ -197,7 +196,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
         StatelessCompoundCommit commit,
         BlobStoreCacheDirectory directory,
         WarmingRatioProvider warmingRatioProvider,
-        @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+        @Nullable WarmingTargets warmingTargets,
         SourceShardWarmingInfo sourceShardWarmingInfo,
         ActionListener<Void> shardOpenReadyListener,
         ActionListener<Void> fullWarmingListener
@@ -222,7 +221,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
                     commit,
                     directory,
                     warmingRatioProvider,
-                    endTargetsToWarm,
+                    warmingTargets,
                     sourceShardWarmingInfo,
                     shardOpenReadyListener,
                     fullWarmingListener
@@ -241,7 +240,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
                 commit,
                 directory,
                 warmingRatioProvider,
-                endTargetsToWarm,
+                warmingTargets,
                 () -> {},
                 metricAttributes,
                 recoveryCancelled::get,
@@ -250,7 +249,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
                     clusterStateSupplier,
                     indexShard,
                     directory,
-                    totalBytesToWarm(endTargetsToWarm),
+                    warmingTargets == null ? 0L : warmingTargets.totalBytesToWarm(),
                     metricAttributes,
                     () -> recoveryCancelled.set(true),
                     ActionListener.runBefore(fullWarmingListener, () -> shardOpenReadyListener.onResponse(null))
@@ -263,7 +262,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
                 commit,
                 directory,
                 warmingRatioProvider,
-                endTargetsToWarm,
+                warmingTargets,
                 sourceShardWarmingInfo,
                 shardOpenReadyListener,
                 fullWarmingListener

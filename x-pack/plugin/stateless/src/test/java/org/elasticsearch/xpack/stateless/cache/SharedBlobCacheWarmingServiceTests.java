@@ -895,14 +895,16 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 var endOffset = randomLongBetween(regionSizeInBytes + 1, vbcc.getTotalSizeInBytes());
                 // warm the range after the first region and the offset
                 PlainActionFuture<Void> warmListener = new PlainActionFuture<>();
+                final var warmingTargets = new WarmingTargets();
+                warmingTargets.add(
+                    new BccBlob(vbcc.getBlobName(), vbcc.getPrimaryTermAndGeneration()),
+                    WarmingTargets.WarmingTarget.withUnknownTimestamp(endOffset, vbcc.getTotalSizeInBytes())
+                );
                 // warm up to the endOffset (exclusive)
                 fakeNode.warmingService.warmBlobOffsets(
                     indexShard,
                     fakeNode.searchDirectory,
-                    Map.of(
-                        new BccBlob(vbcc.getBlobName(), vbcc.getPrimaryTermAndGeneration()),
-                        SharedBlobCacheWarmingService.WarmTarget.withUnknownTimestamp(endOffset, vbcc.getTotalSizeInBytes())
-                    ),
+                    warmingTargets,
                     NO_RECOVERY_WAIT_TO_CANCEL,
                     warmListener
                 );
@@ -1086,14 +1088,16 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             final var indexShard = mockSearchShard(fakeNode);
 
             BccBlob bccBlob = new BccBlob(vbcc.getBlobName(), vbcc.getPrimaryTermAndGeneration());
+            final var warmingTargets = new WarmingTargets();
+            warmingTargets.add(
+                bccBlob,
+                WarmingTargets.WarmingTarget.withUnknownTimestamp(vbcc.getTotalSizeInBytes(), vbcc.getTotalSizeInBytes())
+            );
             PlainActionFuture<Void> warmListener = new PlainActionFuture<>();
             fakeNode.warmingService.warmBlobOffsets(
                 indexShard,
                 fakeNode.searchDirectory,
-                Map.of(
-                    bccBlob,
-                    SharedBlobCacheWarmingService.WarmTarget.withUnknownTimestamp(vbcc.getTotalSizeInBytes(), vbcc.getTotalSizeInBytes())
-                ),
+                warmingTargets,
                 NO_RECOVERY_WAIT_TO_CANCEL,
                 warmListener
             );
@@ -1239,16 +1243,14 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             final var indexShard = mockSearchShard(fakeNode);
 
+            final var warmingTargets = new WarmingTargets();
+            warmingTargets.add(blobFileA, WarmingTargets.WarmingTarget.withUnknownTimestamp(blobSize, blobSize));
+            warmingTargets.add(blobFileB, WarmingTargets.WarmingTarget.withUnknownTimestamp(blobSize, blobSize));
             PlainActionFuture<Void> warmFuture = new PlainActionFuture<>();
             fakeNode.warmingService.warmBlobOffsets(
                 indexShard,
                 fakeNode.searchDirectory,
-                Map.of(
-                    blobFileA,
-                    SharedBlobCacheWarmingService.WarmTarget.withUnknownTimestamp(blobSize, blobSize),
-                    blobFileB,
-                    SharedBlobCacheWarmingService.WarmTarget.withUnknownTimestamp(blobSize, blobSize)
-                ),
+                warmingTargets,
                 NO_RECOVERY_WAIT_TO_CANCEL,
                 warmFuture
             );
@@ -1662,14 +1664,16 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             final var indexShard = mockSearchShard(fakeNode);
 
+            final var warmingTargets = new WarmingTargets();
+            warmingTargets.add(
+                new BccBlob(blobName, new PrimaryTermAndGeneration(primaryTerm, generation)),
+                WarmingTargets.WarmingTarget.withUnknownTimestamp(blobSize, blobSize)
+            );
             final PlainActionFuture<Void> warmFuture = new PlainActionFuture<>();
             fakeNode.warmingService.warmBlobOffsets(
                 indexShard,
                 fakeNode.searchDirectory,
-                Map.of(
-                    new BccBlob(blobName, new PrimaryTermAndGeneration(primaryTerm, generation)),
-                    SharedBlobCacheWarmingService.WarmTarget.withUnknownTimestamp(blobSize, blobSize)
-                ),
+                warmingTargets,
                 NO_RECOVERY_WAIT_TO_CANCEL,
                 warmFuture
             );
@@ -1782,13 +1786,15 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
                 final var shardOpenReady = new PlainActionFuture<Void>();
                 final var recoveryResumed = new PlainActionFuture<Void>();
+                final var warmingTargets = new WarmingTargets();
+                warmingTargets.add(bccBlob, WarmingTargets.WarmingTarget.withUnknownTimestamp(blobSize, blobSize));
                 fakeNode.warmingService.warmCacheForSearchShardRecovery(
                     () -> state,
                     indexShard,
                     commit,
                     fakeNode.searchDirectory,
                     mock(WarmingRatioProvider.class),
-                    Map.of(bccBlob, SharedBlobCacheWarmingService.WarmTarget.withUnknownTimestamp(blobSize, blobSize)),
+                    warmingTargets,
                     SourceShardWarmingInfo.NOT_REQUESTED,
                     shardOpenReady,
                     recoveryResumed
@@ -1972,16 +1978,12 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         BooleanSupplier recoveryCancelled
     ) {
         final var future = new PlainActionFuture<Void>();
-        node.warmingService.warmBlobOffsets(
-            indexShard,
-            node.searchDirectory,
-            Map.of(
-                new BccBlob(BccBlob.blobNameFromGeneration(generation), new PrimaryTermAndGeneration(primaryTerm, generation)),
-                SharedBlobCacheWarmingService.WarmTarget.withUnknownTimestamp(blobSize, blobSize)
-            ),
-            recoveryCancelled,
-            future
+        final var warmingTargets = new WarmingTargets();
+        warmingTargets.add(
+            new BccBlob(BccBlob.blobNameFromGeneration(generation), new PrimaryTermAndGeneration(primaryTerm, generation)),
+            WarmingTargets.WarmingTarget.withUnknownTimestamp(blobSize, blobSize)
         );
+        node.warmingService.warmBlobOffsets(indexShard, node.searchDirectory, warmingTargets, recoveryCancelled, future);
         return future;
     }
 
@@ -2056,7 +2058,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 commit,
                 node.searchDirectory,
                 mock(WarmingRatioProvider.class),
-                Map.of(), // don't do any warming besides the regular shard recovery kind: FakeStatelessNode has no BCC blob data
+                new WarmingTargets(), // only regular recovery warming: FakeStatelessNode has no BCC blob data
                 () -> {},
                 SubscribableListener.newSucceeded(SearchRecoveryMetricAttributes.noWait(TimeoutContext.SKIP, 0L)),
                 NO_RECOVERY_WAIT_TO_CANCEL,
@@ -2220,15 +2222,15 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 assertThat(capturedTasks, not(empty()));
             } else {
                 final int numBlobs = randomIntBetween(1, 5);
-                final Map<BccBlob, SharedBlobCacheWarmingService.WarmTarget> warmTargets = new HashMap<>();
+                final var warmingTargets = new WarmingTargets();
                 for (int i = 0; i < numBlobs; i++) {
                     final long gen = i + 1L;
-                    warmTargets.put(
+                    warmingTargets.add(
                         new BccBlob(BccBlob.blobNameFromGeneration(gen), new PrimaryTermAndGeneration(primaryTerm, gen)),
-                        SharedBlobCacheWarmingService.WarmTarget.withUnknownTimestamp(randomLongBetween(1, 1024), 1024)
+                        WarmingTargets.WarmingTarget.withUnknownTimestamp(randomLongBetween(1, 1024), 1024)
                     );
                 }
-                node.warmingService.warmBlobOffsets(indexShard, node.searchDirectory, warmTargets, recoveryCancelled::get, warmListener);
+                node.warmingService.warmBlobOffsets(indexShard, node.searchDirectory, warmingTargets, recoveryCancelled::get, warmListener);
                 assertThat(capturedTasks, hasSize(numBlobs));
             }
             assertFalse("listener must not fire while tasks are pending", warmListener.isDone());
@@ -2950,19 +2952,18 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             gateFetches.set(true);
             PlainActionFuture<Void> warmFuture = new PlainActionFuture<>();
+            final var warmingTargets = new WarmingTargets();
+            warmingTargets.add(
+                vbcc.getFrozenBatchedCompoundCommit().toBccBlob(),
+                WarmingTargets.WarmingTarget.withUnknownTimestamp(frozenBcc.calculateBccBlobLength(), frozenBcc.calculateBccBlobLength())
+            );
             // Force caching of entire BCC file to ensure we hit the memory limit of FillCacheMemoryPressure.
             fakeNode.warmingService.warmSearchCacheOffline(
                 indexShard,
                 lastCommit,
                 fakeNode.searchDirectory,
                 mock(WarmingRatioProvider.class),
-                Map.of(
-                    vbcc.getFrozenBatchedCompoundCommit().toBccBlob(),
-                    SharedBlobCacheWarmingService.WarmTarget.withUnknownTimestamp(
-                        frozenBcc.calculateBccBlobLength(),
-                        frozenBcc.calculateBccBlobLength()
-                    )
-                ),
+                warmingTargets,
                 NO_RECOVERY_WAIT_TO_CANCEL,
                 warmFuture
             );
@@ -3022,7 +3023,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
     /**
      * Check that offline (recovery) warming stamps the live cache region with the per-blob timestamp supplied in the
-     * {@link SharedBlobCacheWarmingService.WarmTarget}.
+     * {@link WarmingTargets.WarmingTarget}.
      */
     public void testOfflineWarmingStampsRegions() throws Exception {
         final long primaryTerm = randomLongBetween(1, 42);
@@ -3074,14 +3075,16 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             final var blobFile = new BccBlob(vbcc.getBlobName(), vbcc.getPrimaryTermAndGeneration());
             final long knownTimestamp = randomLongBetween(1, Long.MAX_VALUE);
+            final var warmingTargets = new WarmingTargets();
+            warmingTargets.add(
+                blobFile,
+                new WarmingTargets.WarmingTarget(vbcc.getTotalSizeInBytes(), vbcc.getTotalSizeInBytes(), knownTimestamp)
+            );
             PlainActionFuture<Void> warmListener = new PlainActionFuture<>();
             fakeNode.warmingService.warmBlobOffsets(
                 indexShard,
                 fakeNode.searchDirectory,
-                Map.of(
-                    blobFile,
-                    new SharedBlobCacheWarmingService.WarmTarget(vbcc.getTotalSizeInBytes(), vbcc.getTotalSizeInBytes(), knownTimestamp)
-                ),
+                warmingTargets,
                 NO_RECOVERY_WAIT_TO_CANCEL,
                 warmListener
             );
@@ -3186,19 +3189,19 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         ) {
             final var indexShard = mockSearchShard(fakeNode);
 
-            record WarmTarget(BccBlob blobFile, long endOffset, long blobSize) {
+            record BlobSpec(BccBlob blobFile, long endOffset, long blobSize) {
                 double ratio() {
                     return (double) endOffset / blobSize;
                 }
             }
             final int numBlobs = randomIntBetween(1, 3);
-            final List<WarmTarget> blobSpecs = new ArrayList<>(numBlobs);
+            final List<BlobSpec> blobSpecs = new ArrayList<>(numBlobs);
             for (int i = 0; i < numBlobs; i++) {
                 final long gen = i + 1L;
                 final long blobSize = randomLongBetween(1, 1024 * 1024);
                 final long warmEndOffset = randomLongBetween(1, blobSize);
                 blobSpecs.add(
-                    new WarmTarget(
+                    new BlobSpec(
                         new BccBlob(BccBlob.blobNameFromGeneration(gen), new PrimaryTermAndGeneration(primaryTerm, gen)),
                         warmEndOffset,
                         blobSize
@@ -3206,18 +3209,15 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 );
             }
 
-            final Map<BccBlob, SharedBlobCacheWarmingService.WarmTarget> warmTargets = new HashMap<>();
+            final var warmingTargets = new WarmingTargets();
             for (var spec : blobSpecs) {
-                warmTargets.put(
-                    spec.blobFile(),
-                    SharedBlobCacheWarmingService.WarmTarget.withUnknownTimestamp(spec.endOffset(), spec.blobSize())
-                );
+                warmingTargets.add(spec.blobFile(), WarmingTargets.WarmingTarget.withUnknownTimestamp(spec.endOffset(), spec.blobSize()));
             }
             PlainActionFuture<Void> warmListener = new PlainActionFuture<>();
             fakeNode.warmingService.warmBlobOffsets(
                 indexShard,
                 fakeNode.searchDirectory,
-                warmTargets,
+                warmingTargets,
                 NO_RECOVERY_WAIT_TO_CANCEL,
                 warmListener
             );
@@ -3401,14 +3401,14 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         ) {
             final var indexShard = mockSearchShard(fakeNode);
 
-            final Map<BccBlob, SharedBlobCacheWarmingService.WarmTarget> warmTargets = new HashMap<>();
+            final var warmingTargets = new WarmingTargets();
             for (int i = 0; i < numBlobs; i++) {
                 final long gen = i + 1L;
                 final long blobSize = randomLongBetween(1, 1024 * 1024);
                 final long endOffset = randomLongBetween(1, blobSize);
-                warmTargets.put(
+                warmingTargets.add(
                     new BccBlob(BccBlob.blobNameFromGeneration(gen), new PrimaryTermAndGeneration(primaryTerm, gen)),
-                    SharedBlobCacheWarmingService.WarmTarget.withUnknownTimestamp(endOffset, blobSize)
+                    WarmingTargets.WarmingTarget.withUnknownTimestamp(endOffset, blobSize)
                 );
             }
 
@@ -3416,7 +3416,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             fakeNode.warmingService.warmBlobOffsets(
                 indexShard,
                 fakeNode.searchDirectory,
-                warmTargets,
+                warmingTargets,
                 NO_RECOVERY_WAIT_TO_CANCEL,
                 warmListener
             );

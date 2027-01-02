@@ -50,12 +50,12 @@ import org.elasticsearch.telemetry.metric.DoubleHistogram;
 import org.elasticsearch.telemetry.metric.LongCounter;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.StatelessThreadPools;
+import org.elasticsearch.xpack.stateless.cache.WarmingTargets.WarmingTarget;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReader;
 import org.elasticsearch.xpack.stateless.cache.reader.LazyRangeMissingHandler;
 import org.elasticsearch.xpack.stateless.cache.reader.SequentialRangeMissingHandler;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.Blob;
-import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
 import org.elasticsearch.xpack.stateless.commits.BlobUploadSource;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
@@ -310,7 +310,7 @@ public class SharedBlobCacheWarmingService {
     /**
      * Fraction of the total shared blob cache capacity assumed to be devoted to search shard warming across all concurrently warming
      * shards on this node. Used as a throughput proxy when computing the data-volume-proportional warming timeout: a shard whose
-     * {@code endTargetsToWarm} bytes represent {@code r} of this budget is allocated {@code r * remaining} of the shutdown grace period.
+     * {@code warmingTargets} bytes represent {@code r} of this budget is allocated {@code r * remaining} of the shutdown grace period.
      */
     public static final Setting<Double> SEARCH_RECOVERY_WARMING_CACHE_RATIO_SETTING = Setting.doubleSetting(
         SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME + ".recovery_warming_cache_ratio",
@@ -750,7 +750,7 @@ public class SharedBlobCacheWarmingService {
         StatelessCompoundCommit commit,
         BlobStoreCacheDirectory directory,
         WarmingRatioProvider warmingRatioProvider,
-        @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+        @Nullable WarmingTargets warmingTargets,
         SourceShardWarmingInfo sourceShardWarmingInfo,
         ActionListener<Void> shardOpenReadyListener
     ) {
@@ -769,7 +769,7 @@ public class SharedBlobCacheWarmingService {
                 commit,
                 directory,
                 warmingRatioProvider,
-                endTargetsToWarm,
+                warmingTargets,
                 sourceShardWarmingInfo,
                 shardOpenReadyListener,
                 fullWarmingListener
@@ -804,7 +804,7 @@ public class SharedBlobCacheWarmingService {
      * cache warming for shard open finishes (or the timeout fires) and {@code fullWarmingListener} once full warming finishes (or the
      * timeout fires). {@code shardOpenReadyListener} always completes before {@code fullWarmingListener} is invoked. Warming failures from
      * either phase are routed to {@code fullWarmingListener}; {@code shardOpenReadyListener} still receives {@code onResponse(null)}
-     * (except on thread-pool rejection). When {@code endTargetsToWarm} is non-null (internal replicated-files path),
+     * (except on thread-pool rejection). When {@code warmingTargets} is non-null (internal replicated-files path),
      * {@link SearchRecoveryTimeoutCalculationService#searchRecoveryTimeout} decides whether to wait for warming up to a timeout, invoking
      * both listeners on {@link ThreadPool.Names#GENERIC}; otherwise both listeners complete immediately on the caller thread and warming
      * runs fire-and-forget via {@link ActionListener#noop()}. {@code sourceShardWarmingInfo} is the shutting-down relocation source's
@@ -823,13 +823,13 @@ public class SharedBlobCacheWarmingService {
         StatelessCompoundCommit commit,
         BlobStoreCacheDirectory directory,
         WarmingRatioProvider warmingRatioProvider,
-        @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+        @Nullable WarmingTargets warmingTargets,
         SourceShardWarmingInfo sourceShardWarmingInfo,
         ActionListener<Void> shardOpenReadyListener,
         ActionListener<Void> fullWarmingListener
     ) {
-        final long totalBytesToWarm = totalBytesToWarm(endTargetsToWarm);
-        final SearchRecoveryTimeout plan = endTargetsToWarm != null
+        final long totalBytesToWarm = warmingTargets == null ? 0L : warmingTargets.totalBytesToWarm();
+        final SearchRecoveryTimeout plan = warmingTargets != null
             ? searchRecoveryTimeoutCalculationService.searchRecoveryTimeout(
                 clusterStateSupplier.get(),
                 indexShard,
@@ -839,7 +839,7 @@ public class SharedBlobCacheWarmingService {
             )
             : SearchRecoveryTimeout.skip();
         if (plan.awaitWarming()) {
-            assert endTargetsToWarm != null;
+            assert warmingTargets != null;
             final var shardOpenReady = new SubscribableListener<Void>();
             final var fullWarmingDone = new SubscribableListener<Void>();
             final var metricAttributes = new SubscribableListener<SearchRecoveryMetricAttributes>();
@@ -860,7 +860,7 @@ public class SharedBlobCacheWarmingService {
                 commit,
                 directory,
                 warmingRatioProvider,
-                endTargetsToWarm,
+                warmingTargets,
                 () -> shardOpenReady.onResponse(null),
                 metricAttributes,
                 recoveryCancelled::get,
@@ -885,7 +885,7 @@ public class SharedBlobCacheWarmingService {
                 commit,
                 directory,
                 warmingRatioProvider,
-                endTargetsToWarm,
+                warmingTargets,
                 () -> {},
                 SubscribableListener.newSucceeded(metricAttributes),
                 NO_RECOVERY_WAIT_TO_CANCEL,
@@ -907,7 +907,7 @@ public class SharedBlobCacheWarmingService {
         StatelessCompoundCommit commit,
         BlobStoreCacheDirectory directory,
         WarmingRatioProvider warmingRatioProvider,
-        @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+        @Nullable WarmingTargets warmingTargets,
         Runnable onShardOpenReady,
         SubscribableListener<SearchRecoveryMetricAttributes> warmDurationAttributes,
         BooleanSupplier recoveryCancelled,
@@ -932,15 +932,7 @@ public class SharedBlobCacheWarmingService {
                 recoveryCancelled,
                 ActionListener.runAfter(refs.acquire(), onShardOpenReady)
             );
-            warmSearchCacheOffline(
-                indexShard,
-                commit,
-                directory,
-                warmingRatioProvider,
-                endTargetsToWarm,
-                recoveryCancelled,
-                refs.acquire()
-            );
+            warmSearchCacheOffline(indexShard, commit, directory, warmingRatioProvider, warmingTargets, recoveryCancelled, refs.acquire());
         }
     }
 
@@ -1017,7 +1009,7 @@ public class SharedBlobCacheWarmingService {
         StatelessCompoundCommit commit,
         BlobStoreCacheDirectory directory,
         WarmingRatioProvider warmingRatioProvider,
-        @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+        @Nullable WarmingTargets warmingTargets,
         BooleanSupplier recoveryCancelled,
         ActionListener<Void> listener
     ) {
@@ -1033,9 +1025,9 @@ public class SharedBlobCacheWarmingService {
             assert directory instanceof SearchDirectory || directory instanceof IndexBlobStoreCacheDirectory
                 : "wrong directory " + directory + ", need directory that cannot fail when store is closed";
             try {
-                SubscribableListener.<Map<BccBlob, WarmTarget>>newForked(l1 -> {
-                    if (endTargetsToWarm == null) {
-                        Map<BccBlob, WarmTarget> targetsToWarm = ConcurrentCollections.newConcurrentMap();
+                SubscribableListener.<WarmingTargets>newForked(l1 -> {
+                    if (warmingTargets == null) {
+                        final var fallbackWarmingTargets = new WarmingTargets();
                         ObjectStoreService.readReferencedCompoundCommitsUsingCache(
                             commit.commitFiles(),
                             // do not pass in any previously read BCC, because we actually want to ensure that the
@@ -1046,74 +1038,41 @@ public class SharedBlobCacheWarmingService {
                             // cannot run on the {@link PREWARM_THREAD_POOL} because this triggers AND waits for cache population,
                             // which itself runs on the {@link PREWARM_THREAD_POOL}, potentially triggering a deadlock
                             readCommitsForSearchWarmingExecutor,
-                            referencedCompoundCommit -> {
-                                long resolvedTs = directory.resolveRegionTimestampMillis(
-                                    referencedCompoundCommit.statelessCompoundCommitReference()
-                                        .compoundCommit()
-                                        .getTimestampFieldValueRange()
+                            referencedCC -> {
+                                final long resolvedTs = directory.resolveRegionTimestampMillis(
+                                    referencedCC.statelessCompoundCommitReference().compoundCommit().getTimestampFieldValueRange()
                                 );
-                                var offset = byteRangeToWarmForCC(warmingRatioProvider, referencedCompoundCommit, resolvedTs).end();
+                                final var offset = byteRangeToWarmForCC(warmingRatioProvider, referencedCC, resolvedTs).end();
                                 // blobSize is 0 as a sentinel until the bccBlobSizeConsumer fills it in;
                                 // We use unknown timestamps here: timestamps are only relevant to timestamp-based eviction
                                 // policies, which rely on internal files replicated content for search shards.
                                 // This branch is only taken when replicated content is disabled.
-                                targetsToWarm.merge(
-                                    referencedCompoundCommit.statelessCompoundCommitReference().bccBlob(),
-                                    WarmTarget.withUnknownTimestamp(offset, 0L),
-                                    WarmTarget::merge
-                                );
+                                fallbackWarmingTargets.setEndOffset(referencedCC.statelessCompoundCommitReference().bccBlob(), offset);
                             },
-                            (blobFile, bccSize) -> {
-                                assert targetsToWarm.containsKey(blobFile);
-                                targetsToWarm.merge(blobFile, WarmTarget.withUnknownTimestamp(0L, bccSize), WarmTarget::merge);
-                            },
+                            fallbackWarmingTargets::setBlobSize,
                             l1.map(aVoid -> {
-                                assert targetsToWarm.values().stream().allMatch(t -> t.blobSize() > 0);
-                                return targetsToWarm;
+                                assert fallbackWarmingTargets.allBlobSizesKnown();
+                                return fallbackWarmingTargets;
                             })
                         );
                     } else {
-                        l1.onResponse(endTargetsToWarm);
+                        l1.onResponse(warmingTargets);
                     }
                 })
                     .<Void>andThen(
-                        (l2, targetsToWarmFinal) -> warmBlobOffsets(indexShard, directory, targetsToWarmFinal, recoveryCancelled, l2)
+                        (l2, resolvedWarmingTargets) -> warmBlobOffsets(
+                            indexShard,
+                            directory,
+                            resolvedWarmingTargets,
+                            recoveryCancelled,
+                            l2
+                        )
                     )
                     .addListener(listener);
             } finally {
                 store.decRef();
             }
         }
-    }
-
-    /**
-     * A blob region to warm: the up-to (exclusive) offset in the blob to fetch, together with the representative data timestamp
-     * to stamp the warmed regions with.
-     */
-    public record WarmTarget(long endOffset, long blobSize, long timestampMillis) {
-        /**
-         * A target with an unknown timestamp, for callers that only know how far to warm.
-         */
-        public static WarmTarget withUnknownTimestamp(long endOffset, long blobSize) {
-            return new WarmTarget(endOffset, blobSize, SharedBlobCacheService.UNKNOWN_TIMESTAMP);
-        }
-
-        /**
-         * Merges two warm targets for the same blob: takes the furthest end offset, the larger blob size
-         * (0 is a sentinel for "not yet known"), and the most recent known timestamp.
-         */
-        public WarmTarget merge(WarmTarget other) {
-            return new WarmTarget(
-                Math.max(endOffset(), other.endOffset()),
-                Math.max(blobSize(), other.blobSize()),
-                BlobFileRanges.mostRecentKnownTimestamp(timestampMillis(), other.timestampMillis())
-            );
-        }
-    }
-
-    // Visible for testing
-    protected static long totalBytesToWarm(@Nullable Map<BccBlob, WarmTarget> endTargetsToWarm) {
-        return endTargetsToWarm == null ? 0L : endTargetsToWarm.values().stream().mapToLong(WarmTarget::endOffset).sum();
     }
 
     /// Ends the wait of the shard's search recovery on warming, if it is waiting, because the shard is closing. The recovery holds the
@@ -1193,23 +1152,25 @@ public class SharedBlobCacheWarmingService {
         }
     }
 
-    public WarmTarget computeWarmTarget(
+    /// Works out how far to warm a referenced compound commit and adds it to the targets of its blob. The blob size is not known yet, so
+    /// it is filled in later with [WarmingTargets#setBlobSize].
+    public void addWarmingTarget(
+        WarmingTargets warmingTargets,
         WarmingRatioProvider warmingRatioProvider,
         ObjectStoreService.StatelessCompoundCommitReferenceWithInternalFiles referencedCC,
         BlobStoreCacheDirectory directory
     ) {
-        long ccTimestamp = directory.resolveRegionTimestampMillis(
-            referencedCC.statelessCompoundCommitReference().compoundCommit().getTimestampFieldValueRange()
-        );
-        long endOffset = byteRangeToWarmForCC(warmingRatioProvider, referencedCC, ccTimestamp).end();
-        return new WarmTarget(endOffset, 0L, ccTimestamp);
+        final var ccReference = referencedCC.statelessCompoundCommitReference();
+        final var ccTimestamp = directory.resolveRegionTimestampMillis(ccReference.compoundCommit().getTimestampFieldValueRange());
+        final var endOffset = byteRangeToWarmForCC(warmingRatioProvider, referencedCC, ccTimestamp).end();
+        warmingTargets.add(ccReference.bccBlob(), WarmingTarget.withUnknownBlobSize(endOffset, ccTimestamp));
     }
 
     // protected for tests
     protected void warmBlobOffsets(
         IndexShard indexShard,
         BlobStoreCacheDirectory directory,
-        Map<BccBlob, WarmTarget> targetsToWarmPerBlobFile,
+        WarmingTargets warmingTargets,
         BooleanSupplier recoveryCancelled,
         ActionListener<Void> listener
     ) {
@@ -1217,9 +1178,9 @@ public class SharedBlobCacheWarmingService {
             // Warm from the start of the blob through the computed end. We used to skip the first cache region, assuming
             // readReferencedCompoundCommitsUsingCache had fully populated it; header-sized reads can leave gaps in that region,
             // so searches can miss until the full range is forced into cache (see RecoveryWarmer#shouldSkipLocationWarming for SEARCH).
-            targetsToWarmPerBlobFile.forEach((bccBlob, warmTarget) -> {
-                if (warmTarget.endOffset() > 0) {
-                    warmBlobByteRange(indexShard, bccBlob, warmTarget, directory, recoveryCancelled, listeners.acquire());
+            warmingTargets.forEach((bccBlob, warmingTarget) -> {
+                if (warmingTarget.endOffset() > 0) {
+                    warmBlobByteRange(indexShard, bccBlob, warmingTarget, directory, recoveryCancelled, listeners.acquire());
                 }
             });
         }
@@ -1228,7 +1189,7 @@ public class SharedBlobCacheWarmingService {
     private void warmBlobByteRange(
         IndexShard indexShard,
         BccBlob bccBlob,
-        WarmTarget target,
+        WarmingTarget target,
         BlobStoreCacheDirectory directory,
         BooleanSupplier recoveryCancelled,
         ActionListener<Void> listener
@@ -1580,19 +1541,19 @@ public class SharedBlobCacheWarmingService {
     }
 
     /**
-     * Warms the first {@link WarmTarget#endOffset()} bytes (a prefix) of the blob file.
+     * Warms the first {@link WarmingTarget#endOffset()} bytes (a prefix) of the blob file.
      * The caller must ensure that the end offset does not exceed the length of the blob file.
      */
     private class SearchBlobByteRangeWarmer extends SharedBlobCacheWarmingService.AbstractWarmer {
         private final BccBlob bccBlob;
-        private final WarmTarget target;
+        private final WarmingTarget target;
         private final Map<String, Object> bccSizeAttributes;
         private final BooleanSupplier recoveryCancelled;
 
         SearchBlobByteRangeWarmer(
             SharedBlobCacheWarmingService.WarmingRun warmingRun,
             BccBlob bccBlob,
-            WarmTarget warmTarget,
+            WarmingTarget warmingTarget,
             Supplier<Boolean> isStoreClosing,
             BooleanSupplier recoveryCancelled,
             BlobStoreCacheDirectory directory,
@@ -1600,13 +1561,14 @@ public class SharedBlobCacheWarmingService {
         ) {
             super(warmingRun, isStoreClosing, directory, true, listener);
             this.recoveryCancelled = recoveryCancelled;
-            assert warmTarget.blobSize() > 0 : "warm target blob size [" + warmTarget.blobSize() + "] must be resolved before warming";
-            assert warmTarget.endOffset() > 0 : "warm target end offset [" + warmTarget.endOffset() + "] must be positive";
-            assert warmTarget.endOffset() <= warmTarget.blobSize()
-                : "warm target end offset [" + warmTarget.endOffset() + "] exceeds blob size [" + warmTarget.blobSize() + "]";
+            assert warmingTarget.blobSize() > 0
+                : "warming target blob size [" + warmingTarget.blobSize() + "] must be resolved before warming";
+            assert warmingTarget.endOffset() > 0 : "warming target end offset [" + warmingTarget.endOffset() + "] must be positive";
+            assert warmingTarget.endOffset() <= warmingTarget.blobSize()
+                : "warming target end offset [" + warmingTarget.endOffset() + "] exceeds blob size [" + warmingTarget.blobSize() + "]";
             this.bccBlob = bccBlob;
-            this.target = warmTarget;
-            this.bccSizeAttributes = Map.of(BCC_SIZE_ATTRIBUTE_KEY, bccSizeBucket(warmTarget.blobSize()));
+            this.target = warmingTarget;
+            this.bccSizeAttributes = Map.of(BCC_SIZE_ATTRIBUTE_KEY, bccSizeBucket(warmingTarget.blobSize()));
         }
 
         void run() {
@@ -1993,7 +1955,7 @@ public class SharedBlobCacheWarmingService {
 
             WarmSearchBlobByteRangeTask(
                 BccBlob bccBlob,
-                WarmTarget target,
+                WarmingTarget target,
                 Map<String, Object> bccSizeAttributes,
                 ActionListener<Void> listener
             ) {

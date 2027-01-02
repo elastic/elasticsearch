@@ -30,7 +30,6 @@ import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.threadpool.ThreadPoolStats;
 import org.elasticsearch.xpack.stateless.TestUtils;
-import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
@@ -603,7 +602,7 @@ public class BlobCacheMetricsIT extends AbstractBlobCacheMetricsIntegTestCase {
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
                     WarmingRatioProvider warmingRatioProvider,
-                    @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                    @Nullable WarmingTargets warmingTargets,
                     BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
@@ -613,7 +612,7 @@ public class BlobCacheMetricsIT extends AbstractBlobCacheMetricsIntegTestCase {
                         commit,
                         directory,
                         warmingRatioProvider,
-                        endTargetsToWarm,
+                        warmingTargets,
                         recoveryCancelled,
                         subscribableListener
                     );

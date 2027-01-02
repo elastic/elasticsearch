@@ -19,13 +19,11 @@ import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.TestUtils;
-import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.function.BooleanSupplier;
 
 import static org.elasticsearch.test.ESIntegTestCase.assertBusy;
@@ -99,13 +97,13 @@ public final class SearchShardCacheWarmingITPlugin extends TestUtils.StatelessPl
             StatelessCompoundCommit commit,
             BlobStoreCacheDirectory directory,
             WarmingRatioProvider warmingRatioProvider,
-            @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+            @Nullable WarmingTargets warmingTargets,
             Runnable onShardOpenReady,
             SubscribableListener<SearchRecoveryMetricAttributes> warmDurationAttributes,
             BooleanSupplier recoveryCancelled,
             ActionListener<Void> fullWarmingListener
         ) {
-            if (endTargetsToWarm != null && fullWarmingListener != ActionListener.<Void>noop()) {
+            if (warmingTargets != null && fullWarmingListener != ActionListener.<Void>noop()) {
                 TimeValue nonRelocation = clusterSettings.get(
                     SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_TIMEOUT_NON_RELOCATION_SETTING
                 );
@@ -122,7 +120,7 @@ public final class SearchShardCacheWarmingITPlugin extends TestUtils.StatelessPl
                 commit,
                 directory,
                 warmingRatioProvider,
-                endTargetsToWarm,
+                warmingTargets,
                 onShardOpenReady,
                 warmDurationAttributes,
                 recoveryCancelled,

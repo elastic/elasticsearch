@@ -1259,7 +1259,7 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
                     WarmingRatioProvider warmingRatioProvider,
-                    @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                    @Nullable WarmingTargets warmingTargets,
                     BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {

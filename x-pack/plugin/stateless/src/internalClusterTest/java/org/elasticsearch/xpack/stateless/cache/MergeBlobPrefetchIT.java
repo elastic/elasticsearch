@@ -42,7 +42,6 @@ import org.elasticsearch.xpack.stateless.StatelessMockRepositoryStrategy;
 import org.elasticsearch.xpack.stateless.TestUtils;
 import org.elasticsearch.xpack.stateless.action.PrefetchMergeBlobRequest;
 import org.elasticsearch.xpack.stateless.action.TransportPrefetchMergeBlobAction;
-import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.TimestampFieldValueRange;
@@ -57,7 +56,6 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -477,15 +475,15 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
             StatelessCompoundCommit commit,
             BlobStoreCacheDirectory directory,
             WarmingRatioProvider warmingRatioProvider,
-            @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+            @Nullable WarmingTargets warmingTargets,
             Runnable onShardOpenReady,
             SubscribableListener<SearchRecoveryMetricAttributes> warmDurationAttributes,
             BooleanSupplier recoveryCancelled,
             ActionListener<Void> fullWarmingListener
         ) {
             final var currentHold = hold.get();
-            // endTargetsToWarm is only set for offline warming, the warming recovery can wait for
-            final boolean held = currentHold != null && endTargetsToWarm != null;
+            // warmingTargets is only set for offline warming, the warming recovery can wait for
+            final boolean held = currentHold != null && warmingTargets != null;
             if (held) {
                 searchRecoveryWarmingStarted.countDown();
             }
@@ -494,7 +492,7 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
                 commit,
                 directory,
                 warmingRatioProvider,
-                endTargetsToWarm,
+                warmingTargets,
                 onShardOpenReady,
                 warmDurationAttributes,
                 recoveryCancelled,
